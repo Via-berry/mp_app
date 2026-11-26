@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
-  "current_milestone": "M3",
-  "milestone_status": "completed",
+  "current_milestone": "M4",
+  "milestone_status": "candidate_pending_supervisor_review",
   "milestones": {
     "M0": {
       "name": "基线与规范初始化",
@@ -52,7 +52,47 @@
     },
     "M4": {
       "name": "真机 IPA 构建与合并演练",
-      "status": "pending"
+      "status": "candidate_pending_supervisor_review",
+      "version": "2.0.5",
+      "build_number": 1,
+      "ipa_path": "artifacts/MoviePilot-2.0.5-ios-unsigned.ipa",
+      "ipa_sha256": "0f15e26dd96005c500d9db82ae4dd2d30905093f7e2153078a5d8b14af1364cc",
+      "verification_result": {
+        "file": "MoviePilot-2.0.5-ios-unsigned.ipa",
+        "version": "2.0.5",
+        "build": "1",
+        "platform": "iPhoneOS",
+        "architecture": "arm64",
+        "bundleIdentifier": "com.moviepilot.app",
+        "widgetBundleIdentifier": "com.moviepilot.app.widgets",
+        "widgetGroup": "group.org.moviepilot.widgets",
+        "apnsEnvironment": "production",
+        "signing": "ad-hoc metadata; requires re-signing",
+        "embeddedMobileprovisionCount": 0,
+        "widgets": true,
+        "widgetExtension": true,
+        "sha256": "0f15e26dd96005c500d9db82ae4dd2d30905093f7e2153078a5d8b14af1364cc"
+      },
+      "merge_drill": {
+        "upstream_fetched": true,
+        "upstream_remote": "upstream",
+        "upstream_branch": "v2",
+        "upstream_commit": "77806f184da8209d814977a2c3f104ee6f2da06d",
+        "upstream_short_commit": "77806f1",
+        "base_head_commit": "6a26fc21f37df20c48d16553cb89f091ad23cafa",
+        "conflict": false,
+        "conflicted_files": [],
+        "affected_files_count": 95,
+        "auto_merged_files": [
+          "ios/MoviePilot.xcodeproj/project.pbxproj",
+          "ios/MoviePilot/NativeV2/NativeV2MainShell.swift",
+          "ios/project.yml"
+        ],
+        "worktree_cleanup": "aborted merge and removed temporary /tmp git worktree; pruned worktree list; main working tree clean",
+        "result": "no_conflicts"
+      },
+      "verified_by_supervisor": false,
+      "verified_at": null
     }
   },
   "upstream_baseline": {
@@ -389,6 +429,63 @@
       "status": "passed",
       "result": "BUILD SUCCEEDED",
       "signed": false
+    }
+  },
+  "m4_verification": {
+    "base_head_commit": "6a26fc21f37df20c48d16553cb89f091ad23cafa",
+    "test_core": {
+      "command": "zsh tools/ios/test-core.sh",
+      "exit_code": 0,
+      "status": "passed",
+      "xctest": {
+        "suite": "MoviePilotCorePackageTests.xctest",
+        "executed": 14,
+        "failures": 0
+      },
+      "swift_testing": {
+        "tests": 429,
+        "suites": 54,
+        "failures": 0
+      }
+    },
+    "omnihubkit_tests": {
+      "package": "OmniHubKit",
+      "command": "swift test --package-path ios/OmniHubKit",
+      "exit_code": 0,
+      "status": "passed",
+      "swift_testing": {
+        "tests": 24,
+        "suites": 6,
+        "failures": 0
+      },
+      "xctest": {
+        "executed": 0,
+        "failures": 0
+      }
+    },
+    "build_ipa": {
+      "command": "bash tools/ios/build-ipa.sh 2.0.5",
+      "exit_code": 0,
+      "status": "passed",
+      "ipa_path": "artifacts/MoviePilot-2.0.5-ios-unsigned.ipa"
+    },
+    "verify_ipa": {
+      "command": "python3 tools/ios/verify-ipa.py artifacts/MoviePilot-2.0.5-ios-unsigned.ipa --version 2.0.5 --build-number 1",
+      "exit_code": 0,
+      "status": "passed",
+      "json": {
+        "file": "MoviePilot-2.0.5-ios-unsigned.ipa",
+        "version": "2.0.5",
+        "build": "1",
+        "platform": "iPhoneOS",
+        "architecture": "arm64",
+        "bundleIdentifier": "com.moviepilot.app",
+        "apnsEnvironment": "production",
+        "signing": "ad-hoc metadata; requires re-signing",
+        "widgets": true,
+        "widgetExtension": true,
+        "sha256": "0f15e26dd96005c500d9db82ae4dd2d30905093f7e2153078a5d8b14af1364cc"
+      }
     }
   }
 }
