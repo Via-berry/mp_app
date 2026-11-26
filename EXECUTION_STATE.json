@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "project": "MoviePilot-App-v2-OmniHub",
+  "current_milestone": "M0",
+  "milestone_status": "completed",
+  "milestones": {
+    "M0": {
+      "name": "基线与规范初始化",
+      "status": "completed",
+      "baseline_init_commit": "e416726c5a6f5684c827f616a8d8a09e841448d3",
+      "decisions_doc": "docs/OMNIHUB_DECISIONS.md",
+      "verified_at": "2026-11-26T23:33:37+08:00"
+    },
+    "M1": {
+      "name": "纯业务核心包 ios/OmniHubKit/",
+      "status": "candidate_pending_supervisor_review",
+      "candidate_commit": "7f476d4c2ca146dd4967e1400b13f7d8d400d3c7",
+      "short_commit": "7f476d4",
+      "verified_by_supervisor": false,
+      "notes": "Pre-existing candidate commit for ios/OmniHubKit; untouched in M0 finalization and NOT yet accepted by supervisor."
+    },
+    "M2": {
+      "name": "独立原生 UI 层 ios/MoviePilot/OmniHub/",
+      "status": "pending"
+    },
+    "M3": {
+      "name": "上游最小钩子接入 (Layer 3)",
+      "status": "pending"
+    },
+    "M4": {
+      "name": "真机 IPA 构建与合并演练",
+      "status": "pending"
+    }
+  },
+  "upstream_baseline": {
+    "repository": "jxxghp/MoviePilot-App",
+    "branch": "v2",
+    "commit": "a0057255bff2a8093a82f4bbc4b1300b8076f46f",
+    "short_commit": "a005725",
+    "version": "2.0.5",
+    "git_describe": "v2.0.5-1-ga005725",
+    "handoff_reference_version": "2.0.3",
+    "baseline_init_commit": "e416726c5a6f5684c827f616a8d8a09e841448d3",
+    "remotes": {
+      "origin": "https://github.com/jxxghp/MoviePilot-App.git",
+      "upstream": "https://github.com/jxxghp/MoviePilot-App.git",
+      "origin_fork_configured": false,
+      "push_forbidden_until_fork_url_provided": true
+    }
+  },
+  "decisions_doc": "docs/OMNIHUB_DECISIONS.md",
+  "decisions": {
+    "1_search_ui_and_entry": {
+      "media_detail_search_action": "present_three_channel_sheet_then_push_fullscreen",
+      "channels": ["PT", "Dian115", "PanSou"],
+      "independent_page": "OmniCloudResourceSearchPage",
+      "independent_page_entry": "more_hub_resource_and_media_transfer",
+      "excluded_entries": [
+        "NativeMediaServerDetailPage",
+        "NativeExplorePage_context_menu",
+        "NativeMediaSearchPage",
+        "episode_season_card_shortcut"
+      ]
+    },
+    "2_bundle_id_and_coexistence": {
+      "bundle_id": "com.moviepilot.app",
+      "modify_project_yml": false,
+      "modify_verify_ipa_py": false,
+      "coexist_with_official_signed_app": false
+    },
+    "3_platform_scope": {
+      "maintained_platforms": ["iOS"],
+      "artifact": "unsigned_ios_ipa",
+      "keep_android_and_harmony_untouched": true,
+      "exclude_android_and_harmony_from_changes_and_ci": true
+    },
+    "4_feature_scope": {
+      "included": [
+        "dian115",
+        "pansou",
+        "pan115_qr_cookie_and_transfer",
+        "OmniCloudResourceSearchPage"
+      ],
+      "excluded": [
+        "github_actions_build_progress_ui",
+        "internal_changelog",
+        "douban_short_comment_danmaku"
+      ]
+    },
+    "5_permissions_defaults_and_repo": {
+      "allow_cloud_search_without_pt_search_permission": true,
+      "default_dian115_host": "https://mp.215736296.xyz/dian115",
+      "default_pansou_host": "https://mp.215736296.xyz/pansou",
+      "default_movie_cid": "3374319270869599334",
+      "default_tv_cid": "3374342216908539463",
+      "target_repo_visibility": "private",
+      "origin_fork_url": null
+    },
+    "6_remote_config": {
+      "persistence_mode": "local_only_with_manual_settings_override",
+      "remote_raw_json_config_enabled": false,
+      "external_config_dependencies": false
+    }
+  },
+  "pending_user_inputs": [
+    "Actual private origin fork URL (must not create, replace, or push origin before user provides it; never push to jxxghp/MoviePilot-App)"
+  ],
+  "m0_verification": {
+    "handoff_doc_sync": {
+      "repo_file": "docs/PROJECT_HANDOFF_MAC.md",
+      "source_file": "/Users/vias/Downloads/PROJECT_HANDOFF_MAC.md",
+      "byte_identical": true,
+      "size_bytes": 33076,
+      "sha256": "7c0c66af677c1db112cff352b554f15748b79f75b6d6b90d4e20a2ec9228a4d4"
+    },
+    "sync_upstream_script": {
+      "path": "scripts/sync_upstream.sh",
+      "uses_destructive_reset": false,
+      "checks_clean_tree_before_merge": true,
+      "checks_branch_and_remote_ref_before_merge": true
+    },
+    "toolchain": {
+      "developer_dir": "/Applications/Xcode.app/Contents/Developer",
+      "xcode": "26.4",
+      "xcode_build": "17E192",
+      "xcodegen": "2.48.0",
+      "swift": "6.3 (swiftlang-6.3.0.123.5 clang-2100.0.123.102)",
+      "swift_driver": "1.148.6"
+    },
+    "test_core": {
+      "command": "zsh tools/ios/test-core.sh",
+      "exit_code": 0,
+      "status": "passed",
+      "log_path": "/tmp/moviepilot-m0-final-test.log",
+      "xctest": {
+        "suite": "MoviePilotCorePackageTests.xctest",
+        "executed": 14,
+        "failures": 0,
+        "duration_seconds": 0.008
+      },
+      "swift_testing": {
+        "tests": 429,
+        "suites": 54,
+        "failures": 0,
+        "duration_seconds": 0.832
+      }
+    }
+  }
+}
