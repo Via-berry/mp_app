@@ -2,7 +2,7 @@
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
   "current_milestone": "M2",
-  "milestone_status": "candidate_completed_pending_supervisor_review",
+  "milestone_status": "M2_pending",
   "milestones": {
     "M0": {
       "name": "基线与规范初始化",
@@ -20,7 +20,7 @@
       "verified_by_supervisor": true,
       "supervisor_verdict": "approve",
       "verified_at": "2026-11-27T00:17:27+08:00",
-      "notes": "M1 core package reviewed, fixed, and locally verified; supervisor has NOT yet reviewed or accepted M1."
+      "notes": "已由 Supervisor 审查并验收通过"
     },
     "M2": {
       "name": "独立原生 UI 层 ios/MoviePilot/OmniHub/",
