@@ -7,6 +7,8 @@ options:
 packages:
   MoviePilotCore:
     path: .
+  OmniHubKit:
+    path: OmniHubKit
   MPVKit:
     url: https://github.com/mpvkit/MPVKit.git
     exactVersion: 1.0.0
@@ -41,6 +43,7 @@ targets:
       - path: NativeDesignSystem
     dependencies:
       - package: MoviePilotCore
+      - package: OmniHubKit
       - package: MoviePilotCore
         product: MoviePilotSession
       - package: MoviePilotCore
