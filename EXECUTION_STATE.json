@@ -2,7 +2,7 @@
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
   "current_milestone": "M4",
-  "milestone_status": "candidate_pending_supervisor_review",
+  "milestone_status": "completed",
   "milestones": {
     "M0": {
       "name": "基线与规范初始化",
@@ -52,7 +52,9 @@
     },
     "M4": {
       "name": "真机 IPA 构建与合并演练",
-      "status": "candidate_pending_supervisor_review",
+      "status": "completed",
+      "candidate_commit": "6a75dbd0acfa0bb90c37272c6cbf5001c222e414",
+      "short_commit": "6a75dbd",
       "version": "2.0.5",
       "build_number": 1,
       "ipa_path": "artifacts/MoviePilot-2.0.5-ios-unsigned.ipa",
@@ -91,8 +93,10 @@
         "worktree_cleanup": "aborted merge and removed temporary /tmp git worktree; pruned worktree list; main working tree clean",
         "result": "no_conflicts"
       },
-      "verified_by_supervisor": false,
-      "verified_at": null
+      "verified_by_supervisor": true,
+      "supervisor_verdict": "approve",
+      "verified_at": "2026-11-27T01:24:13+08:00",
+      "notes": "已由 Supervisor 独立审查并验收通过"
     }
   },
   "upstream_baseline": {
@@ -432,6 +436,28 @@
     }
   },
   "m4_verification": {
+    "commit": "6a75dbd0acfa0bb90c37272c6cbf5001c222e414",
+    "short_commit": "6a75dbd",
+    "status": "completed",
+    "verified_by_supervisor": true,
+    "supervisor_verdict": "approve",
+    "verified_at": "2026-11-27T01:24:13+08:00",
+    "supervisor_independent_verification": {
+      "head": "6a75dbd0acfa0bb90c37272c6cbf5001c222e414",
+      "working_tree_clean": true,
+      "upstream_v2": "77806f184da8209d814977a2c3f104ee6f2da06d",
+      "upstream_changed_files_from_merge_base": 95,
+      "merge_tree": {
+        "command": "git merge-tree --write-tree HEAD upstream/v2",
+        "exit_code": 0,
+        "result_tree": "bff2c086a444ac6be370ea4ade245721aa452f6a",
+        "conflict": false
+      },
+      "verify_ipa": {
+        "status": "passed",
+        "sha256": "0f15e26dd96005c500d9db82ae4dd2d30905093f7e2153078a5d8b14af1364cc"
+      }
+    },
     "base_head_commit": "6a26fc21f37df20c48d16553cb89f091ad23cafa",
     "test_core": {
       "command": "zsh tools/ios/test-core.sh",
