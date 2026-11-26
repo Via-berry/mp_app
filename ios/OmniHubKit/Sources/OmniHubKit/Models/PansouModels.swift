@@ -60,8 +60,14 @@ public struct PansouItemType: RawRepresentable, Hashable, Codable, Sendable {
       return .ed2k
     }
 
-    // 2. 网盘分享域名匹配（优先解析 URL host，其次做域边界兜底）。
-    let host = URL(string: trimmed)?.host?.lowercased() ?? lower
+    // 2. 网盘分享域名匹配（优先解析 URL host，无 scheme 时按首段剥离路径与端口）。
+    let host: String
+    if let parsedHost = URL(string: trimmed)?.host?.lowercased(), !parsedHost.isEmpty {
+      host = parsedHost
+    } else {
+      let firstSegment = lower.split(separator: "/", maxSplits: 1).first.map(String.init) ?? lower
+      host = firstSegment.split(separator: ":").first.map(String.init) ?? firstSegment
+    }
     if matchesDomain(host, domains: ["115.com", "115cdn.com", "anxia.com"]) {
       return .pan115
     }

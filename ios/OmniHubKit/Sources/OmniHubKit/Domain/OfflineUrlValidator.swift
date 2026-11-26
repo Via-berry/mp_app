@@ -175,8 +175,11 @@ public enum OfflineUrlValidator {
     let priorityKeys = ["password", "pwd", "pass"]
     if let components = URLComponents(string: trimmed), let items = components.queryItems {
       for targetKey in priorityKeys {
-        if let value = items.first(where: { $0.name.lowercased() == targetKey })?.value?
-          .trimmingCharacters(in: .whitespacesAndNewlines),
+        if let item = items.first(where: {
+          $0.name.lowercased() == targetKey
+            && !($0.value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }),
+          let value = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
           !value.isEmpty
         {
           return value

@@ -43,12 +43,15 @@ extension OmniHubNetworkTests {
 
       try keychain.saveVerifiedCookie("UID=123; CID=456; SEID=789")
 
-      // state == true -> online
+      // state == true -> online，同时核对探针精确路径、参数与 Cookie 头
       MockURLProtocol.reset { captured in
         MockURLProtocol.jsonResponse(url: captured.request.url!, json: #"{"state":true}"#)
       }
       #expect(try await client.checkCredentialStatus() == .online)
       #expect(client.credentialStatus == .online)
+      let probeReq = try #require(MockURLProtocol.requests().first?.request)
+      #expect(probeReq.url?.absoluteString == Pan115Client.probeURLString)
+      #expect(probeReq.value(forHTTPHeaderField: "Cookie") == "UID=123; CID=456; SEID=789")
 
       // errno == 99 -> offline
       MockURLProtocol.reset { captured in
@@ -56,6 +59,20 @@ extension OmniHubNetworkTests {
           url: captured.request.url!,
           json: #"{"state":false,"errno":99,"error":"请先登录"}"#
         )
+      }
+      #expect(try await client.checkCredentialStatus() == .offline)
+      #expect(client.credentialStatus == .offline)
+
+      // 非 JSON 文本含 "请重新登录" -> offline
+      MockURLProtocol.reset { captured in
+        MockURLProtocol.jsonResponse(url: captured.request.url!, json: "请重新登录后再试")
+      }
+      #expect(try await client.checkCredentialStatus() == .offline)
+      #expect(client.credentialStatus == .offline)
+
+      // HTTP 401 -> offline
+      MockURLProtocol.reset { captured in
+        MockURLProtocol.jsonResponse(url: captured.request.url!, statusCode: 401, json: "{}")
       }
       #expect(try await client.checkCredentialStatus() == .offline)
       #expect(client.credentialStatus == .offline)
@@ -101,6 +118,48 @@ extension OmniHubNetworkTests {
         #expect(
           MockURLProtocol.requests().first?.request.url?.path == "/dian115/api/pan115/transfer")
       }
+
+      // 网关 HTTP 401 返回 JSON errno 990002（无中文关键字）同样严禁走直连兜底
+      MockURLProtocol.reset { captured in
+        MockURLProtocol.jsonResponse(
+          url: captured.request.url!,
+          statusCode: 401,
+          json: #"{"state":false,"errno":990002,"message":"cookie expired"}"#
+        )
+      }
+      await #expect(
+        throws: Pan115Error.credentialOffline(errno: 990002, message: "cookie expired")
+      ) {
+        try await client.transfer(
+          mediaType: "movie",
+          shareUrl: "https://115.com/s/sw123?password=abcd"
+        )
+      }
+      #expect(MockURLProtocol.requests().count == 1)
+
+      // 网关返回中文关键词（无 errno）同样严禁走直连兜底
+      MockURLProtocol.reset { captured in
+        MockURLProtocol.jsonResponse(
+          url: captured.request.url!,
+          json: #"{"state":false,"message":"登录已超时，请更新"}"#
+        )
+      }
+      await #expect(
+        throws: Pan115Error.credentialOffline(errno: nil, message: "登录已超时，请更新")
+      ) {
+        try await client.transfer(
+          mediaType: "movie",
+          shareUrl: "https://115.com/s/sw123?password=abcd"
+        )
+      }
+      #expect(MockURLProtocol.requests().count == 1)
+
+      // 既无分享链接也无离线链接时直接拦截，零网络请求
+      MockURLProtocol.reset { _ in throw URLError(.badURL) }
+      await #expect(throws: Pan115Error.invalidOfflineUrls(OfflineUrlCollectionResult())) {
+        try await client.transfer(mediaType: "movie")
+      }
+      #expect(MockURLProtocol.requests().isEmpty)
     }
 
     @Test func nonCredentialGatewayFailureFallsBackToDirectOfflineAndShare() async throws {
@@ -108,14 +167,15 @@ extension OmniHubNetworkTests {
         backend: InMemoryPan115KeychainStore(initialCookie: "UID=1; CID=2; SEID=3")
       )
       let settings = OmniHubSettingsStore(storage: InMemoryOmniHubKeyValueStore())
+      let sleepClock = RecordedSleepClock()
       let client = Pan115Client(
         keychainStore: keychain,
         settingsStore: settings,
         configuration: MockURLProtocol.makeConfiguration(),
-        offlineThrottleDelay: .milliseconds(1)
+        sleep: { try await sleepClock.sleep($0) }
       )
 
-      // 1. 网关 502 后回落 115 直连离线（errcode == 10008 记为已存在成功）
+      // 1. 网关 502 后回落 115 直连离线（errcode == 10008 记为已存在成功，多链接固定 120ms 间隔）
       let validMag1 = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
       let validMag2 = "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98"
       let blockedPan = "https://115.com/s/swShouldBeBlocked"
@@ -144,6 +204,19 @@ extension OmniHubNetworkTests {
       #expect(offlineRes.addedCount == 1)
       #expect(offlineRes.alreadyExistsCount == 1)
       #expect(offlineRes.offlineCollectionReport?.panShareUrls == [blockedPan])
+      #expect(sleepClock.sleeps == [.milliseconds(120)])
+
+      // 1b. 直连离线返回 errno == 911 / 990002 时标记凭证离线
+      MockURLProtocol.reset { captured in
+        MockURLProtocol.jsonResponse(
+          url: captured.request.url!,
+          json: #"{"state":false,"errno":911,"error_msg":"请重新登录"}"#
+        )
+      }
+      await #expect(throws: Pan115Error.credentialOffline(errno: 911, message: "请重新登录")) {
+        try await client.addOfflineDirect(urls: [validMag1], cid: Pan115Defaults.movieCid, cookie: "UID=1")
+      }
+      #expect(client.credentialStatus == .offline)
 
       // 2. 网关失败后回落 115 直连分享（验证 Referer 与 file_id 逗号拼接）
       MockURLProtocol.reset { captured in
@@ -287,6 +360,149 @@ extension OmniHubNetworkTests {
       }
       // 初始 0 + 自动刷新 1, 2, 3 共 4 个 token
       #expect(refreshIndices == [0, 1, 2, 3])
+    }
+
+    @Test func qrPollStatusMappingAndScenePhaseRecoveryStateMachine() async throws {
+      let clock = TestClock()
+      let client = One115QrLoginClient(
+        configuration: MockURLProtocol.makeConfiguration(),
+        now: { clock.now() },
+        deviceIdGenerator: { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        pollDelay: .milliseconds(1)
+      )
+
+      // 1. 验证 status 值 0 / 1 / 2 / -1 / -2 / state=false 与 query 参数
+      let token = One115QrToken(uid: "u-map", time: 1_700_000_000, sign: "sig-m", fetchedAt: clock.now())
+      for (payload, expected) in [
+        (#"{"state":true,"data":{"status":0}}"#, One115QrStatus.waiting),
+        (#"{"state":true,"data":{"status":1}}"#, One115QrStatus.scanned),
+        (#"{"state":true,"data":{"status":2}}"#, One115QrStatus.confirmed),
+        (#"{"state":true,"data":{"status":-1}}"#, One115QrStatus.expired),
+        (#"{"state":true,"data":{"status":-2}}"#, One115QrStatus.expired),
+        (#"{"state":false,"data":{"status":0}}"#, One115QrStatus.expired),
+      ] {
+        MockURLProtocol.reset { captured in
+          MockURLProtocol.jsonResponse(url: captured.request.url!, json: payload)
+        }
+        #expect(try await client.pollStatus(token: token) == expected)
+        let req = try #require(MockURLProtocol.requests().first?.request)
+        let comps = try #require(URLComponents(url: req.url!, resolvingAgainstBaseURL: false))
+        #expect(comps.queryItems?.first(where: { $0.name == "uid" })?.value == "u-map")
+        #expect(comps.queryItems?.first(where: { $0.name == "time" })?.value == "1700000000")
+        #expect(comps.queryItems?.first(where: { $0.name == "sign" })?.value == "sig-m")
+        #expect(comps.queryItems?.first(where: { $0.name == "_" })?.value != nil)
+      }
+
+      // 2. 验证字符串形式 cookie 与数字字典形式 cookie 均可解析出 UID/CID/SEID
+      MockURLProtocol.reset { captured in
+        MockURLProtocol.jsonResponse(
+          url: captured.request.url!,
+          json: #"{"state":true,"data":{"cookie":"UID=u_str; CID=c_str; SEID=s_str"}}"#
+        )
+      }
+      let strCookieRes = try await client.exchangeCookie(uid: "u-map", deviceType: .android)
+      #expect(strCookieRes.uid == "u_str")
+      #expect(strCookieRes.cid == "c_str")
+      #expect(strCookieRes.seid == "s_str")
+
+      // 3. scenePhase 回到 .active 时补轮询状态机：waiting -> scanned -> 后台授权后恢复直接确认
+      let phaseLock = NSLock()
+      nonisolated(unsafe) var statusSeq = [0, 1, 2]
+      MockURLProtocol.reset { captured in
+        let url = captured.request.url!
+        if url.path == "/api/1.0/web/1.0/token" {
+          return MockURLProtocol.jsonResponse(
+            url: url,
+            json: #"{"data":{"uid":"qr-sm-1","time":1700000000,"sign":"sig-1"}}"#
+          )
+        }
+        if url.path.hasPrefix("/get/status") {
+          phaseLock.lock()
+          let nextStatus = statusSeq.isEmpty ? 2 : statusSeq.removeFirst()
+          phaseLock.unlock()
+          return MockURLProtocol.jsonResponse(
+            url: url,
+            json: #"{"state":true,"data":{"status":\#(nextStatus)}}"#
+          )
+        }
+        if url.path.hasSuffix("/login/qrcode") {
+          return MockURLProtocol.jsonResponse(
+            url: url,
+            json: #"{"state":true,"data":{"cookie":{"UID":"u9","CID":"c9","SEID":"s9"}}}"#
+          )
+        }
+        throw URLError(.badURL)
+      }
+
+      let stateMachine = One115QrLoginStateMachine(client: client, deviceType: .ios)
+      let started = await stateMachine.start()
+      guard case .polling(let initialToken, .waiting, 0) = started else {
+        Issue.record("预期进入初始轮询 waiting 状态: \(started)")
+        return
+      }
+      #expect(initialToken.uid == "qr-sm-1")
+
+      // 首次轮询仍为 waiting
+      let step1 = await stateMachine.pollOnce()
+      #expect(step1 == .polling(token: initialToken, status: .waiting, refreshCount: 0))
+
+      // 第二次轮询变为 scanned
+      let step2 = await stateMachine.pollOnce()
+      #expect(step2 == .polling(token: initialToken, status: .scanned, refreshCount: 0))
+
+      // 用户切去 115 App 授权并切回前台（scenePhase -> .active），补轮询立即确认换取 Cookie
+      let resumed = await stateMachine.handleSceneDidBecomeActive()
+      #expect(
+        resumed
+          == .confirmed(
+            One115QrLoginResult(
+              cookieString: "UID=u9; CID=c9; SEID=s9",
+              uid: "u9",
+              cid: "c9",
+              seid: "s9"
+            )
+          )
+      )
+
+      // 已确认后再触发 scenePhase -> .active 不应发出多余请求
+      let requestCountAtConfirm = MockURLProtocol.requests().count
+      let redundant = await stateMachine.handleSceneDidBecomeActive()
+      #expect(redundant == resumed)
+      #expect(MockURLProtocol.requests().count == requestCountAtConfirm)
+
+      // 4. 验证后台超时 > 120s 后切回前台自动刷新令牌，最多 3 次，第 4 次过期转 failed(.maxRefreshExceeded)
+      let tokenCounterLock = NSLock()
+      nonisolated(unsafe) var issuedCount = 0
+      MockURLProtocol.reset { captured in
+        let url = captured.request.url!
+        if url.path == "/api/1.0/web/1.0/token" {
+          tokenCounterLock.lock()
+          issuedCount += 1
+          let idx = issuedCount
+          tokenCounterLock.unlock()
+          return MockURLProtocol.jsonResponse(
+            url: url,
+            json: #"{"data":{"uid":"qr-exp-\#(idx)","time":1700000000,"sign":"sig-\#(idx)"}}"#
+          )
+        }
+        throw URLError(.badURL)
+      }
+
+      let expiryMachine = One115QrLoginStateMachine(client: client, deviceType: .web)
+      _ = await expiryMachine.start()
+      for expectedRefresh in 1...3 {
+        clock.advance(by: 120)
+        let nextState = await expiryMachine.handleSceneDidBecomeActive()
+        guard case .polling(let refreshedToken, .waiting, expectedRefresh) = nextState else {
+          Issue.record("预期第 \(expectedRefresh) 次自动刷新后恢复 waiting，实际: \(nextState)")
+          return
+        }
+        #expect(refreshedToken.uid == "qr-exp-\(expectedRefresh + 1)")
+      }
+
+      clock.advance(by: 120)
+      let finalState = await expiryMachine.handleSceneDidBecomeActive()
+      #expect(finalState == .failed(.maxRefreshExceeded))
     }
   }
 }

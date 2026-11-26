@@ -24,12 +24,14 @@ public final class One115QrLoginClient: Sendable {
   private let now: @Sendable () -> Date
   private let deviceIdGenerator: @Sendable () -> String
   private let pollDelay: Duration
+  private let sleep: @Sendable (Duration) async throws -> Void
 
   public init(
     configuration: URLSessionConfiguration? = nil,
     now: @escaping @Sendable () -> Date = { Date() },
     deviceIdGenerator: @escaping @Sendable () -> String = { One115QrLoginClient.randomHex32() },
-    pollDelay: Duration = One115QrLoginClient.pollInterval
+    pollDelay: Duration = One115QrLoginClient.pollInterval,
+    sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
   ) {
     self.transport = OmniHubHTTPTransport(
       requestTimeout: 15,
@@ -39,6 +41,7 @@ public final class One115QrLoginClient: Sendable {
     self.now = now
     self.deviceIdGenerator = deviceIdGenerator
     self.pollDelay = pollDelay
+    self.sleep = sleep
   }
 
   /// 生成 32 位随机十六进制设备 ID（基于密码学随机源 / SHA256）。
@@ -221,7 +224,7 @@ public final class One115QrLoginClient: Sendable {
 
       switch status {
       case .waiting, .scanned:
-        try await Task.sleep(for: pollDelay)
+        try await sleep(pollDelay)
       case .confirmed:
         return try await exchangeCookie(uid: currentToken.uid, deviceType: deviceType)
       case .expired:
@@ -283,6 +286,94 @@ public final class One115QrLoginClient: Sendable {
     case .none:
       return [:]
     }
+  }
+}
+
+/// 115 扫码登录可测试状态机状态（含 `scenePhase` 回到 `.active` 补轮询与 3 次自动刷新）。
+public enum One115QrLoginState: Sendable, Equatable {
+  case idle
+  case loadingToken
+  case polling(token: One115QrToken, status: One115QrStatus, refreshCount: Int)
+  case exchangingCookie(token: One115QrToken)
+  case confirmed(One115QrLoginResult)
+  case failed(One115QrLoginError)
+}
+
+/// 115 扫码登录状态机（串行化管理初始取码、单步轮询、120s 过期自动刷新与 `scenePhase` 恢复补轮询）。
+public actor One115QrLoginStateMachine {
+  private let client: One115QrLoginClient
+  private var deviceType: Pan115DeviceType
+  public private(set) var state: One115QrLoginState = .idle
+
+  public init(client: One115QrLoginClient, deviceType: Pan115DeviceType = .web) {
+    self.client = client
+    self.deviceType = deviceType
+  }
+
+  /// 更新换取凭证时使用的设备身份（如用户在扫码页切换 `web`/`ios`/`android`/`tv`）。
+  public func setDeviceType(_ deviceType: Pan115DeviceType) {
+    self.deviceType = deviceType
+  }
+
+  /// 启动扫码会话并获取初始二维码令牌。
+  @discardableResult
+  public func start() async -> One115QrLoginState {
+    state = .loadingToken
+    do {
+      let token = try await client.fetchQrToken()
+      state = .polling(token: token, status: .waiting, refreshCount: 0)
+    } catch let error as One115QrLoginError {
+      state = .failed(error)
+    } catch {
+      state = .failed(.networkError(code: -1, message: error.localizedDescription))
+    }
+    return state
+  }
+
+  /// 执行一次状态轮询：已确认直接换取 Cookie；已过期且未达 3 次上限则自动刷新令牌。
+  @discardableResult
+  public func pollOnce() async -> One115QrLoginState {
+    guard case .polling(let token, _, let refreshCount) = state else {
+      return state
+    }
+
+    do {
+      let qrStatus = try await client.pollStatus(token: token)
+      switch qrStatus {
+      case .waiting, .scanned:
+        state = .polling(token: token, status: qrStatus, refreshCount: refreshCount)
+      case .confirmed:
+        state = .exchangingCookie(token: token)
+        let result = try await client.exchangeCookie(uid: token.uid, deviceType: deviceType)
+        state = .confirmed(result)
+      case .expired:
+        guard refreshCount < One115QrToken.maxAutoRefreshCount else {
+          state = .failed(.maxRefreshExceeded)
+          return state
+        }
+        let nextToken = try await client.fetchQrToken()
+        state = .polling(token: nextToken, status: .waiting, refreshCount: refreshCount + 1)
+      }
+    } catch let error as One115QrLoginError {
+      state = .failed(error)
+    } catch {
+      state = .failed(.networkError(code: -1, message: error.localizedDescription))
+    }
+    return state
+  }
+
+  /// 响应 SwiftUI `scenePhase` 恢复为 `.active`：仅在活跃轮询态立即补发一次状态轮询，防止后台暂停导致遗漏授权。
+  @discardableResult
+  public func handleSceneDidBecomeActive() async -> One115QrLoginState {
+    guard case .polling = state else {
+      return state
+    }
+    return await pollOnce()
+  }
+
+  /// 重置状态机为初始 `.idle`。
+  public func reset() {
+    state = .idle
   }
 }
 
@@ -401,6 +492,17 @@ private enum RawCookieValue: Decodable {
     let container = try decoder.singleValueContainer()
     if let dict = try? container.decode([String: String].self) {
       self = .dictionary(dict)
+    } else if let jsonDict = try? container.decode([String: OmniJSONValue].self) {
+      var mapped: [String: String] = [:]
+      for (k, v) in jsonDict {
+        switch v {
+        case .string(let str): mapped[k] = str
+        case .int(let num): mapped[k] = String(num)
+        case .double(let num): mapped[k] = String(num)
+        default: break
+        }
+      }
+      self = .dictionary(mapped)
     } else if let str = try? container.decode(String.self) {
       self = .string(str)
     } else {

@@ -61,17 +61,23 @@ extension OmniHubNetworkTests {
 
       let health = try await client.health()
       #expect(health.isHealthy)
+      #expect(client.healthTransportTimeouts == (4, 4))
 
       let resp = try await client.search(
         keyword: "沙丘2",
         cloudTypes: ["115", "quark"],
         refresh: true
       )
-      let searchReq = try #require(MockURLProtocol.requests().last?.request)
+      let reqs = MockURLProtocol.requests()
+      #expect(reqs.first?.request.url?.path == "/api/health")
+      #expect(reqs.first?.request.timeoutInterval == 4)
+      let searchReq = try #require(reqs.last?.request)
       #expect(searchReq.value(forHTTPHeaderField: "Authorization") == "Bearer secret-token")
       let components = try #require(
         URLComponents(url: searchReq.url!, resolvingAgainstBaseURL: false))
+      #expect(components.queryItems?.first(where: { $0.name == "kw" })?.value == "沙丘2")
       #expect(components.queryItems?.first(where: { $0.name == "res" })?.value == "merge")
+      #expect(components.queryItems?.first(where: { $0.name == "cloud_types" })?.value == "115,quark")
       #expect(components.queryItems?.first(where: { $0.name == "refresh" })?.value == "true")
 
       // 渠道顺序：115 -> magnet -> custom_drive（未在列表内的渠道完整保留）
@@ -97,13 +103,28 @@ extension OmniHubNetworkTests {
     }
 
     @Test func shareSnapProbeCachesSuccessAndReportsExpiredShares() async throws {
+      let sleepClock = RecordedSleepClock()
       let client = PansouClient(
         baseURL: "https://pansou.example.test",
         configuration: MockURLProtocol.makeConfiguration(),
-        snapBatchDelay: .milliseconds(1)
+        sleep: { try await sleepClock.sleep($0) }
       )
 
+      let concurrencyLock = NSLock()
+      nonisolated(unsafe) var activeCount = 0
+      nonisolated(unsafe) var maxObservedConcurrency = 0
+
       MockURLProtocol.reset { captured in
+        concurrencyLock.lock()
+        activeCount += 1
+        maxObservedConcurrency = max(maxObservedConcurrency, activeCount)
+        concurrencyLock.unlock()
+        defer {
+          concurrencyLock.lock()
+          activeCount -= 1
+          concurrencyLock.unlock()
+        }
+
         let url = captured.request.url!
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let code = comps?.queryItems?.first(where: { $0.name == "share_code" })?.value ?? ""
@@ -111,6 +132,12 @@ extension OmniHubNetworkTests {
           return MockURLProtocol.jsonResponse(
             url: url,
             json: #"{"state":false,"error":"分享已取消"}"#
+          )
+        }
+        if code == "bad-default" {
+          return MockURLProtocol.jsonResponse(
+            url: url,
+            json: #"{"state":false}"#
           )
         }
         return MockURLProtocol.jsonResponse(
@@ -130,25 +157,33 @@ extension OmniHubNetworkTests {
         )
       }
 
+      // 7 条唯一分享码 -> 分为 3 + 3 + 1 三批，批间固定延迟 150ms，并发上限不超过 3
       let results = await client.probeShareSnapshots([
         ("good1", "1234"),
         ("good2", nil),
         ("good3", nil),
         ("bad", nil),
+        ("bad-default", nil),
+        ("good4", nil),
+        ("good5", nil),
         ("good1", "1234"),  // 重复 code 去重且命中缓存
       ])
-      #expect(results.count == 4)
+      #expect(results.count == 7)
       #expect(results["good1"]?.isValid == true)
       #expect(results["good1"]?.formattedSize == "2.00 GB")
       #expect(results["good1"]?.fileCount == 4)
       #expect(results["bad"]?.isValid == false)
       #expect(results["bad"]?.errorMessage == "分享已取消")
-      #expect(MockURLProtocol.requests().count == 4)
+      #expect(results["bad-default"]?.isValid == false)
+      #expect(results["bad-default"]?.errorMessage == "分享已失效")
+      #expect(MockURLProtocol.requests().count == 7)
+      #expect(maxObservedConcurrency <= 3)
+      #expect(sleepClock.sleeps == [.milliseconds(150), .milliseconds(150)])
 
       // 再次请求 good1 必须完全命中内存缓存（不新增网络请求）
       let cached = try await client.fetchShareSnap(shareCode: "good1", receiveCode: "1234")
       #expect(cached.title == "Sample-good1")
-      #expect(MockURLProtocol.requests().count == 4)
+      #expect(MockURLProtocol.requests().count == 7)
     }
   }
 }

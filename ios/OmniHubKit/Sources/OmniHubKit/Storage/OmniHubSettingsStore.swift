@@ -284,14 +284,20 @@ public final class OmniHubSettingsStore: Sendable {
     if host == "localhost" || host == "127.0.0.1" || host == "::1" {
       return true
     }
-    if host.hasPrefix("192.168.") || host.hasPrefix("10.") {
+    let octets = host.split(separator: ".", omittingEmptySubsequences: false).compactMap {
+      Int($0)
+    }
+    guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else {
+      return false
+    }
+    if octets[0] == 10 {
       return true
     }
-    if host.hasPrefix("172.") {
-      let octets = host.split(separator: ".")
-      if octets.count >= 2, let second = Int(octets[1]), (16...31).contains(second) {
-        return true
-      }
+    if octets[0] == 192 && octets[1] == 168 {
+      return true
+    }
+    if octets[0] == 172 && (16...31).contains(octets[1]) {
+      return true
     }
     return false
   }

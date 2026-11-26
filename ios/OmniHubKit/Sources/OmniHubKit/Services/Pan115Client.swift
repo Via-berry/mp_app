@@ -18,6 +18,7 @@ public final class Pan115Client: Sendable {
   public static let directOfflineURLString = "https://115.com/web/lixian/?ct=lixian&ac=add_task_url"
   public static let directShareSnapURLString = "https://webapi.115.com/share/snap"
   public static let directShareReceiveURLString = "https://webapi.115.com/share/receive"
+  public static let defaultOfflineThrottleDelay: Duration = .milliseconds(120)
 
   private static let invalidCredentialErrnos: Set<Int> = [990002, 4_100_026, 911]
   private static let directInvalidCredentialErrnos: Set<Int> = [911, 990002]
@@ -28,6 +29,7 @@ public final class Pan115Client: Sendable {
   private let dian115Client: Dian115Client
   private let transport: OmniHubHTTPTransport
   private let offlineThrottleDelay: Duration
+  private let sleep: @Sendable (Duration) async throws -> Void
   private let statusLock = NSLock()
   private let statusBox = StatusBox()
 
@@ -47,7 +49,8 @@ public final class Pan115Client: Sendable {
     settingsStore: OmniHubSettingsStore = OmniHubSettingsStore(),
     dian115Client: Dian115Client? = nil,
     configuration: URLSessionConfiguration? = nil,
-    offlineThrottleDelay: Duration = .milliseconds(120)
+    offlineThrottleDelay: Duration = Pan115Client.defaultOfflineThrottleDelay,
+    sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
   ) {
     self.keychainStore = keychainStore
     self.settingsStore = settingsStore
@@ -60,6 +63,7 @@ public final class Pan115Client: Sendable {
       configuration: configuration
     )
     self.offlineThrottleDelay = offlineThrottleDelay
+    self.sleep = sleep
   }
 
   /// 凭证探针：`GET https://aps.115.com/natsort/files.php?...`。
@@ -158,6 +162,7 @@ public final class Pan115Client: Sendable {
       )
 
     let cleanShareUrl = shareUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let cleanReceiveCode = receiveCode?.trimmingCharacters(in: .whitespacesAndNewlines)
     let hasOfflineInput =
       (magnetUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
       || !magnetUrls.isEmpty
@@ -166,8 +171,14 @@ public final class Pan115Client: Sendable {
       ? OfflineUrlValidator.collectOfflineUrls(magnetUrl: magnetUrl, magnetUrls: magnetUrls)
       : nil
 
-    if cleanShareUrl.isEmpty, let offlineReport, offlineReport.validUrls.isEmpty {
-      throw Pan115Error.invalidOfflineUrls(offlineReport)
+    if cleanShareUrl.isEmpty {
+      if let offlineReport {
+        if offlineReport.validUrls.isEmpty {
+          throw Pan115Error.invalidOfflineUrls(offlineReport)
+        }
+      } else {
+        throw Pan115Error.invalidOfflineUrls(OfflineUrlCollectionResult())
+      }
     }
 
     let gatewayPayload = Pan115TransferRequest(
@@ -175,7 +186,7 @@ public final class Pan115Client: Sendable {
       cid: targetCid,
       cookie: cookie,
       shareUrl: cleanShareUrl.isEmpty ? nil : cleanShareUrl,
-      receiveCode: (receiveCode?.isEmpty == false) ? receiveCode : nil,
+      receiveCode: (cleanReceiveCode?.isEmpty == false) ? cleanReceiveCode : nil,
       magnetUrl: offlineReport?.validUrls.first,
       magnetUrls: (offlineReport?.validUrls.count ?? 0) > 1 ? offlineReport?.validUrls : nil
     )
@@ -198,19 +209,29 @@ public final class Pan115Client: Sendable {
       }
 
       let message = gatewayResp.resolvedErrorMessage ?? "网关转存失败"
-      if Self.isGatewayCredentialInvalid(errno: gatewayResp.errno, message: message) {
+      let effectiveErrno = gatewayResp.errno ?? gatewayResp.errcode
+      if Self.isGatewayCredentialInvalid(errno: effectiveErrno, message: message) {
         updateCredentialStatus(.offline)
-        throw Pan115Error.credentialOffline(errno: gatewayResp.errno, message: message)
+        throw Pan115Error.credentialOffline(errno: effectiveErrno, message: message)
       }
       // 非凭证失效的网关业务异常 -> 自动回落 115 直连。
     } catch let error as Pan115Error {
       throw error
     } catch let error as Dian115Error {
-      if case .httpError(_, let body) = error,
-        Self.isGatewayCredentialInvalid(errno: nil, message: body)
-      {
-        updateCredentialStatus(.offline)
-        throw Pan115Error.credentialOffline(errno: nil, message: body)
+      if case .httpError(_, let body) = error {
+        if let decoded = try? JSONDecoder().decode(
+          Pan115TransferResponse.self, from: Data(body.utf8))
+        {
+          let effectiveErrno = decoded.errno ?? decoded.errcode
+          let message = decoded.resolvedErrorMessage ?? body
+          if Self.isGatewayCredentialInvalid(errno: effectiveErrno, message: message) {
+            updateCredentialStatus(.offline)
+            throw Pan115Error.credentialOffline(errno: effectiveErrno, message: message)
+          }
+        } else if Self.isGatewayCredentialInvalid(errno: nil, message: body) {
+          updateCredentialStatus(.offline)
+          throw Pan115Error.credentialOffline(errno: nil, message: body)
+        }
       }
       // 其余网关网络/HTTP异常 -> 自动回落 115 直连。
     } catch {
@@ -220,7 +241,7 @@ public final class Pan115Client: Sendable {
     if !cleanShareUrl.isEmpty {
       return try await saveShareDirect(
         shareUrl: cleanShareUrl,
-        receiveCode: receiveCode,
+        receiveCode: cleanReceiveCode,
         cid: targetCid,
         cookie: cookie
       )
@@ -256,7 +277,7 @@ public final class Pan115Client: Sendable {
 
     for (index, link) in report.validUrls.enumerated() {
       if index > 0 {
-        try await Task.sleep(for: offlineThrottleDelay)
+        try await sleep(offlineThrottleDelay)
       }
 
       var request = URLRequest(url: endpointURL)

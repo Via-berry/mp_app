@@ -36,6 +36,14 @@ final class OmniHubHTTPTransport: Sendable {
     }
   }
 
+  var requestTimeout: TimeInterval {
+    session.configuration.timeoutIntervalForRequest
+  }
+
+  var resourceTimeout: TimeInterval {
+    session.configuration.timeoutIntervalForResource
+  }
+
   /// 执行请求并校验 HTTP 状态码，返回原始响应体与 `HTTPURLResponse`。
   func execute(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
     let (data, response) = try await session.data(for: request)
@@ -48,7 +56,13 @@ final class OmniHubHTTPTransport: Sendable {
   /// 判断错误是否属于连接或超时类可重试故障。
   static func isTransientNetworkError(_ error: Error) -> Bool {
     guard let urlError = error as? URLError else { return false }
-    switch urlError.code {
+    return isTransientURLErrorCode(urlError.errorCode)
+  }
+
+  /// 判断 `URLError.errorCode` 是否属于连接或超时类可重试故障。
+  static func isTransientURLErrorCode(_ errorCode: Int) -> Bool {
+    guard let code = URLError.Code(rawValue: errorCode) as URLError.Code? else { return false }
+    switch code {
     case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
       .dnsLookupFailed, .notConnectedToInternet, .internationalRoamingOff,
       .dataNotAllowed, .cannotLoadFromNetwork:

@@ -101,15 +101,13 @@ public enum PansouMetadataParser {
     if lower.contains("dts-hd") || lower.contains("dtshd") {
       return "DTS-HD"
     }
-    if matchesRegex(lower, pattern: #"(?:^|[^a-z0-9])dts(?:[^a-z0-9]|$)"#) || lower.contains("dts")
-    {
+    if matchesRegex(lower, pattern: #"(?:^|[^a-z])dts(?:[^a-z]|$)"#) {
       return "DTS"
     }
     if lower.contains("truehd") {
       return "TrueHD"
     }
-    if matchesRegex(lower, pattern: #"(?:^|[^a-z0-9])aac(?:[^a-z0-9]|$)"#) || lower.contains("aac")
-    {
+    if matchesRegex(lower, pattern: #"(?:^|[^a-z])aac(?:[^a-z]|$)"#) {
       return "AAC"
     }
     if lower.contains("ac3") || lower.contains("eac3") || lower.contains("ddp") {

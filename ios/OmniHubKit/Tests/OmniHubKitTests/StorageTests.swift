@@ -57,6 +57,7 @@ struct StorageTests {
     // 公网 HTTP 安全提醒判定
     #expect(OmniHubSettingsStore.isInsecurePublicHTTP("http://example.com/dian115"))
     #expect(OmniHubSettingsStore.isInsecurePublicHTTP("http://172.32.0.1:8080"))
+    #expect(OmniHubSettingsStore.isInsecurePublicHTTP("http://172.16.attacker.com/dian115"))
     #expect(!OmniHubSettingsStore.isInsecurePublicHTTP("https://mp.215736296.xyz/dian115"))
     #expect(!OmniHubSettingsStore.isInsecurePublicHTTP("http://192.168.50.81:8924"))
     #expect(!OmniHubSettingsStore.isInsecurePublicHTTP("http://10.0.0.2:8924"))
@@ -82,12 +83,24 @@ struct StorageTests {
     )
     cache.set(item, for: "share-1")
 
+    // 无有效链接的结果不写入缓存
+    let emptyItem = Dian115UnlockResult(code: "ok")
+    cache.set(emptyItem, for: "share-empty")
+    #expect(cache.get(shareId: "share-empty") == nil)
+
     // 23 小时 59 分 59 秒内依然命中
     clock.advance(by: 24 * 60 * 60 - 1)
     #expect(cache.get(shareId: "share-1") == item)
 
-    // 达到 24 小时立即失效淘汰
+    // 写入第二条，随后再推进 1 秒使 share-1 达到 24 小时
+    cache.set(item, for: "share-2")
     clock.advance(by: 1)
     #expect(cache.get(shareId: "share-1") == nil)
+    #expect(cache.get(shareId: "share-2") == item)
+
+    // 再次推进 24 小时并验证 purgeExpired 清理计数
+    clock.advance(by: 24 * 60 * 60)
+    #expect(cache.purgeExpired() == 1)
+    #expect(cache.get(shareId: "share-2") == nil)
   }
 }

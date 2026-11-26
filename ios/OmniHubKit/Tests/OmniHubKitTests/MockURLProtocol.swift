@@ -155,3 +155,26 @@ final class TestClock: @unchecked Sendable {
     lock.unlock()
   }
 }
+
+/// 记录异步休眠时长的确定性测试时钟，避免真实等待耗时。
+final class RecordedSleepClock: @unchecked Sendable {
+  private let lock = NSLock()
+  private var recorded: [Duration] = []
+
+  var sleeps: [Duration] {
+    lock.lock()
+    defer { lock.unlock() }
+    return recorded
+  }
+
+  func sleep(_ duration: Duration) async throws {
+    try Task.checkCancellation()
+    record(duration)
+  }
+
+  private func record(_ duration: Duration) {
+    lock.lock()
+    recorded.append(duration)
+    lock.unlock()
+  }
+}

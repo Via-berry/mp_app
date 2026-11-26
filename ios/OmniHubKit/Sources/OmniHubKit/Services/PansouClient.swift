@@ -20,8 +20,13 @@ public final class PansouClient: Sendable {
   private let searchTransport: OmniHubHTTPTransport
   private let snapTransport: OmniHubHTTPTransport
   private let batchDelay: Duration
+  private let sleep: @Sendable (Duration) async throws -> Void
   private let snapCacheLock = NSLock()
   private let snapCacheBox: SnapCacheBox
+
+  var healthTransportTimeouts: (request: TimeInterval, resource: TimeInterval) {
+    (healthTransport.requestTimeout, healthTransport.resourceTimeout)
+  }
 
   private final class SnapCacheBox: @unchecked Sendable {
     var cache: [String: Pan115ShareSnapInfo] = [:]
@@ -31,7 +36,8 @@ public final class PansouClient: Sendable {
   public init(
     settings: OmniHubSettingsStore = OmniHubSettingsStore(),
     configuration: URLSessionConfiguration? = nil,
-    snapBatchDelay: Duration = .milliseconds(150)
+    snapBatchDelay: Duration = .milliseconds(150),
+    sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
   ) {
     self.baseURLProvider = { settings.pansouHost }
     self.bearerTokenProvider = { settings.pansouBearerToken }
@@ -51,6 +57,7 @@ public final class PansouClient: Sendable {
       configuration: configuration
     )
     self.batchDelay = snapBatchDelay
+    self.sleep = sleep
     self.snapCacheBox = SnapCacheBox()
   }
 
@@ -59,7 +66,8 @@ public final class PansouClient: Sendable {
     baseURL: String,
     bearerToken: String = "",
     configuration: URLSessionConfiguration? = nil,
-    snapBatchDelay: Duration = .milliseconds(150)
+    snapBatchDelay: Duration = .milliseconds(150),
+    sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
   ) {
     self.baseURLProvider = { baseURL }
     self.bearerTokenProvider = { bearerToken }
@@ -79,6 +87,7 @@ public final class PansouClient: Sendable {
       configuration: configuration
     )
     self.batchDelay = snapBatchDelay
+    self.sleep = sleep
     self.snapCacheBox = SnapCacheBox()
   }
 
@@ -108,8 +117,12 @@ public final class PansouClient: Sendable {
       URLQueryItem(name: "kw", value: keyword),
       URLQueryItem(name: "res", value: "merge"),
     ]
-    if let cloudTypes, !cloudTypes.isEmpty {
-      queryItems.append(URLQueryItem(name: "cloud_types", value: cloudTypes.joined(separator: ",")))
+    if let cloudTypes {
+      let cleaned = cloudTypes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      if !cleaned.isEmpty {
+        queryItems.append(URLQueryItem(name: "cloud_types", value: cleaned.joined(separator: ",")))
+      }
     }
     if refresh {
       queryItems.append(URLQueryItem(name: "refresh", value: "true"))
@@ -246,7 +259,7 @@ public final class PansouClient: Sendable {
       }
       index = end
       if index < pending.count {
-        try? await Task.sleep(for: batchDelay)
+        try? await sleep(batchDelay)
       }
     }
     return results
@@ -394,6 +407,12 @@ private struct RawSearchData: Decodable {
   private enum CodingKeys: String, CodingKey {
     case total
     case mergedByType = "merged_by_type"
+  }
+
+  init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    total = try container.decodeFlexibleIntIfPresent(forKey: .total)
+    mergedByType = try container.decodeIfPresent([String: [PansouRawItem]].self, forKey: .mergedByType)
   }
 }
 

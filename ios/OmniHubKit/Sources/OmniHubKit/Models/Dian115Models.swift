@@ -356,13 +356,7 @@ public struct Dian115ShareItem: Codable, Sendable, Equatable, Identifiable {
 
   /// 依次回退提取 115 分享链接：`share_url ?? url_115 ?? ""`。
   public var resolvedShareUrl: String {
-    if let shareUrl = shareUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !shareUrl.isEmpty {
-      return shareUrl
-    }
-    if let url115 = url115?.trimmingCharacters(in: .whitespacesAndNewlines), !url115.isEmpty {
-      return url115
-    }
-    return ""
+    firstNonEmptyTrimmed([shareUrl, url115]) ?? ""
   }
 
   /// 从 `urls ?? magnet_urls`、`url`、`magnet_url ?? magnet`、`tag_raw`（仅当包含 `ed2k://` 或 `magnet:?`）统一抽取离线候选链接。
@@ -382,7 +376,7 @@ public struct Dian115ShareItem: Codable, Sendable, Equatable, Identifiable {
       appendUnique(entry)
     }
     appendUnique(url)
-    appendUnique(magnetUrl ?? magnet)
+    appendUnique(firstNonEmptyTrimmed([magnetUrl, magnet]))
 
     if let tagRaw = tagRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
       tagRaw.localizedCaseInsensitiveContains("ed2k://")
@@ -405,8 +399,7 @@ public struct Dian115ShareItem: Codable, Sendable, Equatable, Identifiable {
   public func asUnlockResult() -> Dian115UnlockResult? {
     let resolvedShare = resolvedShareUrl
     let offline = resolvedOfflineUrls
-    let primaryMagnet = magnetUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let effectiveMagnet = !primaryMagnet.isEmpty ? primaryMagnet : (offline.first ?? "")
+    let effectiveMagnet = firstNonEmptyTrimmed([magnetUrl, magnet, offline.first]) ?? ""
     guard !resolvedShare.isEmpty || !effectiveMagnet.isEmpty || !offline.isEmpty else {
       return nil
     }
@@ -576,8 +569,8 @@ public struct Dian115ShareItem: Codable, Sendable, Equatable, Identifiable {
     magnetUrl = try container.decodeIfPresent(String.self, forKey: .magnetUrl)
     magnet = try container.decodeIfPresent(String.self, forKey: .magnet)
     url = try container.decodeIfPresent(String.self, forKey: .url)
-    urls = try container.decodeIfPresent([String].self, forKey: .urls) ?? []
-    magnetUrls = try container.decodeIfPresent([String].self, forKey: .magnetUrls) ?? []
+    urls = try container.decodeFlexibleStringList(forKey: .urls)
+    magnetUrls = try container.decodeFlexibleStringList(forKey: .magnetUrls)
   }
 
   private static func extractProtocolLinks(from text: String) -> [String] {
@@ -858,15 +851,15 @@ public struct Dian115UnlockResult: Codable, Sendable, Equatable {
     detail = try container.decodeIfPresent(String.self, forKey: .detail)
     let rawShare = try container.decodeIfPresent(String.self, forKey: .shareUrl)
     let rawUrl115 = try container.decodeIfPresent(String.self, forKey: .url115)
-    shareUrl = Self.firstNonEmpty([rawShare, rawUrl115]) ?? ""
+    shareUrl = firstNonEmptyTrimmed([rawShare, rawUrl115]) ?? ""
     shareCode = try container.decodeIfPresent(String.self, forKey: .shareCode) ?? ""
     let pwd1 = try container.decodeIfPresent(String.self, forKey: .receiveCode)
     let pwd2 = try container.decodeIfPresent(String.self, forKey: .codePwd)
     let pwd3 = try container.decodeIfPresent(String.self, forKey: .password)
-    receiveCode = Self.firstNonEmpty([pwd1, pwd2, pwd3]) ?? ""
+    receiveCode = firstNonEmptyTrimmed([pwd1, pwd2, pwd3]) ?? ""
     let mag1 = try container.decodeIfPresent(String.self, forKey: .magnetUrl)
     let mag2 = try container.decodeIfPresent(String.self, forKey: .magnet)
-    magnetUrl = Self.firstNonEmpty([mag1, mag2]) ?? ""
+    magnetUrl = firstNonEmptyTrimmed([mag1, mag2]) ?? ""
     let decodedUrls = try container.decodeIfPresent([String].self, forKey: .urls)
     let decodedMagnetUrls = try container.decodeIfPresent([String].self, forKey: .magnetUrls)
     urls = (decodedUrls?.isEmpty == false ? decodedUrls : decodedMagnetUrls) ?? []
@@ -890,16 +883,15 @@ public struct Dian115UnlockResult: Codable, Sendable, Equatable {
     try container.encode(pointsCost, forKey: .pointsCost)
     try container.encodeIfPresent(unlockedAtTimestamp, forKey: .unlockedAtTimestamp)
   }
+}
 
-  private static func firstNonEmpty(_ candidates: [String?]) -> String? {
-    for candidate in candidates {
-      if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty
-      {
-        return trimmed
-      }
+private func firstNonEmptyTrimmed(_ candidates: [String?]) -> String? {
+  for candidate in candidates {
+    if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+      return trimmed
     }
-    return nil
   }
+  return nil
 }
 
 /// 癫影每日签到模式。

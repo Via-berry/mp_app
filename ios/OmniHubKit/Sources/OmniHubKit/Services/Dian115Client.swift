@@ -22,13 +22,19 @@ public final class Dian115Client: Sendable {
   private let sessionAuthTransport: OmniHubHTTPTransport
   private let unlockCache: UnlockCache?
   private let authSessionRetryDelay: Duration
+  private let sleep: @Sendable (Duration) async throws -> Void
+
+  var authTransportTimeouts: (request: TimeInterval, resource: TimeInterval) {
+    (sessionAuthTransport.requestTimeout, sessionAuthTransport.resourceTimeout)
+  }
 
   /// 使用 `OmniHubSettingsStore` 与可选 `UnlockCache` 创建生产或测试客户端。
   public init(
     settings: OmniHubSettingsStore = OmniHubSettingsStore(),
     unlockCache: UnlockCache? = nil,
     configuration: URLSessionConfiguration? = nil,
-    authSessionRetryDelay: Duration = .seconds(1)
+    authSessionRetryDelay: Duration = .seconds(1),
+    sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
   ) {
     self.baseURLProvider = { settings.dian115Host }
     self.transport = OmniHubHTTPTransport(
@@ -43,6 +49,7 @@ public final class Dian115Client: Sendable {
     )
     self.unlockCache = unlockCache
     self.authSessionRetryDelay = authSessionRetryDelay
+    self.sleep = sleep
   }
 
   /// 使用固定基准地址创建客户端（便于单测或定制注入）。
@@ -50,7 +57,8 @@ public final class Dian115Client: Sendable {
     baseURL: String,
     unlockCache: UnlockCache? = nil,
     configuration: URLSessionConfiguration? = nil,
-    authSessionRetryDelay: Duration = .seconds(1)
+    authSessionRetryDelay: Duration = .seconds(1),
+    sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
   ) {
     self.baseURLProvider = { baseURL }
     self.transport = OmniHubHTTPTransport(
@@ -65,6 +73,7 @@ public final class Dian115Client: Sendable {
     )
     self.unlockCache = unlockCache
     self.authSessionRetryDelay = authSessionRetryDelay
+    self.sleep = sleep
   }
 
   /// 健康检查：`GET /health`。
@@ -180,7 +189,7 @@ public final class Dian115Client: Sendable {
           message: result.message,
           detail: result.detail,
           shareUrl: fallback.shareUrl,
-          shareCode: fallback.shareCode,
+          shareCode: fallback.shareCode.isEmpty ? result.shareCode : fallback.shareCode,
           receiveCode: fallback.receiveCode.isEmpty ? result.receiveCode : fallback.receiveCode,
           magnetUrl: fallback.magnetUrl,
           urls: fallback.urls,
@@ -256,16 +265,19 @@ public final class Dian115Client: Sendable {
         }
         return response
       } catch let error as Dian115Error {
-        if case .networkError = error, attempt == 0 {
+        if case .networkError(let code, _) = error,
+          OmniHubHTTPTransport.isTransientURLErrorCode(code),
+          attempt == 0
+        {
           lastError = error
-          try await Task.sleep(for: authSessionRetryDelay)
+          try await sleep(authSessionRetryDelay)
           continue
         }
         throw error
       } catch {
         if OmniHubHTTPTransport.isTransientNetworkError(error), attempt == 0 {
           lastError = error
-          try await Task.sleep(for: authSessionRetryDelay)
+          try await sleep(authSessionRetryDelay)
           continue
         }
         throw error

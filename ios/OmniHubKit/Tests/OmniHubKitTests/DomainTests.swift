@@ -24,9 +24,27 @@ struct DomainTests {
     #expect(!actualMovieKey.contains("/"))
     #expect(!actualMovieKey.contains("="))
 
-    // 电影即便传入非 0 季数也必须规范化为 season = 0
+    // 验证 URL-safe Base64 可用固定密钥 [55, 161, 92, 233] 精确还原为原文
+    let paddedBase64 =
+      actualMovieKey
+      .replacingOccurrences(of: "-", with: "+")
+      .replacingOccurrences(of: "_", with: "/")
+      .padding(
+        toLength: ((actualMovieKey.count + 3) / 4) * 4,
+        withPad: "=",
+        startingAt: 0
+      )
+    let encodedBytes = try #require(Data(base64Encoded: paddedBase64))
+    let decodedString = String(
+      decoding: encodedBytes.enumerated().map { $0.element ^ keys[$0.offset % 4] },
+      as: UTF8.self
+    )
+    #expect(decodedString == "1|tmdb|movie|550|0")
+
+    // 电影即便传入非 0 季数也必须规范化为 season = 0，且媒体类型忽略大小写与空白
     #expect(
       Dian115ResourceKey.encode(mediaType: "movie", tmdbId: 550, season: 3) == expectedMovieKey)
+    #expect(Dian115ResourceKey.encode(mediaType: " TV ", tmdbId: 1399, season: 2) != expectedMovieKey)
 
     // 向量 2: "1|tmdb|tv|1399|2"
     let tvRaw = Array("1|tmdb|tv|1399|2".utf8)
@@ -36,9 +54,9 @@ struct DomainTests {
       .replacingOccurrences(of: "+", with: "-")
       .replacingOccurrences(of: "/", with: "_")
       .replacingOccurrences(of: "=", with: "")
-    #expect(Dian115ResourceKey.encode(mediaType: "tv", tmdbId: 1399, season: 2) == expectedTVKey)
+    #expect(Dian115ResourceKey.encode(mediaType: " TV ", tmdbId: 1399, season: 2) == expectedTVKey)
 
-    // 验证 URL 构造
+    // 验证 URL 构造与无效 tmdbId 回退
     #expect(
       Dian115ResourceKey.verifyPageURL(mediaType: "tv", tmdbId: 1399, season: 2).absoluteString
         == "https://m.dian115.com/r/\(expectedTVKey)"
@@ -51,6 +69,10 @@ struct DomainTests {
       Dian115ResourceKey.verifyPageURL(mediaType: "movie", tmdbId: 0).absoluteString
         == "https://m.dian115.com/"
     )
+    #expect(
+      Dian115ResourceKey.verifyPageURL(mediaType: "tv", tmdbId: -5, season: 1).absoluteString
+        == "https://m.dian115.com/"
+    )
   }
 
   // MARK: - 磁力 / ed2k / 网盘域名防污染
@@ -58,21 +80,33 @@ struct DomainTests {
   @Test func magnetValidationAccepts40HexAnd32Base32AndRejectsTruncated() {
     let hex40 = "magnet:?xt=urn:btih:0123456789abcdefABCDEF0123456789abcdef01&dn=Demo"
     let base32 = "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567&dn=Base32Demo"
+    let base32Lower = "magnet:?xt=urn:btih:abcdefghijklmnopqrstuvwxyz234567&dn=LowerBase32"
     let btmh = "magnet:?xt=urn:btmh:1220abcdef0123456789&dn=V2Demo"
 
     #expect(OfflineUrlValidator.isValidMagnetLink(hex40))
     #expect(OfflineUrlValidator.isValidMagnetLink(base32))
+    #expect(OfflineUrlValidator.isValidMagnetLink(base32Lower))
     #expect(OfflineUrlValidator.isValidMagnetLink(btmh))
 
-    // 截断或非法字符必须被拒绝
+    // 截断、超长或非法字符必须被拒绝
     let truncatedHex39 = "magnet:?xt=urn:btih:0123456789abcdefABCDEF0123456789abcdef0"
+    let overlongHex41 = "magnet:?xt=urn:btih:0123456789abcdefABCDEF0123456789abcdef012"
+    let nonHex40 = "magnet:?xt=urn:btih:0123456789abcdefABCDEF0123456789abcdef0g"
     let truncatedBase32 = "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ23456"
+    let overlongBase32 = "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567A"
     let invalidBase32WithDigits = "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ0189AB"
+    let shortBtmh7 = "magnet:?xt=urn:btmh:1220abc"
+    let nonHexBtmh = "magnet:?xt=urn:btmh:1220abcdzzzz"
     let missingXt = "magnet:?dn=NoHash"
 
     #expect(!OfflineUrlValidator.isValidMagnetLink(truncatedHex39))
+    #expect(!OfflineUrlValidator.isValidMagnetLink(overlongHex41))
+    #expect(!OfflineUrlValidator.isValidMagnetLink(nonHex40))
     #expect(!OfflineUrlValidator.isValidMagnetLink(truncatedBase32))
+    #expect(!OfflineUrlValidator.isValidMagnetLink(overlongBase32))
     #expect(!OfflineUrlValidator.isValidMagnetLink(invalidBase32WithDigits))
+    #expect(!OfflineUrlValidator.isValidMagnetLink(shortBtmh7))
+    #expect(!OfflineUrlValidator.isValidMagnetLink(nonHexBtmh))
     #expect(!OfflineUrlValidator.isValidMagnetLink(missingXt))
   }
 
@@ -81,6 +115,11 @@ struct DomainTests {
       "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp://tracker.115.com:8090/announce"
     #expect(PansouItemType.fromRaw(magnetWith115Tracker, fallbackType: "115") == .magnet)
     #expect(!OfflineUrlValidator.isPanShareDomain(magnetWith115Tracker))
+
+    // 无 scheme 的 115 分享短链仍能正常归类为 115
+    #expect(PansouItemType.fromRaw("115.com/s/sw123?pwd=abcd") == .pan115)
+    #expect(PansouItemType.fromRaw("https://115cdn.com/s/sw456") == .pan115)
+    #expect(PansouItemType.fromRaw("https://anxia.com/s/sw789") == .pan115)
 
     let ed2kWith115Text =
       "ed2k://|file|115.com.sample.movie.2160p.mkv|4294967296|0123456789ABCDEF0123456789ABCDEF|/"
@@ -140,6 +179,14 @@ struct DomainTests {
       OfflineUrlValidator.extractReceiveCode(from: "https://115.com/s/sw1?password=&pwd=2222")
         == "2222"
     )
+    #expect(
+      OfflineUrlValidator.extractReceiveCode(
+        from: "https://115.com/s/sw1?PASSWORD=upper&pwd=2222") == "upper"
+    )
+    #expect(
+      OfflineUrlValidator.extractReceiveCode(
+        from: "https://115.com/s/sw1?note=中文 [1]&pwd=8888&pass=9999") == "8888"
+    )
     #expect(OfflineUrlValidator.extractReceiveCode(from: "https://115.com/s/sw1") == "")
   }
 
@@ -181,10 +228,32 @@ struct DomainTests {
     #expect(meta3.hasChineseSubtitle)
     #expect(meta3.sizeText == "1.2 TB")
 
-    // DVD 不应误判为 DV
-    let dvdMeta = PansouMetadataParser.parse(note: "DVD原盘 720p AAC", url: "")
+    // DVD 不应误判为 DV；DTS5.1 / AAC2.0 需正确识别，Isaac 不应误判为 AAC
+    let dvdMeta = PansouMetadataParser.parse(note: "DVD原盘 720p AAC2.0", url: "")
     #expect(dvdMeta.hdr == nil)
     #expect(dvdMeta.resolution == "720P")
     #expect(dvdMeta.audioCodec == "AAC")
+
+    let extraMeta = PansouMetadataParser.parse(
+      note: "Movie UHD x265 TrueHD Dolby Vision 简繁 第十二季", url: "")
+    #expect(extraMeta.resolution == "4K")
+    #expect(extraMeta.videoCodec == "HEVC")
+    #expect(extraMeta.audioCodec == "TrueHD")
+    #expect(extraMeta.hdr == "DV")
+    #expect(extraMeta.hasChineseSubtitle)
+    #expect(extraMeta.season == 12)
+
+    let fhdDts = PansouMetadataParser.parse(note: "Isaac FHD x264 DTS5.1 国配", url: "")
+    #expect(fhdDts.resolution == "1080P")
+    #expect(fhdDts.videoCodec == "H.264")
+    #expect(fhdDts.audioCodec == "DTS")
+    #expect(fhdDts.hasChineseSubtitle)
+
+    // formatByteSize 覆盖 B / KB / MB / GB / TB
+    #expect(PansouMetadataParser.formatByteSize(512) == "512 B")
+    #expect(PansouMetadataParser.formatByteSize(1536) == "1.50 KB")
+    #expect(PansouMetadataParser.formatByteSize(5 * 1024 * 1024) == "5.00 MB")
+    #expect(PansouMetadataParser.formatByteSize(2 * 1024 * 1024 * 1024) == "2.00 GB")
+    #expect(PansouMetadataParser.formatByteSize(3 * 1024 * 1024 * 1024 * 1024) == "3.00 TB")
   }
 }
