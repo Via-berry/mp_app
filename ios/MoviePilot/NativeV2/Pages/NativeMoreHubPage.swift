@@ -9,6 +9,9 @@ struct NativeMoreHubPage: View {
   let currentLanguage: AppLanguage
   let onNavigate: (NativeWorkspaceDestination) -> Void
   let onOpenSettings: () -> Void
+  // MARK: - OmniHub Hook Begin
+  let onOpenOmniHub: (OmniHubDestination) -> Void
+  // MARK: - OmniHub Hook End
 
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -143,6 +146,17 @@ struct NativeMoreHubPage: View {
         ) { onNavigate(.resources) }
       )
     }
+    // MARK: - OmniHub Hook Begin
+    mediaFlowTiles.append(
+      HubTile(
+        id: "omnihub-cloud-resource-search",
+        title: "网盘资源搜索",
+        subtitle: "癫影 115 · PanSou 多网盘聚合",
+        symbol: "icloud.and.arrow.down.fill",
+        tint: .cyan
+      ) { onOpenOmniHub(.cloudSearch(initialKeyword: nil)) }
+    )
+    // MARK: - OmniHub Hook End
     if canManageDownloads {
       mediaFlowTiles.append(
         HubTile(

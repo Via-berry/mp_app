@@ -17,6 +17,9 @@ struct NativeSettingsHubPage: View {
   let onSelectLanguage: (AppLanguage) -> Void
   let onSwitchServer: () -> Void
   let onLogout: () -> Void
+  // MARK: - OmniHub Hook Begin
+  let onOpenOmniHub: (OmniHubDestination) -> Void
+  // MARK: - OmniHub Hook End
 
   @State private var storage: NativeSettingsStorageBrief?
   @State private var siteCount: Int?
@@ -46,7 +49,10 @@ struct NativeSettingsHubPage: View {
     onOpenPlugins: @escaping () -> Void,
     onSelectLanguage: @escaping (AppLanguage) -> Void,
     onSwitchServer: @escaping () -> Void,
-    onLogout: @escaping () -> Void
+    onLogout: @escaping () -> Void,
+    // MARK: - OmniHub Hook Begin
+    onOpenOmniHub: @escaping (OmniHubDestination) -> Void = { _ in }
+    // MARK: - OmniHub Hook End
   ) {
     self.session = session
     self.snapshot = snapshot
@@ -57,6 +63,9 @@ struct NativeSettingsHubPage: View {
     self.onSelectLanguage = onSelectLanguage
     self.onSwitchServer = onSwitchServer
     self.onLogout = onLogout
+    // MARK: - OmniHub Hook Begin
+    self.onOpenOmniHub = onOpenOmniHub
+    // MARK: - OmniHub Hook End
     if snapshot.user.isSuperuser,
       let cached: NativeSettingsHubOverviewCache = NativePageDataCache.shared.get(
         "settingsHub|overview.v2", session: session)
@@ -96,6 +105,9 @@ struct NativeSettingsHubPage: View {
             memberPlaybackSection
           }
 
+          // MARK: - OmniHub Hook Begin
+          omniHubSection
+          // MARK: - OmniHub Hook End
           notificationAndAssistantSection
           appearanceAndDeviceSection
           accountAndServerSection
@@ -386,6 +398,19 @@ struct NativeSettingsHubPage: View {
     let rate = playbackDefaultRate == 1.0 ? "1.0x" : String(format: "%.2gx", playbackDefaultRate)
     return "\(fill) · \(rate)"
   }
+
+  // MARK: - OmniHub Hook Begin
+  private var omniHubSection: some View {
+    settingsGroup("OmniHub") {
+      navRow(
+        title: "OmniHub 设置",
+        subtitle: "癫影 · PanSou · 115",
+        symbol: "cloud",
+        id: "native-settings-hub-omnihub"
+      ) { onOpenOmniHub(.settings) }
+    }
+  }
+  // MARK: - OmniHub Hook End
 
   // MARK: - 3. 分组二：通知与智能
 

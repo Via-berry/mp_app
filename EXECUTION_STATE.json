@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
-  "current_milestone": "M2",
-  "milestone_status": "completed",
+  "current_milestone": "M3",
+  "milestone_status": "candidate_pending_supervisor_review",
   "milestones": {
     "M0": {
       "name": "基线与规范初始化",
@@ -35,7 +35,16 @@
     },
     "M3": {
       "name": "上游最小钩子接入 (Layer 3)",
-      "status": "pending"
+      "status": "candidate_pending_supervisor_review",
+      "verified_by_supervisor": false,
+      "candidate_commit_message": "feat(m3): mount OmniHub minimal upstream hooks",
+      "hooked_files": [
+        "ios/MoviePilot/NativeV2/Pages/NativeMediaDetailPage.swift",
+        "ios/MoviePilot/NativeV2/NativeV2MainShell.swift",
+        "ios/MoviePilot/NativeV2/Pages/NativeMoreHubPage.swift",
+        "ios/MoviePilot/NativeV2/Pages/NativeSettingsHubPage.swift"
+      ],
+      "notes": "已完成 M3 最小上游钩子接入与本地全量验证，待 Supervisor 独立审查验收"
     },
     "M4": {
       "name": "真机 IPA 构建与合并演练",
@@ -279,6 +288,70 @@
       "duration_seconds": 0.327,
       "diff_range_checked": "e9ad665..64d59ea",
       "includes_swift_format_strict": true
+    }
+  },
+  "m3_verification": {
+    "status": "candidate_pending_supervisor_review",
+    "verified_by_supervisor": false,
+    "hooked_files": [
+      "ios/MoviePilot/NativeV2/Pages/NativeMediaDetailPage.swift",
+      "ios/MoviePilot/NativeV2/NativeV2MainShell.swift",
+      "ios/MoviePilot/NativeV2/Pages/NativeMoreHubPage.swift",
+      "ios/MoviePilot/NativeV2/Pages/NativeSettingsHubPage.swift"
+    ],
+    "swift_format_lint_strict": {
+      "command": "xcrun swift-format lint --strict <4 hooked files>",
+      "exit_code": 0,
+      "status": "passed",
+      "files_checked": 4
+    },
+    "omnihub_m2_checks": {
+      "command": "python3 -m unittest tools/tests/test_omnihub_m2.py -v",
+      "exit_code": 0,
+      "status": "passed",
+      "executed": 10,
+      "failures": 0,
+      "duration_seconds": 0.332
+    },
+    "omnihubkit_tests": {
+      "package": "OmniHubKit",
+      "command": "swift test --package-path ios/OmniHubKit",
+      "exit_code": 0,
+      "status": "passed",
+      "swift_testing": {
+        "tests": 24,
+        "suites": 6,
+        "failures": 0,
+        "duration_seconds": 0.023
+      },
+      "xctest": {
+        "executed": 0,
+        "failures": 0
+      }
+    },
+    "test_core": {
+      "command": "zsh tools/ios/test-core.sh",
+      "exit_code": 0,
+      "status": "passed",
+      "xctest": {
+        "suite": "MoviePilotCorePackageTests.xctest",
+        "executed": 14,
+        "failures": 0,
+        "duration_seconds": 0.009
+      },
+      "swift_testing": {
+        "tests": 429,
+        "suites": 54,
+        "failures": 0,
+        "duration_seconds": 0.934
+      }
+    },
+    "xcodebuild": {
+      "command": "xcodebuild build -project ios/MoviePilot.xcodeproj -scheme MoviePilot -configuration Debug -destination 'generic/platform=iOS' -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' DEVELOPMENT_TEAM=''",
+      "exit_code": 0,
+      "status": "passed",
+      "result": "BUILD SUCCEEDED",
+      "signed": false
     }
   }
 }

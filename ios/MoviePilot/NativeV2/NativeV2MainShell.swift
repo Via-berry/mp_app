@@ -64,6 +64,12 @@ struct NativeV2MainShell<PluginDestination: View>: View {
   @State private var lastTrailingActionAt: Date = .distantPast
   @State private var hasLoadedDiscoveryOnce = false
   @State private var launchSplashTimedOut = false
+  // MARK: - OmniHub Hook Begin
+  @State private var moreOmniHubDestination: OmniHubDestination?
+  @State private var isMoreOmniHubPresented = false
+  @State private var settingsOmniHubDestination: OmniHubDestination?
+  @State private var isSettingsOmniHubPresented = false
+  // MARK: - OmniHub Hook End
 
   /// 首次进入发现页前保持与系统 LaunchScreen 一致的居中 Logo 启动屏，彻底消除首屏加载空窗与浮动控件闪烁。
   private var showsLaunchSplash: Bool {
@@ -399,6 +405,12 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           case .more:
             morePath = []
             showsPlugins = false
+            // MARK: - OmniHub Hook Begin
+            isMoreOmniHubPresented = false
+            moreOmniHubDestination = nil
+            isSettingsOmniHubPresented = false
+            settingsOmniHubDestination = nil
+          // MARK: - OmniHub Hook End
           case .search:
             searchPath = []
           case .sidebarWorkspace:
@@ -607,6 +619,12 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       case .more:
         morePath = []
         showsPlugins = false
+        // MARK: - OmniHub Hook Begin
+        isMoreOmniHubPresented = false
+        moreOmniHubDestination = nil
+        isSettingsOmniHubPresented = false
+        settingsOmniHubDestination = nil
+      // MARK: - OmniHub Hook End
       case .search:
         searchPath = []
       case .sidebarWorkspace:
@@ -1059,7 +1077,13 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           if morePath.last != .settingsHub {
             morePath.append(.settingsHub)
           }
+        },
+        // MARK: - OmniHub Hook Begin
+        onOpenOmniHub: { destination in
+          moreOmniHubDestination = destination
+          isMoreOmniHubPresented = true
         }
+        // MARK: - OmniHub Hook End
       )
       .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
       .nativeDuoPrefersToolbarItems()
@@ -1081,6 +1105,19 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         pluginDestination()
           .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
       }
+      // MARK: - OmniHub Hook Begin
+      .navigationDestination(isPresented: $isMoreOmniHubPresented) {
+        if let moreOmniHubDestination {
+          omniHubDestinationView(moreOmniHubDestination)
+            .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
+        }
+      }
+      .onChange(of: isMoreOmniHubPresented) { presented in
+        if !presented {
+          moreOmniHubDestination = nil
+        }
+      }
+      // MARK: - OmniHub Hook End
     }
     .modifier(
       NativeLegacyBottomClearanceModifier(
@@ -1369,8 +1406,27 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         },
         onSelectLanguage: onSelectLanguage,
         onSwitchServer: onSwitchServer,
-        onLogout: onLogout
+        onLogout: onLogout,
+        // MARK: - OmniHub Hook Begin
+        onOpenOmniHub: { destination in
+          settingsOmniHubDestination = destination
+          isSettingsOmniHubPresented = true
+        }
+        // MARK: - OmniHub Hook End
       )
+      // MARK: - OmniHub Hook Begin
+      .navigationDestination(isPresented: $isSettingsOmniHubPresented) {
+        if let settingsOmniHubDestination {
+          omniHubDestinationView(settingsOmniHubDestination)
+            .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
+        }
+      }
+      .onChange(of: isSettingsOmniHubPresented) { presented in
+        if !presented {
+          settingsOmniHubDestination = nil
+        }
+      }
+    // MARK: - OmniHub Hook End
     case .settings:
       NativeSystemSettingsPage(session: session)
     case .systemModule(let domain):
@@ -1397,6 +1453,14 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativePlaybackPreferencesPage(session: session)
     }
   }
+
+  // MARK: - OmniHub Hook Begin
+  /// 解析 OmniHub 原生导航目标（供「更多」网盘资源搜索与设置页 OmniHub 配置入口复用）。
+  @ViewBuilder
+  private func omniHubDestinationView(_ destination: OmniHubDestination) -> some View {
+    OmniHubEntryBridge.destinationView(for: destination)
+  }
+  // MARK: - OmniHub Hook End
 
   /// 在「更多 → 设置中心」导航栈下打开专项设置子页面。
   private func openSettingsDestination(_ destination: NativeWorkspaceDestination) {

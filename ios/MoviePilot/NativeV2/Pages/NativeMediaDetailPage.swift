@@ -31,6 +31,12 @@ struct NativeMediaDetailPage: View {
   @State private var activeEditorTarget: NativeMediaSubscribeEditTarget?
   @State private var actionFeedback: NativeDetailActionFeedback?
   @State private var scrollOffset: CGFloat = 0
+  // MARK: - OmniHub Hook Begin
+  @State private var showsOmniHubSearchSelector = false
+  @State private var pendingOmniHubChannel: OmniHubSearchChannel?
+  @State private var activeOmniHubRoute: OmniHubSearchRoute?
+  @State private var isOmniHubRoutePresented = false
+  // MARK: - OmniHub Hook End
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -250,7 +256,125 @@ struct NativeMediaDetailPage: View {
     } message: { target in
       Text(target.message)
     }
+    // MARK: - OmniHub Hook Begin
+    .sheet(
+      isPresented: $showsOmniHubSearchSelector,
+      onDismiss: {
+        guard let channel = pendingOmniHubChannel else { return }
+        pendingOmniHubChannel = nil
+        guard let detail else { return }
+        switch channel {
+        case .pt:
+          activeOmniHubRoute = .pt(detail)
+          isOmniHubRoutePresented = true
+        case .dian115:
+          activeOmniHubRoute = .omniHub(.dian115(omniHubMediaContext(from: detail)))
+          isOmniHubRoutePresented = true
+        case .pansou:
+          activeOmniHubRoute = .omniHub(.pansou(omniHubMediaContext(from: detail)))
+          isOmniHubRoutePresented = true
+        }
+      }
+    ) {
+      if let detail {
+        OmniHubEntryBridge.searchSelectorSheet(
+          context: omniHubMediaContext(from: detail),
+          allowPTSearch: canSearchResources
+        ) { channel in
+          pendingOmniHubChannel = channel
+          showsOmniHubSearchSelector = false
+        }
+      }
+    }
+    .navigationDestination(isPresented: $isOmniHubRoutePresented) {
+      if let activeOmniHubRoute {
+        omniHubRouteDestinationView(activeOmniHubRoute)
+      }
+    }
+    .onChange(of: isOmniHubRoutePresented) { presented in
+      if !presented {
+        activeOmniHubRoute = nil
+      }
+    }
+    // MARK: - OmniHub Hook End
   }
+
+  // MARK: - OmniHub Hook Begin
+  private enum OmniHubSearchRoute {
+    case pt(MediaDetailPayload)
+    case omniHub(OmniHubDestination)
+  }
+
+  /// 主影视详情页始终允许打开三渠道搜索入口（无 PT search 权限时仅禁用 PT 渠道）。
+  private var canOpenOmniHubSearch: Bool { true }
+
+  private func omniHubMediaContext(from detail: MediaDetailPayload) -> OmniHubMediaContext {
+    let resolvedTitle: String = {
+      if let title = detail.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+        return title
+      }
+      if let seed = identity.seedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !seed.isEmpty
+      {
+        return seed
+      }
+      return ""
+    }()
+    let source = detail.mediaSource ?? identity.source
+    let resolvedTMDBID: Int? = {
+      if let tid = detail.tmdbID, tid > 0 {
+        return tid
+      }
+      let rawID =
+        (detail.mediaID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+          ? detail.mediaID : nil) ?? identity.mediaID
+      if source.lowercased() == "themoviedb",
+        let parsed = Int(rawID.trimmingCharacters(in: .whitespacesAndNewlines)),
+        parsed > 0
+      {
+        return parsed
+      }
+      return nil
+    }()
+    let resolvedYear: String? = {
+      if let year = detail.year?.trimmingCharacters(in: .whitespacesAndNewlines), !year.isEmpty {
+        return year
+      }
+      if let release = detail.releaseDate?.trimmingCharacters(in: .whitespacesAndNewlines),
+        release.count >= 4
+      {
+        return String(release.prefix(4))
+      }
+      return nil
+    }()
+    let resolvedPosterURL =
+      Self.resolveArtwork(detail.posterPath, source: source)
+      ?? Self.resolveArtwork(identity.seedPoster, source: identity.source)
+    return OmniHubMediaContext(
+      title: resolvedTitle,
+      originalTitle: detail.originalTitle,
+      tmdbId: resolvedTMDBID,
+      mediaType: isTelevision(detail) ? "tv" : "movie",
+      year: resolvedYear,
+      posterUrl: resolvedPosterURL
+    )
+  }
+
+  @ViewBuilder
+  private func omniHubRouteDestinationView(_ route: OmniHubSearchRoute) -> some View {
+    switch route {
+    case .pt(let detail):
+      resourceSearchDestination(detail)
+    case .omniHub(let destination):
+      switch destination {
+      case .dian115, .pansou:
+        OmniHubEntryBridge.destinationView(for: destination)
+      case .cloudSearch, .settings:
+        EmptyView()
+      }
+    }
+  }
+  // MARK: - OmniHub Hook End
 
   /// 当前账号具备订阅权限时才展示显式订阅动作，权限仍由后端最终校验。
   private var canSubscribe: Bool {
@@ -529,7 +653,9 @@ struct NativeMediaDetailPage: View {
     let hasPlay = (status.itemID?.isEmpty == false)
     let useSingleRow =
       (containerWidth >= 680 || isCompactLandscape) && !dynamicTypeSize.isAccessibilitySize
-    if canSubscribe || canSearchResources || hasPlay {
+    // MARK: - OmniHub Hook Begin
+    if canSubscribe || canSearchResources || hasPlay || canOpenOmniHubSearch {
+      // MARK: - OmniHub Hook End
       let layout =
         useSingleRow
         ? AnyLayout(HStackLayout(spacing: 10))
@@ -560,7 +686,9 @@ struct NativeMediaDetailPage: View {
           .accessibilityIdentifier("native-media-detail-play")
         }
 
-        if canSubscribe || canSearchResources {
+        // MARK: - OmniHub Hook Begin
+        if canSubscribe || canSearchResources || canOpenOmniHubSearch {
+          // MARK: - OmniHub Hook End
           HStack(spacing: 10) {
             if canSubscribe {
               if tv {
@@ -699,21 +827,21 @@ struct NativeMediaDetailPage: View {
               }
             }
 
-            if canSearchResources {
-              NavigationLink {
-                resourceSearchDestination(detail)
-              } label: {
-                detailCapsuleLabel(
-                  title: "搜索资源",
-                  symbol: "magnifyingglass",
-                  prominent: !hasPlay && !canSubscribe,
-                  accentFilled: false
-                )
-              }
-              .buttonStyle(.plain)
-              .accessibilityLabel("搜索站点资源")
-              .accessibilityIdentifier("native-media-detail-search-resources")
+            // MARK: - OmniHub Hook Begin
+            Button {
+              showsOmniHubSearchSelector = true
+            } label: {
+              detailCapsuleLabel(
+                title: "搜索资源",
+                symbol: "magnifyingglass",
+                prominent: !hasPlay && !canSubscribe,
+                accentFilled: false
+              )
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("搜索资源")
+            .accessibilityIdentifier("native-media-detail-search-resources")
+            // MARK: - OmniHub Hook End
           }
         }
       }
