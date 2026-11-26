@@ -1,0 +1,30 @@
+{
+  "repository": "jxxghp/MoviePilot-App",
+  "branch": "v2",
+  "commit": "a0057255bff2a8093a82f4bbc4b1300b8076f46f",
+  "short_commit": "a005725",
+  "version": "2.0.5",
+  "git_describe": "v2.0.5-1-ga005725",
+  "handoff_reference_version": "2.0.3",
+  "captured_at": "2026-11-26T14:26:51Z",
+  "origin_url": "https://github.com/jxxghp/MoviePilot-App.git",
+  "upstream_url": "https://github.com/jxxghp/MoviePilot-App.git",
+  "test_core_result": {
+    "command": "zsh tools/ios/test-core.sh",
+    "exit_code": 0,
+    "status": "passed",
+    "xctest_executed": 14,
+    "xctest_failures": 0,
+    "swift_testing_tests": 429,
+    "swift_testing_suites": 54,
+    "log_path": "/tmp/moviepilot-m0-baseline-test.log"
+  },
+  "toolchain": {
+    "developer_dir": "/Applications/Xcode.app/Contents/Developer",
+    "xcode": "26.4",
+    "xcode_build": "17E192",
+    "swift": "6.3 (swiftlang-6.3.0.123.5 clang-2100.0.123.102)",
+    "swift_driver": "1.148.6",
+    "xcodegen": "2.48.0"
+  }
+}
