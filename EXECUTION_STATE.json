@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
-  "current_milestone": "M1",
+  "current_milestone": "M2",
   "milestone_status": "candidate_completed_pending_supervisor_review",
   "milestones": {
     "M0": {
@@ -13,12 +13,13 @@
     },
     "M1": {
       "name": "纯业务核心包 ios/OmniHubKit/",
-      "status": "candidate_completed_pending_supervisor_review",
+      "status": "completed",
       "previous_candidate_commit": "7f476d4c2ca146dd4967e1400b13f7d8d400d3c7",
       "candidate_commit": "c08e7bbc0d2353b2cbb389f75f1b9a8e478f0cc7",
       "short_commit": "c08e7bb",
-      "verified_by_supervisor": false,
-      "supervisor_verdict": "pending",
+      "verified_by_supervisor": true,
+      "supervisor_verdict": "approve",
+      "verified_at": "2026-11-27T00:17:27+08:00",
       "notes": "M1 core package reviewed, fixed, and locally verified; supervisor has NOT yet reviewed or accepted M1."
     },
     "M2": {
@@ -151,7 +152,7 @@
   "m1_verification": {
     "commit": "c08e7bbc0d2353b2cbb389f75f1b9a8e478f0cc7",
     "short_commit": "c08e7bb",
-    "verified_by_supervisor": false,
+    "verified_by_supervisor": true,
     "omnihubkit_tests": {
       "command": "swift test --package-path ios/OmniHubKit",
       "exit_code": 0,
