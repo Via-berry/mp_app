@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
-  "current_milestone": "M0",
-  "milestone_status": "completed",
+  "current_milestone": "M1",
+  "milestone_status": "candidate_completed_pending_supervisor_review",
   "milestones": {
     "M0": {
       "name": "基线与规范初始化",
@@ -13,11 +13,13 @@
     },
     "M1": {
       "name": "纯业务核心包 ios/OmniHubKit/",
-      "status": "candidate_pending_supervisor_review",
-      "candidate_commit": "7f476d4c2ca146dd4967e1400b13f7d8d400d3c7",
-      "short_commit": "7f476d4",
+      "status": "candidate_completed_pending_supervisor_review",
+      "previous_candidate_commit": "7f476d4c2ca146dd4967e1400b13f7d8d400d3c7",
+      "candidate_commit": "c08e7bbc0d2353b2cbb389f75f1b9a8e478f0cc7",
+      "short_commit": "c08e7bb",
       "verified_by_supervisor": false,
-      "notes": "Pre-existing candidate commit for ios/OmniHubKit; untouched in M0 finalization and NOT yet accepted by supervisor."
+      "supervisor_verdict": "pending",
+      "notes": "M1 core package reviewed, fixed, and locally verified; supervisor has NOT yet reviewed or accepted M1."
     },
     "M2": {
       "name": "独立原生 UI 层 ios/MoviePilot/OmniHub/",
@@ -143,6 +145,44 @@
         "suites": 54,
         "failures": 0,
         "duration_seconds": 0.832
+      }
+    }
+  },
+  "m1_verification": {
+    "commit": "c08e7bbc0d2353b2cbb389f75f1b9a8e478f0cc7",
+    "short_commit": "c08e7bb",
+    "verified_by_supervisor": false,
+    "omnihubkit_tests": {
+      "command": "swift test --package-path ios/OmniHubKit",
+      "exit_code": 0,
+      "status": "passed",
+      "warnings": 0,
+      "swift_testing": {
+        "tests": 24,
+        "suites": 6,
+        "failures": 0,
+        "duration_seconds": 0.029
+      },
+      "xctest": {
+        "executed": 0,
+        "failures": 0
+      }
+    },
+    "test_core": {
+      "command": "zsh tools/ios/test-core.sh",
+      "exit_code": 0,
+      "status": "passed",
+      "xctest": {
+        "suite": "MoviePilotCorePackageTests.xctest",
+        "executed": 14,
+        "failures": 0,
+        "duration_seconds": 0.008
+      },
+      "swift_testing": {
+        "tests": 429,
+        "suites": 54,
+        "failures": 0,
+        "duration_seconds": 0.884
       }
     }
   }
