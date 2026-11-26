@@ -2,7 +2,7 @@
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
   "current_milestone": "M2",
-  "milestone_status": "M2_pending",
+  "milestone_status": "candidate_completed_pending_supervisor_review",
   "milestones": {
     "M0": {
       "name": "基线与规范初始化",
@@ -24,7 +24,12 @@
     },
     "M2": {
       "name": "独立原生 UI 层 ios/MoviePilot/OmniHub/",
-      "status": "pending"
+      "status": "candidate_completed_pending_supervisor_review",
+      "candidate_commit": "64d59eadf301b52710400551081c1d07e35a693a",
+      "short_commit": "64d59ea",
+      "verified_by_supervisor": false,
+      "supervisor_verdict": "pending",
+      "notes": "M2 independent native UI layer implemented, mounted via XcodeGen, compiled on MoviePilot scheme, and locally verified; supervisor has NOT yet reviewed or accepted M2."
     },
     "M3": {
       "name": "上游最小钩子接入 (Layer 3)",
@@ -185,6 +190,63 @@
         "failures": 0,
         "duration_seconds": 0.884
       }
+    }
+  },
+  "m2_verification": {
+    "commit": "64d59eadf301b52710400551081c1d07e35a693a",
+    "short_commit": "64d59ea",
+    "verified_by_supervisor": false,
+    "xcodegen": {
+      "command": "cd ios && xcodegen generate",
+      "exit_code": 0,
+      "status": "passed"
+    },
+    "xcodebuild": {
+      "command": "xcodebuild build -project ios/MoviePilot.xcodeproj -scheme MoviePilot -configuration Debug -destination 'generic/platform=iOS' -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' DEVELOPMENT_TEAM=''",
+      "exit_code": 0,
+      "status": "passed",
+      "omnihub_warnings": 0
+    },
+    "omnihubkit_tests": {
+      "command": "swift test --package-path ios/OmniHubKit",
+      "exit_code": 0,
+      "status": "passed",
+      "swift_testing": {
+        "tests": 24,
+        "suites": 6,
+        "failures": 0,
+        "duration_seconds": 0.023
+      },
+      "xctest": {
+        "executed": 0,
+        "failures": 0
+      }
+    },
+    "test_core": {
+      "command": "zsh tools/ios/test-core.sh",
+      "exit_code": 0,
+      "status": "passed",
+      "xctest": {
+        "suite": "MoviePilotCorePackageTests.xctest",
+        "executed": 14,
+        "failures": 0,
+        "duration_seconds": 0.008
+      },
+      "swift_testing": {
+        "tests": 429,
+        "suites": 54,
+        "failures": 0,
+        "duration_seconds": 0.999
+      }
+    },
+    "omnihub_m2_checks": {
+      "command": "python3 -m unittest tools/tests/test_omnihub_m2.py -v",
+      "exit_code": 0,
+      "status": "passed",
+      "executed": 10,
+      "failures": 0,
+      "duration_seconds": 0.732,
+      "includes_swift_format_strict": true
     }
   }
 }
