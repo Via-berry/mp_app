@@ -8,6 +8,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 OMNIHUB_UI_ROOT = REPO_ROOT / "ios" / "MoviePilot" / "OmniHub"
 PROJECT_YML = REPO_ROOT / "ios" / "project.yml"
 VERIFY_IPA = REPO_ROOT / "tools" / "ios" / "verify-ipa.py"
+M2_DIFF_RANGE = "e9ad665..64d59ea"
 
 
 class OmniHubM2ArchitectureTests(unittest.TestCase):
@@ -129,21 +130,44 @@ class OmniHubM2ArchitectureTests(unittest.TestCase):
         self.assertIn("- package: OmniHubKit", yml)
         self.assertIn("PRODUCT_BUNDLE_IDENTIFIER: com.moviepilot.app", yml)
 
-    def test_no_upstream_swift_files_modified_in_m2(self) -> None:
-        status = subprocess.check_output(
-            ["git", "status", "--porcelain", "--", "ios/MoviePilot", "tools/ios/verify-ipa.py"],
+    def _diff_name_only(self, *paths: str) -> list[str]:
+        output = subprocess.check_output(
+            ["git", "diff", "--name-only", M2_DIFF_RANGE, "--", *paths],
             cwd=REPO_ROOT,
             text=True,
         )
-        for line in status.splitlines():
-            if not line.strip():
-                continue
-            path_part = line[3:].strip()
-            if path_part.startswith("ios/MoviePilot/OmniHub"):
-                continue
-            self.fail(f"Unexpected upstream modification in M2: {line}")
+        return [line.strip() for line in output.splitlines() if line.strip()]
+
+    def test_no_upstream_swift_files_modified_in_m2(self) -> None:
+        moviepilot_changed = self._diff_name_only("ios/MoviePilot")
+        unexpected = [
+            p for p in moviepilot_changed if not p.startswith("ios/MoviePilot/OmniHub/")
+        ]
+        self.assertEqual(
+            unexpected,
+            [],
+            f"Unexpected ios/MoviePilot changes outside OmniHub in {M2_DIFF_RANGE}: {unexpected}",
+        )
+
+        native_v2_changed = self._diff_name_only("ios/MoviePilot/NativeV2")
+        self.assertEqual(
+            native_v2_changed,
+            [],
+            f"ios/MoviePilot/NativeV2/** must have zero changes in {M2_DIFF_RANGE}: {native_v2_changed}",
+        )
 
     def test_verify_ipa_unchanged(self) -> None:
+        protected_paths = [
+            "tools/ios/verify-ipa.py",
+            "ios/Package.swift",
+            "ios/MoviePilot/NativeV2",
+        ]
+        changed = self._diff_name_only(*protected_paths)
+        self.assertEqual(
+            changed,
+            [],
+            f"Protected paths must be unchanged in {M2_DIFF_RANGE}: {changed}",
+        )
         text = VERIFY_IPA.read_text(encoding="utf-8")
         self.assertIn("com.moviepilot.app", text)
 
