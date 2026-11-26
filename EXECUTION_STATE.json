@@ -2,7 +2,7 @@
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
   "current_milestone": "M2",
-  "milestone_status": "candidate_completed_pending_supervisor_review",
+  "milestone_status": "completed",
   "milestones": {
     "M0": {
       "name": "基线与规范初始化",
@@ -24,12 +24,14 @@
     },
     "M2": {
       "name": "独立原生 UI 层 ios/MoviePilot/OmniHub/",
-      "status": "candidate_completed_pending_supervisor_review",
+      "status": "completed",
       "candidate_commit": "64d59eadf301b52710400551081c1d07e35a693a",
       "short_commit": "64d59ea",
-      "verified_by_supervisor": false,
-      "supervisor_verdict": "pending",
-      "notes": "M2 independent native UI layer implemented, mounted via XcodeGen, compiled on MoviePilot scheme, and locally verified; supervisor has NOT yet reviewed or accepted M2."
+      "verification_commit": "ae0bfdf2afc4519b5d428e3c01418b21e5551a88",
+      "verified_by_supervisor": true,
+      "supervisor_verdict": "approve",
+      "verified_at": "2026-11-27T00:49:50+08:00",
+      "notes": "已由 Supervisor 独立审查并验收通过"
     },
     "M3": {
       "name": "上游最小钩子接入 (Layer 3)",
@@ -195,7 +197,34 @@
   "m2_verification": {
     "commit": "64d59eadf301b52710400551081c1d07e35a693a",
     "short_commit": "64d59ea",
-    "verified_by_supervisor": false,
+    "verification_commit": "ae0bfdf2afc4519b5d428e3c01418b21e5551a88",
+    "supervisor_gate_commit": "ae0bfdf",
+    "verified_by_supervisor": true,
+    "verified_at": "2026-11-27T00:49:50+08:00",
+    "supervisor_independent_verification": {
+      "omnihub_m2_checks": {
+        "tests": 10,
+        "failures": 0,
+        "status": "passed"
+      },
+      "OmniHubKit": {
+        "tests": 24,
+        "suites": 6,
+        "failures": 0,
+        "status": "passed"
+      },
+      "test_core": {
+        "xctest": 14,
+        "swift_testing": 429,
+        "failures": 0,
+        "status": "passed"
+      },
+      "xcodebuild": {
+        "signed": false,
+        "result": "BUILD SUCCEEDED",
+        "status": "passed"
+      }
+    },
     "xcodegen": {
       "command": "cd ios && xcodegen generate",
       "exit_code": 0,
@@ -205,9 +234,11 @@
       "command": "xcodebuild build -project ios/MoviePilot.xcodeproj -scheme MoviePilot -configuration Debug -destination 'generic/platform=iOS' -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' DEVELOPMENT_TEAM=''",
       "exit_code": 0,
       "status": "passed",
+      "result": "BUILD SUCCEEDED",
       "omnihub_warnings": 0
     },
     "omnihubkit_tests": {
+      "package": "OmniHubKit",
       "command": "swift test --package-path ios/OmniHubKit",
       "exit_code": 0,
       "status": "passed",
@@ -245,7 +276,8 @@
       "status": "passed",
       "executed": 10,
       "failures": 0,
-      "duration_seconds": 0.732,
+      "duration_seconds": 0.327,
+      "diff_range_checked": "e9ad665..64d59ea",
       "includes_swift_format_strict": true
     }
   }
