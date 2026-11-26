@@ -2,7 +2,7 @@
   "schema_version": 1,
   "project": "MoviePilot-App-v2-OmniHub",
   "current_milestone": "M3",
-  "milestone_status": "candidate_pending_supervisor_review",
+  "milestone_status": "completed",
   "milestones": {
     "M0": {
       "name": "基线与规范初始化",
@@ -35,16 +35,20 @@
     },
     "M3": {
       "name": "上游最小钩子接入 (Layer 3)",
-      "status": "candidate_pending_supervisor_review",
-      "verified_by_supervisor": false,
+      "status": "completed",
+      "candidate_commit": "6bbc5142f6b4aa262f3c5ac37a0715236f0528c4",
+      "short_commit": "6bbc514",
       "candidate_commit_message": "feat(m3): mount OmniHub minimal upstream hooks",
+      "verified_by_supervisor": true,
+      "supervisor_verdict": "approve",
+      "verified_at": "2026-11-27T01:10:10+08:00",
       "hooked_files": [
         "ios/MoviePilot/NativeV2/Pages/NativeMediaDetailPage.swift",
         "ios/MoviePilot/NativeV2/NativeV2MainShell.swift",
         "ios/MoviePilot/NativeV2/Pages/NativeMoreHubPage.swift",
         "ios/MoviePilot/NativeV2/Pages/NativeSettingsHubPage.swift"
       ],
-      "notes": "已完成 M3 最小上游钩子接入与本地全量验证，待 Supervisor 独立审查验收"
+      "notes": "已由 Supervisor 独立审查并验收通过"
     },
     "M4": {
       "name": "真机 IPA 构建与合并演练",
@@ -291,8 +295,41 @@
     }
   },
   "m3_verification": {
-    "status": "candidate_pending_supervisor_review",
-    "verified_by_supervisor": false,
+    "commit": "6bbc5142f6b4aa262f3c5ac37a0715236f0528c4",
+    "short_commit": "6bbc514",
+    "status": "completed",
+    "verified_by_supervisor": true,
+    "supervisor_verdict": "approve",
+    "verified_at": "2026-11-27T01:10:10+08:00",
+    "supervisor_independent_verification": {
+      "omnihub_m2_checks": {
+        "tests": 10,
+        "failures": 0,
+        "status": "passed"
+      },
+      "OmniHubKit": {
+        "tests": 24,
+        "suites": 6,
+        "failures": 0,
+        "status": "passed"
+      },
+      "test_core": {
+        "xctest": 14,
+        "swift_testing": 429,
+        "failures": 0,
+        "status": "passed"
+      },
+      "swift_format_lint_strict": {
+        "status": "passed",
+        "files_checked": 4
+      },
+      "xcodebuild": {
+        "signed": false,
+        "destination": "generic/platform=iOS",
+        "result": "BUILD SUCCEEDED",
+        "status": "passed"
+      }
+    },
     "hooked_files": [
       "ios/MoviePilot/NativeV2/Pages/NativeMediaDetailPage.swift",
       "ios/MoviePilot/NativeV2/NativeV2MainShell.swift",
