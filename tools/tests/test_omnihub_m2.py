@@ -1,6 +1,7 @@
 import pathlib
 import re
 import subprocess
+import sys
 import unittest
 
 
@@ -171,6 +172,10 @@ class OmniHubM2ArchitectureTests(unittest.TestCase):
         text = VERIFY_IPA.read_text(encoding="utf-8")
         self.assertIn("com.moviepilot.app", text)
 
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "xcrun swift-format ships with the Apple XCToolchain; macOS CI job `ios` enforces it",
+    )
     def test_swift_format_strict(self) -> None:
         result = subprocess.run(
             ["xcrun", "swift-format", "lint", "--strict", "-r", str(OMNIHUB_UI_ROOT)],

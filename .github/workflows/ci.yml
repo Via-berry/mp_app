@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Verify SSOT sync gate
         run: python3 tools/sync-all.py --check
       - name: Run Python tooling and fixture tests
@@ -37,8 +39,11 @@ jobs:
         run: xcodebuild -version
       - name: Swift core tests
         run: zsh tools/ios/test-core.sh
-      - name: Swift formatting check
-        run: xcrun swift-format lint --strict ios/NativeDesignSystem/GeneratedTokens.swift
+      - name: Swift formatting check (design tokens and OmniHub)
+        run: >-
+          xcrun swift-format lint --strict --recursive
+          ios/NativeDesignSystem/GeneratedTokens.swift
+          ios/MoviePilot/OmniHub
       - name: Build WidgetKit extension
         run: >-
           xcodebuild build

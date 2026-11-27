@@ -1,0 +1,202 @@
+{
+  "search_response": {
+    "ok": true,
+    "media": {
+      "tmdb_id": 603,
+      "media_type": "movie",
+      "title": "黑客帝国",
+      "year": 1999,
+      "season": null
+    },
+    "total_found": 2,
+    "candidates": [
+      {
+        "source": "dian115",
+        "candidate_id": "ohcand_a1b2c3d4e5f607080910",
+        "display_title": "Matrix.1999.2160p.DV.HEVC.TrueHD.中字",
+        "resolution": "4K",
+        "video_codec": "HEVC",
+        "audio_codec": "TrueHD",
+        "hdr": "DV",
+        "has_chinese_subtitle": true,
+        "size_bytes": 42949672960,
+        "size_human": "40.00 GB",
+        "use_count": 120,
+        "unlock_cost": 0,
+        "recommendation": "4K DV HEVC · 含中字 · 40.00 GB · 使用120次 · 免积分"
+      },
+      {
+        "source": "dian115",
+        "candidate_id": "ohcand_11223344556677889900",
+        "display_title": "Matrix.1999.1080p.H264.AAC",
+        "resolution": "1080P",
+        "video_codec": "H.264",
+        "audio_codec": "AAC",
+        "hdr": null,
+        "has_chinese_subtitle": false,
+        "size_bytes": 5368709120,
+        "size_human": "5.00 GB",
+        "use_count": 5,
+        "unlock_cost": 10,
+        "recommendation": "1080P H.264 · 5.00 GB · 使用5次 · 消耗10积分"
+      }
+    ],
+    "warnings": [],
+    "next_step": "请向用户展示候选资源摘要；用户确认某一项后，调用 omnihub_prepare_action 生成待确认动作。"
+  },
+  "prepare_response": {
+    "ok": true,
+    "action_id": "ohact_sample_0123456789abcdef",
+    "marker": "[omnihub-action:ohact_sample_0123456789abcdef]",
+    "state": "proposed",
+    "summary": "黑客帝国 · Matrix.1999.2160p.DV.HEVC.TrueHD.中字（40.00 GB，免积分），目标：115网盘",
+    "media": {
+      "tmdb_id": 603,
+      "media_type": "movie",
+      "title": "黑客帝国",
+      "year": 1999,
+      "season": null
+    },
+    "candidate": {
+      "source": "dian115",
+      "candidate_id": "ohcand_a1b2c3d4e5f607080910",
+      "display_title": "Matrix.1999.2160p.DV.HEVC.TrueHD.中字",
+      "resolution": "4K",
+      "video_codec": "HEVC",
+      "audio_codec": "TrueHD",
+      "hdr": "DV",
+      "has_chinese_subtitle": true,
+      "size_bytes": 42949672960,
+      "use_count": 120,
+      "unlock_cost": 0,
+      "recommendation": "4K DV HEVC · 含中字 · 40.00 GB · 使用120次 · 免积分"
+    },
+    "operation": {
+      "kind": "unlock_and_transfer",
+      "target": "pan115",
+      "directory_kind": "movie"
+    },
+    "risk": {
+      "spends_points": false,
+      "writes_remote_files": true
+    },
+    "points_cost": 0,
+    "expires_at": 1800000600,
+    "fallback_reason": null,
+    "ask_user_choice_hint": {
+      "recommended": true,
+      "instruction": "请在回复中保留标记 [omnihub-action:ohact_sample_0123456789abcdef] 以便客户端展示交互卡片，并使用 ask_user_choice 或引导用户在客户端点击确认后再执行转存。",
+      "title": "确认解锁并转存到 115 网盘",
+      "message": "黑客帝国 · Matrix.1999.2160p.DV.HEVC.TrueHD.中字（40.00 GB，免积分），目标：115网盘",
+      "options": [
+        {
+          "label": "确认解锁并转存",
+          "value": "confirm:ohact_sample_0123456789abcdef"
+        },
+        {
+          "label": "取消操作",
+          "value": "cancel:ohact_sample_0123456789abcdef"
+        }
+      ]
+    }
+  },
+  "action_detail": {
+    "schema_version": 1,
+    "action_id": "ohact_sample_0123456789abcdef",
+    "state": "proposed",
+    "media": {
+      "tmdb_id": 603,
+      "media_type": "movie",
+      "title": "黑客帝国",
+      "year": 1999,
+      "season": null
+    },
+    "candidate": {
+      "source": "dian115",
+      "candidate_id": "ohcand_a1b2c3d4e5f607080910",
+      "display_title": "Matrix.1999.2160p.DV.HEVC.TrueHD.中字",
+      "resolution": "4K",
+      "video_codec": "HEVC",
+      "audio_codec": "TrueHD",
+      "hdr": "DV",
+      "has_chinese_subtitle": true,
+      "size_bytes": 42949672960,
+      "use_count": 120,
+      "unlock_cost": 0,
+      "recommendation": "4K DV HEVC · 含中字 · 40.00 GB · 使用120次 · 免积分"
+    },
+    "operation": {
+      "kind": "unlock_and_transfer",
+      "target": "pan115",
+      "directory_kind": "movie"
+    },
+    "risk": {
+      "spends_points": false,
+      "writes_remote_files": true
+    },
+    "expires_at": 1800000600,
+    "fallback_reason": null,
+    "updated_at": 1800000000
+  },
+  "action_claim": {
+    "schema_version": 1,
+    "action_id": "ohact_sample_0123456789abcdef",
+    "state": "claimed",
+    "source": "dian115",
+    "claim_token": "ohclm_synthetic_claim_token_001",
+    "claim_version": 1,
+    "expires_at": 1800000600,
+    "media": {
+      "tmdb_id": 603,
+      "media_type": "movie",
+      "title": "黑客帝国",
+      "year": 1999,
+      "season": null
+    },
+    "operation": {
+      "kind": "unlock_and_transfer",
+      "target": "pan115",
+      "directory_kind": "movie"
+    },
+    "risk": {
+      "spends_points": false,
+      "writes_remote_files": true
+    },
+    "execution": {
+      "share_id": "synthetic_share_001",
+      "resource_id": "synthetic_res_001",
+      "share_kind": "115",
+      "file_name": "Matrix.1999.2160p.DV.HEVC.TrueHD.中字",
+      "season": null,
+      "share_url": "https://share.example.invalid/s/synthetic01",
+      "receive_code": null,
+      "offline_urls": [],
+      "expected_unlock_cost": 0
+    }
+  },
+  "action_result_success": {
+    "schema_version": 1,
+    "action_id": "ohact_sample_0123456789abcdef",
+    "state": "succeeded",
+    "stage": "transfer",
+    "success": true,
+    "error_category": null,
+    "message": "已成功转存 1 个文件到 115 网盘电影目录",
+    "added_count": 1,
+    "already_exists_count": 0,
+    "transferred_directory": "/电影/黑客帝国"
+  },
+  "action_result_failure": {
+    "schema_version": 1,
+    "action_id": "ohact_sample_0123456789abcdef",
+    "state": "failed",
+    "stage": "unlock",
+    "success": false,
+    "error_category": "turnstile_required",
+    "message": "需要完成 Cloudflare Turnstile 验证后继续",
+    "added_count": 0,
+    "already_exists_count": 0,
+    "transferred_directory": null
+  },
+  "hidden_agent_result_message": "[omnihub-action-result]\naction_id: ohact_sample_0123456789abcdef\nstate: succeeded\nstage: transfer\nsuccess: true\nadded_count: 1\nalready_exists_count: 0\ntransferred_directory: /电影/黑客帝国\nmessage: 已成功转存 1 个文件到 115 网盘电影目录"
+}
