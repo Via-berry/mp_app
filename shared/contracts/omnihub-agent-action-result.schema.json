@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://moviepilot.invalid/schemas/omnihub-agent-action-result.schema.json",
+  "title": "OmniHub Agent Action Result Contract v1",
+  "description": "Execution result callback payload submitted by the native executor without raw share secrets.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "action_id",
+    "state",
+    "stage",
+    "success",
+    "message",
+    "added_count",
+    "already_exists_count"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "action_id": {
+      "$ref": "omnihub-agent-action.schema.json#/$defs/actionId"
+    },
+    "state": {
+      "$ref": "omnihub-agent-action.schema.json#/$defs/actionState"
+    },
+    "stage": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^\\S+$"
+    },
+    "success": {
+      "type": "boolean"
+    },
+    "error_category": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^\\S+$"
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "\\S"
+    },
+    "added_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "already_exists_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "transferred_directory": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "\\S"
+    }
+  }
+}

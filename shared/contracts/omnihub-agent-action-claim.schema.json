@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://moviepilot.invalid/schemas/omnihub-agent-action-claim.schema.json",
+  "title": "OmniHub Agent Action Claim Contract v1",
+  "description": "Claim response payload containing only execution and validation metadata needed by the native executor; excludes cookies, Bearer tokens, JWTs, Keychain secrets, and unrelated user data.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "action_id",
+    "state",
+    "source",
+    "claim_token",
+    "claim_version",
+    "expires_at",
+    "media",
+    "operation",
+    "risk",
+    "execution"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "action_id": {
+      "$ref": "omnihub-agent-action.schema.json#/$defs/actionId"
+    },
+    "state": {
+      "$ref": "omnihub-agent-action.schema.json#/$defs/actionState"
+    },
+    "source": {
+      "$ref": "omnihub-agent-action.schema.json#/$defs/candidateSource"
+    },
+    "claim_token": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 256,
+      "pattern": "^\\S+$"
+    },
+    "claim_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "media": {
+      "$ref": "omnihub-agent-action.schema.json#/$defs/media"
+    },
+    "operation": {
+      "$ref": "omnihub-agent-action.schema.json#/$defs/operation"
+    },
+    "risk": {
+      "$ref": "omnihub-agent-action.schema.json#/$defs/risk"
+    },
+    "execution": {
+      "$ref": "#/$defs/execution"
+    }
+  },
+  "$defs": {
+    "execution": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["share_id", "share_kind", "expected_unlock_cost"],
+      "properties": {
+        "share_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "\\S"
+        },
+        "resource_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "\\S"
+        },
+        "share_kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^\\S+$"
+        },
+        "file_name": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        },
+        "season": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "share_url": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "^https?://\\S+$"
+        },
+        "receive_code": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "\\S"
+        },
+        "offline_urls": {
+          "type": ["array", "null"],
+          "maxItems": 200,
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "pattern": "^(?:magnet:\\?|ed2k://|https?://)\\S+$"
+          }
+        },
+        "expected_unlock_cost": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}
