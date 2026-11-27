@@ -209,61 +209,98 @@ struct Dian115ShareCard: View {
   }
 
   private var actionRow: some View {
-    HStack(spacing: 8) {
+    Group {
       if let unlock = effectiveUnlock {
-        Button {
-          onTransfer(unlock)
-        } label: {
-          Label("转存到 115", systemImage: "square.and.arrow.down.on.square")
-            .font(.caption.weight(.semibold))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(OmniHubTheme.accentColor)
-
-        Button {
-          copyPrimaryLink(from: unlock)
-        } label: {
-          Label("复制链接", systemImage: "doc.on.doc")
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-        }
-        .buttonStyle(.bordered)
-
-        if !unlock.receiveCode.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
           Button {
-            OmniHubClipboard.copy(unlock.receiveCode)
-            onCopyFeedback("已复制提取码：\(unlock.receiveCode)")
+            onTransfer(unlock)
           } label: {
-            Text("复制提取码")
+            Label("转存到 115", systemImage: "square.and.arrow.down.on.square")
               .font(.caption.weight(.semibold))
-              .padding(.horizontal, 8)
+              .frame(maxWidth: .infinity)
               .padding(.vertical, 8)
           }
-          .buttonStyle(.bordered)
+          .buttonStyle(.borderedProminent)
+          .tint(OmniHubTheme.accentColor)
+
+          unlockedCopyRow(unlock)
         }
       } else {
-        Button(action: onUnlock) {
-          HStack(spacing: 6) {
-            if isUnlocking {
-              ProgressView()
-                .controlSize(.small)
-            } else {
-              Image(systemName: "lock.open.fill")
+        HStack {
+          Button(action: onUnlock) {
+            HStack(spacing: 6) {
+              if isUnlocking {
+                ProgressView()
+                  .controlSize(.small)
+              } else {
+                Image(systemName: "lock.open.fill")
+              }
+              Text(isUnlocking ? "正在解锁…" : "解锁资源")
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
             }
-            Text(isUnlocking ? "正在解锁…" : "解锁资源")
-              .font(.caption.weight(.semibold))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
           }
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 8)
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+          .tint(OmniHubTheme.accentColor)
+          .disabled(isUnlocking)
+
+          Spacer(minLength: 0)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(OmniHubTheme.accentColor)
-        .disabled(isUnlocking)
       }
     }
+  }
+
+  /// 已解锁资源的复制操作行：与转存按钮分离，常规尺寸下保持单行紧凑排布，超大辅助字体下自动回退为纵向排布。
+  @ViewBuilder
+  private func unlockedCopyRow(_ unlock: Dian115UnlockResult) -> some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        copyLinkButton(unlock)
+        if !unlock.receiveCode.isEmpty {
+          copyReceiveCodeButton(unlock.receiveCode)
+        }
+        Spacer(minLength: 0)
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        copyLinkButton(unlock)
+        if !unlock.receiveCode.isEmpty {
+          copyReceiveCodeButton(unlock.receiveCode)
+        }
+      }
+    }
+  }
+
+  /// 复制主链接按钮，确保文案保持单行展示。
+  private func copyLinkButton(_ unlock: Dian115UnlockResult) -> some View {
+    Button {
+      copyPrimaryLink(from: unlock)
+    } label: {
+      Label("复制链接", systemImage: "doc.on.doc")
+        .font(.caption.weight(.semibold))
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+    .buttonStyle(.bordered)
+    .controlSize(.small)
+  }
+
+  /// 复制提取码按钮，确保文案保持单行展示。
+  private func copyReceiveCodeButton(_ receiveCode: String) -> some View {
+    Button {
+      OmniHubClipboard.copy(receiveCode)
+      onCopyFeedback("已复制提取码：\(receiveCode)")
+    } label: {
+      Text("复制提取码")
+        .font(.caption.weight(.semibold))
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+    .buttonStyle(.bordered)
+    .controlSize(.small)
   }
 
   private func copyPrimaryLink(from unlock: Dian115UnlockResult) {

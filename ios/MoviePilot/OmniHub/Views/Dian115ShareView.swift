@@ -15,6 +15,8 @@ struct Dian115ShareView: View {
   @State private var isLoading = true
   @State private var errorMessage: String?
   @State private var unlockingShareId: String?
+  @State private var autoTransferringShareIds: Set<String> = []
+  @State private var autoTransferredShareIds: Set<String> = []
   @State private var feedbackBanner: (tone: OmniHubFeedbackBanner.Tone, message: String)?
 
   @State private var turnstileTarget: TurnstilePendingTarget?
@@ -124,8 +126,7 @@ struct Dian115ShareView: View {
         },
         onFallbackUnlockSucceeded: {
           Task {
-            await store.notifyUnlockCacheUpdated()
-            await loadSharesOnly()
+            await handleTurnstileFallbackUnlockSucceeded(for: target.share)
           }
         }
       )
@@ -434,6 +435,7 @@ struct Dian115ShareView: View {
     }
   }
 
+  /// 发起用户触发的癫影分享解锁，并在解锁成功后自动尝试转存到 115。
   private func unlockShare(_ share: Dian115ShareItem, turnstileToken: String?) async {
     unlockingShareId = share.id
     defer { unlockingShareId = nil }
@@ -442,7 +444,7 @@ struct Dian115ShareView: View {
     let activeSeason = filter.season ?? share.season ?? context.season
 
     do {
-      _ = try await store.unlockDian115Share(
+      let unlockResult = try await store.unlockDian115Share(
         shareId: share.id,
         resourceId: share.resourceId,
         turnstileToken: turnstileToken,
@@ -452,6 +454,8 @@ struct Dian115ShareView: View {
       )
       feedbackBanner = (.success, "解锁成功，凭据已缓存 24 小时")
       await loadSharesOnly()
+      let refreshedItem = shares.first(where: { $0.id == share.id }) ?? share
+      await autoTransferUnlockedShare(item: refreshedItem, unlock: unlockResult)
     } catch Dian115Error.turnstileRequired {
       turnstileTarget = TurnstilePendingTarget(
         id: share.id,
@@ -462,6 +466,74 @@ struct Dian115ShareView: View {
       )
     } catch {
       feedbackBanner = (.error, store.humanReadableError(error))
+    }
+  }
+
+  /// 处理 Turnstile 兜底解锁成功回调：先刷新缓存与列表，再解析最新解锁结果并尝试自动转存。
+  private func handleTurnstileFallbackUnlockSucceeded(for share: Dian115ShareItem) async {
+    await store.notifyUnlockCacheUpdated()
+    await loadSharesOnly()
+    let refreshedItem = shares.first(where: { $0.id == share.id }) ?? share
+    guard
+      let resolvedUnlock = store.cachedUnlockResult(for: share.id)
+        ?? refreshedItem.asUnlockResult()
+    else {
+      feedbackBanner = (.warning, "解锁成功，但未返回可转存链接")
+      return
+    }
+    await autoTransferUnlockedShare(item: refreshedItem, unlock: resolvedUnlock)
+  }
+
+  /// 解锁成功后按规范化计划自动调用 115 转存路径，并保留解锁状态与反馈提示。
+  private func autoTransferUnlockedShare(
+    item: Dian115ShareItem,
+    unlock: Dian115UnlockResult
+  ) async {
+    guard !autoTransferringShareIds.contains(item.id),
+      !autoTransferredShareIds.contains(item.id)
+    else {
+      return
+    }
+    autoTransferringShareIds.insert(item.id)
+    defer { autoTransferringShareIds.remove(item.id) }
+
+    let plan = Dian115AutoTransferPlan.make(
+      item: item,
+      unlock: unlock,
+      fallbackTitle: context.preferredKeyword,
+      mediaType: context.mediaType
+    )
+
+    guard plan.isTransferable else {
+      feedbackBanner = (.warning, "解锁成功，但未返回可转存链接")
+      return
+    }
+
+    guard store.pan115HasCookie else {
+      feedbackBanner = (.warning, "解锁成功，但 115 尚未登录；请先登录 115 或稍后手动点击“转存到 115”")
+      return
+    }
+
+    do {
+      let result = try await store.performPan115Transfer(
+        mediaType: plan.mediaType,
+        shareItem: plan.shareItem,
+        shareUrl: plan.shareUrl,
+        receiveCode: plan.receiveCode,
+        magnetUrl: plan.magnetUrl,
+        magnetUrls: plan.magnetUrls
+      )
+      let detail = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+      if result.success {
+        autoTransferredShareIds.insert(item.id)
+        let message = detail.isEmpty ? "解锁成功，已自动转存到 115" : "解锁成功，\(detail)"
+        feedbackBanner = (.success, message)
+      } else {
+        let reason = detail.isEmpty ? "115 转存未成功" : detail
+        feedbackBanner = (.error, "解锁成功，但自动转存失败：\(reason)")
+      }
+    } catch {
+      feedbackBanner = (.error, "解锁成功，但自动转存失败：\(store.humanReadableError(error))")
     }
   }
 
