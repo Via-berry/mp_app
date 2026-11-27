@@ -38,6 +38,13 @@ from tools.orchestrator.agy_runner import (
     sanitize_stderr_line_for_log,
 )
 from tools.orchestrator.redaction import REDACTED, redact_text, redact_value
+from tools.orchestrator.routing import (
+    GEMINI_HIGH_PROFILE,
+    GEMINI_XHIGH_PROFILE,
+    WORKBUDDY_PROFILE,
+    RoutingSignals,
+    route_worker,
+)
 from tools.orchestrator.server import (
     DASHBOARD_HTML_PATH,
     DashboardRequestHandler,
@@ -2493,6 +2500,525 @@ class ServerAndDashboardTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+
+class RoutingPolicyAndAutoRouteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.runtime_dir = Path(self.tmp.name) / ".orchestrator"
+        self.store = StateStore(runtime_dir=self.runtime_dir)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_workbuddy_eligible_low_risk_examples(self) -> None:
+        for change_kind in ("docs", "ui", "test", "refactor", "UI"):
+            decision = route_worker(
+                {
+                    "expected_files": 2,
+                    "expected_net_lines": 150,
+                    "deterministic_gate": True,
+                    "change_kind": change_kind,
+                    "risk_flags": ["ui-sync"],
+                    "cross_module": False,
+                    "write_scope_count": 2,
+                }
+            )
+            self.assertEqual(decision.worker_profile, WORKBUDDY_PROFILE)
+            self.assertEqual(decision.fallback_profile, GEMINI_HIGH_PROFILE)
+            self.assertTrue(decision.route_reason)
+            self.assertLessEqual(len(decision.route_reason), 240)
+            self.assertNotEqual(decision.worker_profile, GEMINI_XHIGH_PROFILE)
+
+        sig_obj = RoutingSignals(
+            expected_files=1,
+            expected_net_lines=0,
+            deterministic_gate=True,
+            change_kind="docs",
+            risk_flags=(),
+            cross_module=False,
+            write_scope_count=1,
+        )
+        obj_decision = route_worker(sig_obj)
+        self.assertEqual(obj_decision.worker_profile, WORKBUDDY_PROFILE)
+        self.assertEqual(obj_decision.fallback_profile, GEMINI_HIGH_PROFILE)
+
+    def test_workbuddy_rejected_and_gemini4_high_forced_cases(self) -> None:
+        base_ok: Dict[str, Any] = {
+            "expected_files": 1,
+            "expected_net_lines": 40,
+            "deterministic_gate": True,
+            "change_kind": "test",
+            "risk_flags": [],
+            "cross_module": False,
+            "write_scope_count": 1,
+        }
+
+        sensitive_flags = (
+            "security",
+            "credentials",
+            "auth",
+            "authorization",
+            "keychain",
+            "cookie",
+            "token",
+            "concurrency",
+            "state_machine",
+            "migration",
+            "protocol",
+            "shared_contract",
+            "cross_module",
+            "multi_module",
+            "persistence",
+            "database",
+            "network_boundary",
+            "critical",
+            "state-machine",
+            "auth_token",
+        )
+        for flag in sensitive_flags:
+            payload = dict(base_ok, risk_flags=[flag])
+            dec = route_worker(payload)
+            self.assertEqual(dec.worker_profile, GEMINI_HIGH_PROFILE, msg=f"Flag {flag} should force gemini4_high")
+            self.assertIsNone(dec.fallback_profile)
+
+        rejection_variants: List[Dict[str, Any]] = [
+            {"cross_module": True},
+            {"cross_module": "false"},
+            {"cross_module": None},
+            {"expected_files": 0},
+            {"expected_files": 3},
+            {"expected_files": -1},
+            {"expected_files": True},
+            {"expected_files": "1"},
+            {"expected_files": None},
+            {"expected_net_lines": -1},
+            {"expected_net_lines": 151},
+            {"expected_net_lines": True},
+            {"expected_net_lines": "40"},
+            {"expected_net_lines": None},
+            {"write_scope_count": 3},
+            {"write_scope_count": -1},
+            {"write_scope_count": True},
+            {"write_scope_count": None},
+            {"deterministic_gate": False},
+            {"deterministic_gate": None},
+            {"deterministic_gate": "true"},
+            {"change_kind": "unknown"},
+            {"change_kind": "feature"},
+            {"change_kind": "migration"},
+            {"change_kind": "security"},
+            {"change_kind": "protocol"},
+            {"change_kind": ""},
+            {"change_kind": None},
+            {"change_kind": 123},
+            {"risk_flags": "security"},
+            {"risk_flags": [123]},
+            {"risk_flags": [""]},
+        ]
+        for override in rejection_variants:
+            payload = dict(base_ok, **override)
+            dec = route_worker(payload)
+            self.assertEqual(dec.worker_profile, GEMINI_HIGH_PROFILE, msg=f"Override {override} should force gemini4_high")
+            self.assertIsNone(dec.fallback_profile)
+            self.assertNotEqual(dec.worker_profile, GEMINI_XHIGH_PROFILE)
+
+        # Missing required fields also default to gemini4_high
+        for missing_key in ("expected_files", "expected_net_lines", "deterministic_gate", "change_kind"):
+            partial = dict(base_ok)
+            partial.pop(missing_key)
+            dec = route_worker(partial)
+            self.assertEqual(dec.worker_profile, GEMINI_HIGH_PROFILE)
+            self.assertIsNone(dec.fallback_profile)
+
+    def test_missing_or_invalid_signals_and_never_xhigh_and_no_secret_leak(self) -> None:
+        for bad_signals in (None, {}, [], "bad", 42, RoutingSignals()):
+            dec = route_worker(bad_signals)  # type: ignore[arg-type]
+            self.assertEqual(dec.worker_profile, GEMINI_HIGH_PROFILE)
+            self.assertIsNone(dec.fallback_profile)
+            self.assertNotEqual(dec.worker_profile, GEMINI_XHIGH_PROFILE)
+            self.assertTrue(dec.route_reason)
+
+        # Never auto-selects gemini4_xhigh even with extreme inputs
+        extreme = route_worker(
+            {
+                "expected_files": 50,
+                "expected_net_lines": 5000,
+                "deterministic_gate": False,
+                "change_kind": "security",
+                "risk_flags": ["critical", "security", "auth"],
+                "cross_module": True,
+                "write_scope_count": 10,
+                "escalation_hint": "gemini4_xhigh",
+            }
+        )
+        self.assertEqual(extreme.worker_profile, GEMINI_HIGH_PROFILE)
+        self.assertNotEqual(extreme.worker_profile, GEMINI_XHIGH_PROFILE)
+
+        # Secrets in risk_flags or change_kind must be redacted from decision output
+        leaky = route_worker(
+            {
+                "expected_files": 1,
+                "expected_net_lines": 20,
+                "deterministic_gate": True,
+                "change_kind": "Bearer super_secret_kind_999",
+                "risk_flags": ["token=TOP_SECRET_VALUE_123"],
+                "cross_module": False,
+                "write_scope_count": 1,
+            }
+        )
+        self.assertEqual(leaky.worker_profile, GEMINI_HIGH_PROFILE)
+        serialized = json.dumps(leaky.to_dict())
+        self.assertNotIn("TOP_SECRET_VALUE_123", serialized)
+        self.assertNotIn("super_secret_kind_999", serialized)
+
+    def test_route_cli_json_file_and_invalid_inputs(self) -> None:
+        wb_signals = {
+            "expected_files": 1,
+            "expected_net_lines": 35,
+            "deterministic_gate": True,
+            "change_kind": "ui",
+            "risk_flags": [],
+            "cross_module": False,
+            "write_scope_count": 1,
+        }
+        out_json = io.StringIO()
+        with redirect_stdout(out_json):
+            rc = cli.main(["route", "--signals-json", json.dumps(wb_signals)])
+        self.assertEqual(rc, 0)
+        parsed_json = json.loads(out_json.getvalue())
+        self.assertEqual(parsed_json["worker_profile"], WORKBUDDY_PROFILE)
+        self.assertEqual(parsed_json["fallback_profile"], GEMINI_HIGH_PROFILE)
+        self.assertIn("workbuddy_flash", parsed_json["route_reason"])
+
+        signals_file = Path(self.tmp.name) / "signals.json"
+        signals_file.write_text(
+            json.dumps(
+                {
+                    "expected_files": 2,
+                    "expected_net_lines": 80,
+                    "deterministic_gate": True,
+                    "change_kind": "feature",
+                    "cross_module": False,
+                    "write_scope_count": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_file = io.StringIO()
+        with redirect_stdout(out_file):
+            rc_file = cli.main(["route", "--signals-file", str(signals_file)])
+        self.assertEqual(rc_file, 0)
+        parsed_file = json.loads(out_file.getvalue())
+        self.assertEqual(parsed_file["worker_profile"], GEMINI_HIGH_PROFILE)
+        self.assertIsNone(parsed_file["fallback_profile"])
+
+        # Mutually exclusive flags & missing flags fail in argparse (SystemExit code 2)
+        with io.StringIO() as err_buf:
+            orig_stderr = sys.stderr
+            sys.stderr = err_buf
+            try:
+                with self.assertRaises(SystemExit) as cm_both:
+                    cli.main(
+                        [
+                            "route",
+                            "--signals-json",
+                            "{}",
+                            "--signals-file",
+                            str(signals_file),
+                        ]
+                    )
+                self.assertEqual(cm_both.exception.code, 2)
+
+                with self.assertRaises(SystemExit) as cm_none:
+                    cli.main(["route"])
+                self.assertEqual(cm_none.exception.code, 2)
+            finally:
+                sys.stderr = orig_stderr
+
+        # Invalid JSON, non-object JSON, and missing file return exit code 2
+        bad_file = Path(self.tmp.name) / "bad_signals.json"
+        bad_file.write_text("[1, 2, 3]", encoding="utf-8")
+        for argv in (
+            ["route", "--signals-json", "{invalid"],
+            ["route", "--signals-json", '["not-an-object"]'],
+            ["route", "--signals-file", str(bad_file)],
+            ["route", "--signals-file", str(Path(self.tmp.name) / "missing.json")],
+        ):
+            with io.StringIO() as err_buf:
+                orig_stderr = sys.stderr
+                sys.stderr = err_buf
+                try:
+                    rc_bad = cli.main(argv)
+                finally:
+                    sys.stderr = orig_stderr
+                self.assertEqual(rc_bad, 2, msg=f"Expected exit code 2 for {argv}")
+
+    def test_init_auto_route_vs_legacy_and_routing_signals_redaction(self) -> None:
+        plan_file = Path(self.tmp.name) / "auto_route_plan.json"
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t-wb-auto",
+                            "title": "Low-risk UI polish",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["ios/View.swift"],
+                            "gates": ["xcodebuild"],
+                            "status": "queued",
+                            "routing_signals": {
+                                "expected_files": 1,
+                                "expected_net_lines": 45,
+                                "deterministic_gate": True,
+                                "change_kind": "ui",
+                                "cross_module": False,
+                                "api_key": "sk-secret-key-1234567890abcdef",
+                                "notes": "Authorization: Bearer secret_note_token",
+                            },
+                        },
+                        {
+                            "id": "t-wb-keep-existing-meta",
+                            "title": "Low-risk docs with prefilled fallback & reason",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["docs/guide.md"],
+                            "gates": ["markdownlint"],
+                            "status": "queued",
+                            "fallback_profile": "gemini4_xhigh",
+                            "route_reason": "Pinned reason from planner",
+                            "routing_signals": {
+                                "expected_files": 1,
+                                "expected_net_lines": 20,
+                                "deterministic_gate": True,
+                                "change_kind": "docs",
+                                "cross_module": False,
+                            },
+                        },
+                        {
+                            "id": "t-missing-signals",
+                            "title": "Task without routing_signals",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["shared/core-rust/src/lib.rs"],
+                            "gates": ["cargo test"],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "t-invalid-inner-signals",
+                            "title": "Task with invalid inner signal field",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["android/Main.kt"],
+                            "gates": [],
+                            "status": "queued",
+                            "routing_signals": {
+                                "expected_files": "not-an-int",
+                                "expected_net_lines": 10,
+                                "deterministic_gate": True,
+                                "change_kind": "ui",
+                            },
+                        },
+                        {
+                            "id": "t-task-flag-forces-high",
+                            "title": "Task with task-level sensitive risk_flag",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["ios/Auth.swift"],
+                            "gates": ["swift test"],
+                            "status": "queued",
+                            "risk_flags": ["keychain"],
+                            "routing_signals": {
+                                "expected_files": 1,
+                                "expected_net_lines": 20,
+                                "deterministic_gate": True,
+                                "change_kind": "refactor",
+                                "cross_module": False,
+                            },
+                        },
+                        {
+                            "id": "t-explicit-legacy",
+                            "title": "Explicit legacy profile preserved",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["harmony/Index.ets"],
+                            "gates": [],
+                            "status": "queued",
+                            "worker_profile": "legacy",
+                            "routing_signals": {
+                                "expected_files": 1,
+                                "expected_net_lines": 10,
+                                "deterministic_gate": True,
+                                "change_kind": "ui",
+                                "cross_module": False,
+                            },
+                        },
+                        {
+                            "id": "t-explicit-xhigh",
+                            "title": "Explicit xhigh profile preserved",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["shared/core-rust/src/crypto.rs"],
+                            "gates": [],
+                            "status": "queued",
+                            "worker_profile": "gemini4_xhigh",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Without --auto-route: legacy defaults remain completely unchanged, routing_signals preserved & redacted
+        with redirect_stdout(io.StringIO()):
+            rc_leg = cli.main(
+                [
+                    "--runtime-dir",
+                    str(self.runtime_dir),
+                    "init",
+                    "--title",
+                    "Legacy Default Run",
+                    "--plan",
+                    str(plan_file),
+                    "--run-id",
+                    "run-no-auto",
+                ]
+            )
+        self.assertEqual(rc_leg, 0)
+        run_leg = self.store.get_run("run-no-auto")
+        assert run_leg is not None
+        by_id_leg = {t["id"]: t for t in run_leg["tasks"]}
+        self.assertEqual(by_id_leg["t-wb-auto"]["worker_profile"], "legacy")
+        self.assertIsNone(by_id_leg["t-wb-auto"]["fallback_profile"])
+        self.assertIsNone(by_id_leg["t-wb-auto"]["route_reason"])
+        self.assertEqual(by_id_leg["t-wb-auto"]["routing_signals"]["api_key"], REDACTED)
+        self.assertNotIn("secret_note_token", json.dumps(by_id_leg["t-wb-auto"]["routing_signals"]))
+        self.assertEqual(by_id_leg["t-missing-signals"]["worker_profile"], "legacy")
+        self.assertIsNone(by_id_leg["t-missing-signals"]["routing_signals"])
+        self.assertEqual(by_id_leg["t-explicit-xhigh"]["worker_profile"], "gemini4_xhigh")
+
+        # 2. With --auto-route: missing profiles routed, explicit profiles untouched
+        with redirect_stdout(io.StringIO()):
+            rc_auto = cli.main(
+                [
+                    "--runtime-dir",
+                    str(self.runtime_dir),
+                    "init",
+                    "--title",
+                    "Auto Routed Run",
+                    "--plan",
+                    str(plan_file),
+                    "--run-id",
+                    "run-auto",
+                    "--auto-route",
+                ]
+            )
+        self.assertEqual(rc_auto, 0)
+        run_auto = self.store.get_run("run-auto")
+        assert run_auto is not None
+        by_id_auto = {t["id"]: t for t in run_auto["tasks"]}
+
+        # Eligible WorkBuddy task gets workbuddy_flash + fallback gemini4_high + reason
+        wb_task = by_id_auto["t-wb-auto"]
+        self.assertEqual(wb_task["worker_profile"], WORKBUDDY_PROFILE)
+        self.assertEqual(wb_task["fallback_profile"], GEMINI_HIGH_PROFILE)
+        self.assertTrue(wb_task["route_reason"])
+        self.assertEqual(wb_task["routing_signals"]["api_key"], REDACTED)
+
+        # Existing fallback_profile & route_reason are preserved when already present
+        prefilled = by_id_auto["t-wb-keep-existing-meta"]
+        self.assertEqual(prefilled["worker_profile"], WORKBUDDY_PROFILE)
+        self.assertEqual(prefilled["fallback_profile"], "gemini4_xhigh")
+        self.assertEqual(prefilled["route_reason"], "Pinned reason from planner")
+
+        # Missing/invalid signals default to gemini4_high (not legacy), with fallback_profile=None
+        missing_sig = by_id_auto["t-missing-signals"]
+        self.assertEqual(missing_sig["worker_profile"], GEMINI_HIGH_PROFILE)
+        self.assertIsNone(missing_sig["fallback_profile"])
+        self.assertTrue(missing_sig["route_reason"])
+
+        invalid_inner = by_id_auto["t-invalid-inner-signals"]
+        self.assertEqual(invalid_inner["worker_profile"], GEMINI_HIGH_PROFILE)
+        self.assertIsNone(invalid_inner["fallback_profile"])
+
+        # Task-level sensitive risk_flags also force gemini4_high
+        task_flag = by_id_auto["t-task-flag-forces-high"]
+        self.assertEqual(task_flag["worker_profile"], GEMINI_HIGH_PROFILE)
+        self.assertIsNone(task_flag["fallback_profile"])
+
+        # Explicit profiles (including explicit "legacy" and "gemini4_xhigh") are never overridden
+        exp_leg = by_id_auto["t-explicit-legacy"]
+        self.assertEqual(exp_leg["worker_profile"], "legacy")
+        self.assertIsNone(exp_leg["fallback_profile"])
+        self.assertIsNone(exp_leg["route_reason"])
+        exp_xhigh = by_id_auto["t-explicit-xhigh"]
+        self.assertEqual(exp_xhigh["worker_profile"], "gemini4_xhigh")
+
+    def test_routing_signals_validation_and_size_bounding(self) -> None:
+        # Non-object routing_signals must be rejected
+        for bad_val in ("invalid", [1, 2], 42, True):
+            bad_plan = Path(self.tmp.name) / "bad_sig_type.json"
+            bad_plan.write_text(
+                json.dumps(
+                    {
+                        "tasks": [
+                            {
+                                "id": "t1",
+                                "title": "Bad signals type",
+                                "depends_on": [],
+                                "agent": "agy",
+                                "write_scope": [],
+                                "gates": [],
+                                "status": "queued",
+                                "routing_signals": bad_val,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValidationError):
+                self.store.init_run("Bad Signals Type", plan_path=bad_plan, run_id=f"run-bad-{type(bad_val).__name__}")
+
+        # Oversized routing_signals is bounded cleanly and secrets redacted
+        huge_plan = Path(self.tmp.name) / "huge_sig_plan.json"
+        huge_signals: Dict[str, Any] = {
+            "expected_files": 1,
+            "expected_net_lines": 10,
+            "deterministic_gate": True,
+            "change_kind": "docs",
+            "password": "SUPER_SECRET_SIG_PASSWORD",
+            "extra": {f"k{i}": "v" * 200 for i in range(40)},
+        }
+        huge_plan.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t-huge",
+                            "title": "Huge signals",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["docs/a.md"],
+                            "gates": [],
+                            "status": "queued",
+                            "routing_signals": huge_signals,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        run_obj = self.store.init_run("Huge Signals", plan_path=huge_plan, run_id="run-huge-sig", auto_route=True)
+        task = run_obj["tasks"][0]
+        self.assertEqual(task["worker_profile"], WORKBUDDY_PROFILE)
+        self.assertTrue(task["routing_signals"]["truncated"])
+        self.assertLessEqual(
+            len(json.dumps(task["routing_signals"], ensure_ascii=False).encode("utf-8")),
+            4096,
+        )
+        self.assertNotIn("SUPER_SECRET_SIG_PASSWORD", json.dumps(task["routing_signals"]))
 
 
 if __name__ == "__main__":

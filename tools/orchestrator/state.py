@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from .redaction import REDACTED, redact_text, redact_value
+from .routing import route_worker
 
 VALID_SOURCES = ("codex", "codex-subagent", "agy", "reviewer", "system")
 VALID_STATUSES = ("queued", "running", "passed", "failed", "blocked", "skipped")
@@ -25,6 +26,7 @@ VALID_WORKER_PROFILES = ("legacy", "workbuddy_flash", "gemini4_high", "gemini4_x
 MAX_RISK_FLAG_LEN = 64
 MAX_RISK_FLAGS_COUNT = 32
 MAX_ROUTE_REASON_LEN = 240
+MAX_ROUTING_SIGNALS_BYTES = 4096
 
 
 class OrchestratorError(Exception):
@@ -214,10 +216,80 @@ def compute_run_status(tasks: List[Dict[str, Any]], fallback: str = "queued") ->
     return "queued"
 
 
-def _validate_task_profile_fields(task_id: str, item: Dict[str, Any]) -> Dict[str, Any]:
+def _bound_routing_signals(raw_signals: Any, task_id: str) -> Optional[Dict[str, Any]]:
+    """Validate, redact, and bound optional routing_signals metadata on a plan task."""
+    if raw_signals is None:
+        return None
+    if not isinstance(raw_signals, dict):
+        raise ValidationError(
+            f"Task '{task_id}' field 'routing_signals' must be an object or null."
+        )
+    redacted = redact_value(raw_signals, max_str_len=200)
+    if not isinstance(redacted, dict):
+        redacted = {"value": redacted}
+    encoded = json.dumps(redacted, ensure_ascii=False).encode("utf-8")
+    if len(encoded) <= MAX_ROUTING_SIGNALS_BYTES:
+        return redacted
+    keys_preview = [redact_text(str(k), max_len=64) for k in list(redacted.keys())[:20]]
+    return {
+        "truncated": True,
+        "original_size": len(encoded),
+        "max_size": MAX_ROUTING_SIGNALS_BYTES,
+        "key_count": len(redacted),
+        "keys": keys_preview,
+        "summary": f"routing_signals exceeded {MAX_ROUTING_SIGNALS_BYTES} byte limit and were summarized.",
+    }
+
+
+def _build_effective_routing_signals(
+    raw_signals: Optional[Dict[str, Any]],
+    task_risk_flags: List[str],
+    write_scope_count: int,
+) -> Optional[Dict[str, Any]]:
+    """Assemble effective routing signals for auto-routing without mutating raw input."""
+    if raw_signals is None:
+        if task_risk_flags:
+            return {
+                "risk_flags": list(task_risk_flags),
+                "write_scope_count": write_scope_count,
+            }
+        return None
+    effective: Dict[str, Any] = dict(raw_signals)
+    if "write_scope_count" not in effective:
+        effective["write_scope_count"] = write_scope_count
+    if task_risk_flags:
+        sig_flags = effective.get("risk_flags")
+        if "risk_flags" not in effective or sig_flags is None:
+            effective["risk_flags"] = list(task_risk_flags)
+        elif (
+            isinstance(sig_flags, (list, tuple))
+            and len(sig_flags) <= MAX_RISK_FLAGS_COUNT
+            and all(
+                isinstance(flag, str) and flag.strip() and len(flag.strip()) <= MAX_RISK_FLAG_LEN
+                for flag in sig_flags
+            )
+        ):
+            merged = list(sig_flags)
+            seen = {flag.strip().lower() for flag in merged}
+            for flag in task_risk_flags:
+                if flag.strip().lower() not in seen:
+                    merged.append(flag)
+                    seen.add(flag.strip().lower())
+            effective["risk_flags"] = merged
+    return effective
+
+
+def _validate_task_profile_fields(
+    task_id: str,
+    item: Dict[str, Any],
+    *,
+    auto_route: bool = False,
+    write_scope_count: int = 0,
+) -> Dict[str, Any]:
     """Validate optional adaptive worker-profile routing metadata on a plan task."""
     raw_profile = item.get("worker_profile")
-    if raw_profile is None:
+    has_explicit_profile = raw_profile is not None
+    if not has_explicit_profile:
         worker_profile = DEFAULT_WORKER_PROFILE
     else:
         if not isinstance(raw_profile, str):
@@ -242,11 +314,6 @@ def _validate_task_profile_fields(task_id: str, item: Dict[str, Any]) -> Dict[st
             raise ValidationError(
                 f"Task '{task_id}' has invalid fallback_profile '{raw_fallback}'. "
                 f"Expected null or one of: {', '.join(VALID_WORKER_PROFILES)}"
-            )
-        if fallback_profile == worker_profile:
-            raise ValidationError(
-                f"Task '{task_id}' field 'fallback_profile' cannot reference its own "
-                f"worker_profile '{worker_profile}'."
             )
 
     raw_flags = item.get("risk_flags")
@@ -293,15 +360,42 @@ def _validate_task_profile_fields(task_id: str, item: Dict[str, Any]) -> Dict[st
             else None
         )
 
+    raw_signals = item.get("routing_signals")
+    routing_signals = _bound_routing_signals(raw_signals, task_id)
+
+    if auto_route and not has_explicit_profile:
+        effective_signals = _build_effective_routing_signals(
+            raw_signals=raw_signals,
+            task_risk_flags=risk_flags,
+            write_scope_count=write_scope_count,
+        )
+        decision = route_worker(effective_signals)
+        worker_profile = decision.worker_profile
+        if fallback_profile is None:
+            fallback_profile = decision.fallback_profile
+        if route_reason is None:
+            route_reason = decision.route_reason
+
+    if fallback_profile is not None and fallback_profile == worker_profile:
+        raise ValidationError(
+            f"Task '{task_id}' field 'fallback_profile' cannot reference its own "
+            f"worker_profile '{worker_profile}'."
+        )
+
     return {
         "worker_profile": worker_profile,
         "fallback_profile": fallback_profile,
         "risk_flags": risk_flags,
         "route_reason": route_reason,
+        "routing_signals": routing_signals,
     }
 
 
-def _validate_and_order_plan(plan_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _validate_and_order_plan(
+    plan_data: Dict[str, Any],
+    *,
+    auto_route: bool = False,
+) -> List[Dict[str, Any]]:
     """Validate plan JSON tasks, required fields, dependencies, and DAG acyclicity."""
     if not isinstance(plan_data, dict):
         raise ValidationError("Plan JSON root must be an object.")
@@ -345,25 +439,33 @@ def _validate_and_order_plan(plan_data: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not isinstance(write_scope, (list, str)):
             raise ValidationError(f"Task '{task_id}' field 'write_scope' must be a list or string.")
 
-        profile_meta = _validate_task_profile_fields(task_id, item)
+        normalized_write_scope = (
+            [redact_text(str(s)) for s in write_scope]
+            if isinstance(write_scope, list)
+            else ([redact_text(write_scope)] if write_scope.strip() else [])
+        )
+        writer_flag = is_writer_task(item)
+        profile_meta = _validate_task_profile_fields(
+            task_id,
+            item,
+            auto_route=auto_route,
+            write_scope_count=(len(normalized_write_scope) if writer_flag else 0),
+        )
         now = utc_now_iso()
         normalized_task: Dict[str, Any] = {
             "id": task_id,
             "title": redact_text(str(item["title"])),
             "depends_on": [str(dep).strip() for dep in depends_on if str(dep).strip()],
             "agent": str(item["agent"]).strip() or "agy",
-            "write_scope": (
-                [redact_text(str(s)) for s in write_scope]
-                if isinstance(write_scope, list)
-                else ([redact_text(write_scope)] if write_scope.strip() else [])
-            ),
+            "write_scope": normalized_write_scope,
             "gates": [redact_text(str(g)) for g in gates],
             "status": status,
-            "is_writer": is_writer_task(item),
+            "is_writer": writer_flag,
             "worker_profile": profile_meta["worker_profile"],
             "fallback_profile": profile_meta["fallback_profile"],
             "route_reason": profile_meta["route_reason"],
             "risk_flags": profile_meta["risk_flags"],
+            "routing_signals": profile_meta["routing_signals"],
             "backend": None,
             "model": None,
             "conversation_id": None,
@@ -556,6 +658,7 @@ class StateStore:
         title: str,
         plan_path: Optional[Path] = None,
         run_id: Optional[str] = None,
+        auto_route: bool = False,
     ) -> Dict[str, Any]:
         """Create and persist a new run, optionally seeded from a plan JSON file."""
         if not title or not title.strip():
@@ -569,7 +672,7 @@ class StateStore:
                 plan_data = json.loads(plan_file.read_text(encoding="utf-8"))
             except json.JSONDecodeError as exc:
                 raise ValidationError(f"Invalid plan JSON in {plan_file}: {exc}") from exc
-            tasks = _validate_and_order_plan(plan_data)
+            tasks = _validate_and_order_plan(plan_data, auto_route=auto_route)
 
         resolved_run_id = (
             self._safe_path_segment(run_id)
@@ -683,6 +786,7 @@ class StateStore:
                         "fallback_profile": None,
                         "route_reason": None,
                         "risk_flags": [],
+                        "routing_signals": None,
                         "backend": None,
                         "model": None,
                         "conversation_id": None,

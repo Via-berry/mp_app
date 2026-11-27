@@ -17,6 +17,7 @@ if __package__ is None or __package__ == "":
 
 from .agy_runner import VALID_EFFORTS, VALID_MODES, run_agy_task
 from .redaction import redact_text
+from .routing import route_worker
 from .server import serve_forever
 from .state import (
     VALID_SOURCES,
@@ -57,6 +58,8 @@ Worker Profiles (run-agy --worker-profile):
 
 Quick Examples:
   python3 tools/orchestrator/orchestrator.py init --title "Feature Sync" --plan tools/orchestrator/examples/plan.json
+  python3 tools/orchestrator/orchestrator.py init --title "Auto-Routed Run" --plan tools/orchestrator/examples/plan.json --auto-route
+  python3 tools/orchestrator/orchestrator.py route --signals-json '{"expected_files": 1, "expected_net_lines": 40, "deterministic_gate": true, "change_kind": "ui", "cross_module": false, "write_scope_count": 1}'
   python3 tools/orchestrator/orchestrator.py serve --host 127.0.0.1 --port 8765
   python3 tools/orchestrator/orchestrator.py event --run-id RUN --task-id t1 --source codex --status running --message "Starting review"
   python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --schema tools/orchestrator/examples/agy-result.schema.json --mode auto --effort medium
@@ -95,6 +98,36 @@ Quick Examples:
     p_init.add_argument("--title", required=True, help="Human-readable title for the run.")
     p_init.add_argument("--plan", type=Path, default=None, help="Path to plan JSON file.")
     p_init.add_argument("--run-id", default=None, help="Optional explicit run ID (auto-generated if omitted).")
+    p_init.add_argument(
+        "--auto-route",
+        action="store_true",
+        help=(
+            "Opt-in deterministic worker_profile routing for plan tasks missing worker_profile "
+            "(uses each task's optional routing_signals and defaults uncertainty to gemini4_high)."
+        ),
+    )
+
+    # route
+    p_route = subparsers.add_parser(
+        "route",
+        help="Compute deterministic worker_profile routing decision from signals.",
+        description=(
+            "Evaluate routing signals against the deterministic worker-routing policy "
+            "and output a compact JSON decision (worker_profile, fallback_profile, route_reason)."
+        ),
+    )
+    route_input_group = p_route.add_mutually_exclusive_group(required=True)
+    route_input_group.add_argument(
+        "--signals-json",
+        default=None,
+        help="Inline JSON object string containing routing signals.",
+    )
+    route_input_group.add_argument(
+        "--signals-file",
+        type=Path,
+        default=None,
+        help="Path to a JSON file containing a routing signals object.",
+    )
 
     # serve
     p_serve = subparsers.add_parser(
@@ -298,11 +331,36 @@ def main(argv: Optional[List[str]] = None) -> int:
                 title=args.title,
                 plan_path=args.plan,
                 run_id=args.run_id,
+                auto_route=args.auto_route,
             )
             sys.stdout.write(
                 f"Initialized run {run_obj['run_id']} ({run_obj['status']}) "
                 f"with {len(run_obj.get('tasks', []))} task(s).\n"
             )
+            return 0
+
+        if args.command == "route":
+            if args.signals_json is not None:
+                try:
+                    raw_signals = json.loads(args.signals_json)
+                except json.JSONDecodeError as exc:
+                    raise ValidationError(f"Invalid --signals-json: {exc}") from exc
+            else:
+                signals_file = Path(args.signals_file)
+                if not signals_file.exists() or not signals_file.is_file():
+                    raise ValidationError(f"Signals file not found: {signals_file}")
+                try:
+                    raw_signals = json.loads(signals_file.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    raise ValidationError(
+                        f"Invalid JSON in signals file {signals_file}: {exc}"
+                    ) from exc
+
+            if not isinstance(raw_signals, dict):
+                raise ValidationError("Routing signals must be a JSON object.")
+
+            decision = route_worker(raw_signals)
+            sys.stdout.write(json.dumps(decision.to_dict(), indent=2, ensure_ascii=False) + "\n")
             return 0
 
         if args.command == "serve":
