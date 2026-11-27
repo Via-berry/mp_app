@@ -17,6 +17,8 @@ from .redaction import REDACTED, redact_text, redact_value
 VALID_SOURCES = ("codex", "codex-subagent", "agy", "reviewer", "system")
 VALID_STATUSES = ("queued", "running", "passed", "failed", "blocked", "skipped")
 TERMINAL_STATUSES = frozenset({"passed", "failed", "blocked", "skipped"})
+_AD_HOC_ALLOWED_SOURCES = frozenset({"codex", "codex-subagent", "reviewer", "system"})
+MAX_EVENT_DETAILS_BYTES = 8192
 
 
 class OrchestratorError(Exception):
@@ -73,6 +75,86 @@ def is_writer_task(task: Dict[str, Any]) -> bool:
         ]
         return len(non_empty) > 0
     return bool(scope)
+
+
+def format_checkpoint_markdown(checkpoint: Dict[str, Any]) -> str:
+    """Render a concise context-recovery checkpoint as Markdown."""
+    counts = checkpoint.get("counts") or {}
+    lines: List[str] = [
+        f"# Orchestrator Checkpoint: {checkpoint.get('run_id')}",
+        "",
+        f"- **Title**: {checkpoint.get('title')}",
+        f"- **Status**: `{checkpoint.get('status')}`"
+        + (
+            f" (override: `{checkpoint.get('status_override')}`)"
+            if checkpoint.get("status_override")
+            else ""
+        ),
+        f"- **Generated At**: {checkpoint.get('generated_at')}",
+        f"- **Updated At**: {checkpoint.get('updated_at')} (last_seq={checkpoint.get('last_seq', 0)})",
+        (
+            f"- **Counts**: total={counts.get('total', 0)}, passed={counts.get('passed', 0)}, "
+            f"running={counts.get('running', 0)}, queued={counts.get('queued', 0)}, "
+            f"failed={counts.get('failed', 0)}, blocked={counts.get('blocked', 0)}, "
+            f"skipped={counts.get('skipped', 0)}"
+        ),
+        "",
+        "## Current Tasks",
+    ]
+    current_tasks = checkpoint.get("current_tasks") or []
+    if not current_tasks:
+        lines.append("- None")
+    else:
+        for t in current_tasks:
+            conv = f" | conv={t['conversation_id']}" if t.get("conversation_id") else ""
+            step = f" | step={t['current_step']}" if t.get("current_step") else ""
+            lines.append(f"- `{t.get('id')}` ({t.get('agent')}): {t.get('title')}{step}{conv}")
+
+    lines.extend(["", "## Next Ready Tasks"])
+    next_tasks = checkpoint.get("next_tasks") or []
+    if not next_tasks:
+        lines.append("- None")
+    else:
+        for t in next_tasks:
+            role = "writer" if t.get("is_writer") else "read-only"
+            lines.append(f"- `{t.get('id')}` ({t.get('agent')}/{role}): {t.get('title')}")
+
+    lines.extend(["", "## Open Blockers"])
+    blockers = checkpoint.get("open_blockers") or []
+    if not blockers:
+        lines.append("- None")
+    else:
+        for b in blockers:
+            if b.get("scope") == "dependency":
+                deps = ", ".join(f"{d['id']}={d['status']}" for d in b.get("blocked_by") or [])
+                lines.append(f"- `{b.get('task_id')}` waiting on failed/blocked deps: {deps}")
+            else:
+                lines.append(f"- `{b.get('task_id')}` [{b.get('status')}]: {b.get('message')}")
+
+    commits = checkpoint.get("task_commits") or {}
+    convs = checkpoint.get("task_conversation_ids") or {}
+    if commits or convs:
+        lines.extend(["", "## Task Artifacts"])
+        for tid in sorted(set(commits.keys()) | set(convs.keys())):
+            parts: List[str] = []
+            if tid in commits:
+                parts.append(f"commits={', '.join(commits[tid])}")
+            if tid in convs:
+                parts.append(f"conversation_id={convs[tid]}")
+            lines.append(f"- `{tid}`: {'; '.join(parts)}")
+
+    lines.extend(["", "## Recent Events"])
+    recent = checkpoint.get("recent_events") or []
+    if not recent:
+        lines.append("- None")
+    else:
+        for evt in recent:
+            lines.append(
+                f"- [{evt.get('seq')}] `{evt.get('task_id')}` ({evt.get('source')}) "
+                f"`{evt.get('status')}`: {evt.get('message')}"
+            )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def compute_run_status(tasks: List[Dict[str, Any]], fallback: str = "queued") -> str:
@@ -207,6 +289,7 @@ class StateStore:
         self.events_path = self.runtime_dir / "events.jsonl"
         self.lock_path = self.runtime_dir / "state.lock"
         self.logs_dir = self.runtime_dir / "logs"
+        self.checkpoints_dir = self.runtime_dir / "checkpoints"
 
     def ensure_dirs(self) -> None:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -276,6 +359,26 @@ class StateStore:
             os.fsync(handle.fileno())
         os.replace(tmp_path, self.state_path)
 
+    @staticmethod
+    def _bound_details(details: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if details is None:
+            return {}
+        redacted = redact_value(details, max_str_len=2000)
+        if not isinstance(redacted, dict):
+            redacted = {"value": redacted}
+        encoded = json.dumps(redacted, ensure_ascii=False).encode("utf-8")
+        if len(encoded) <= MAX_EVENT_DETAILS_BYTES:
+            return redacted
+        keys_preview = [redact_text(str(k), max_len=64) for k in list(redacted.keys())[:20]]
+        return {
+            "truncated": True,
+            "original_size": len(encoded),
+            "max_size": MAX_EVENT_DETAILS_BYTES,
+            "key_count": len(redacted),
+            "keys": keys_preview,
+            "summary": f"Event details exceeded {MAX_EVENT_DETAILS_BYTES} byte limit and were summarized.",
+        }
+
     def _append_event_unlocked(
         self,
         state: Dict[str, Any],
@@ -301,7 +404,7 @@ class StateStore:
             "kind": kind,
             "step": redact_text(step, max_len=200) if step else None,
             "message": redact_text(message, max_len=1000),
-            "details": redact_value(details, max_str_len=2000) if details is not None else {},
+            "details": self._bound_details(details),
         }
         line = json.dumps(event, ensure_ascii=False) + "\n"
         with open(self.events_path, "a", encoding="utf-8") as handle:
@@ -390,6 +493,8 @@ class StateStore:
         duration_seconds: Optional[float] = None,
         update_task_status: bool = True,
         conversation_id: Optional[str] = None,
+        require_planned_agy: bool = False,
+        disallow_already_running_writer: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Append a normalized event and atomically update task and run state."""
         if source not in VALID_SOURCES:
@@ -419,7 +524,12 @@ class StateStore:
                         target_task = task
                         break
                 if target_task is None:
-                    # Auto-register ad-hoc tasks when no plan pre-declared them.
+                    if require_planned_agy or source not in _AD_HOC_ALLOWED_SOURCES:
+                        raise ValidationError(
+                            f"Unknown task_id '{task_id}' in run '{run_id}'. "
+                            "Writer/agy tasks must be declared in the plan before running."
+                        )
+                    # Auto-register ad-hoc non-writer progress tasks for Codex/reviewer/system only.
                     target_task = {
                         "id": task_id,
                         "title": task_id,
@@ -441,6 +551,12 @@ class StateStore:
                     }
                     tasks.append(target_task)
 
+            if target_task is not None and require_planned_agy:
+                if target_task.get("agent") != "agy":
+                    raise ValidationError(
+                        f"Task '{task_id}' has agent '{target_task.get('agent')}', expected 'agy'."
+                    )
+
             if target_task is not None:
                 raw_conv = conversation_id
                 if raw_conv is None and isinstance(details, dict):
@@ -455,7 +571,21 @@ class StateStore:
                             target_task["conversation_id"] = clean_conv
 
             if target_task is not None and update_task_status:
+                if status == "running":
+                    for dep_id in target_task.get("depends_on") or []:
+                        dep_task = next((t for t in tasks if t.get("id") == dep_id), None)
+                        dep_status = dep_task.get("status") if dep_task else "missing"
+                        if dep_status not in ("passed", "skipped"):
+                            raise ValidationError(
+                                f"Cannot start task '{task_id}': dependency '{dep_id}' has status "
+                                f"'{dep_status}' (must be passed or skipped)."
+                            )
+
                 if status == "running" and target_task.get("is_writer"):
+                    if disallow_already_running_writer and target_task.get("status") == "running":
+                        raise ConcurrencyError(
+                            f"Cannot start writer task '{task_id}': writer task '{task_id}' is already running."
+                        )
                     active_writers = [
                         t["id"]
                         for t in tasks
@@ -490,20 +620,28 @@ class StateStore:
                 if duration_seconds is not None:
                     target_task["duration_seconds"] = duration_seconds
 
-            # Update run summary status and timestamps.
-            if task_id == "__run__" and not tasks:
+            # Update run summary status and timestamps, respecting explicit __run__ overrides.
+            prev_run_status = run_obj.get("status")
+            if task_id == "__run__":
+                run_obj["status_override"] = status
                 run_obj["status"] = status
+            elif run_obj.get("status_override"):
+                run_obj["status"] = run_obj["status_override"]
             else:
                 run_obj["status"] = compute_run_status(tasks, fallback=status)
 
+            new_run_status = run_obj["status"]
             run_obj["updated_at"] = now
-            if run_obj["status"] == "running" and run_obj.get("started_at") is None:
-                run_obj["started_at"] = now
-            elif run_obj["status"] in TERMINAL_STATUSES:
+            if new_run_status == "running":
                 if run_obj.get("started_at") is None:
                     run_obj["started_at"] = now
-                run_obj["finished_at"] = now
-            elif run_obj["status"] == "running":
+                run_obj["finished_at"] = None
+            elif new_run_status in TERMINAL_STATUSES:
+                if run_obj.get("started_at") is None:
+                    run_obj["started_at"] = now
+                if prev_run_status != new_run_status or run_obj.get("finished_at") is None:
+                    run_obj["finished_at"] = now
+            elif new_run_status == "queued":
                 run_obj["finished_at"] = None
 
             state["active_run_id"] = run_id
@@ -523,7 +661,7 @@ class StateStore:
             return run_obj, event
 
     def check_can_start_writer(self, run_id: str, task_id: str) -> None:
-        """Verify run and task exist and starting task_id does not violate single-writer lock."""
+        """Verify run and planned agy task exist, dependencies are met, and single-writer lock is free."""
         with self._locked(exclusive=False):
             state = self._read_state_unlocked()
             runs = state.get("runs", {})
@@ -531,7 +669,27 @@ class StateStore:
                 raise ValidationError(f"Unknown run_id '{run_id}'. Run 'init' first.")
             tasks = runs[run_id].get("tasks", [])
             target = next((t for t in tasks if t.get("id") == task_id), None)
-            if target is not None and target.get("is_writer"):
+            if target is None:
+                raise ValidationError(
+                    f"Unknown task_id '{task_id}' in run '{run_id}'. Target task must exist in the plan."
+                )
+            if target.get("agent") != "agy":
+                raise ValidationError(
+                    f"Task '{task_id}' has agent '{target.get('agent')}', expected 'agy'."
+                )
+            for dep_id in target.get("depends_on") or []:
+                dep_task = next((t for t in tasks if t.get("id") == dep_id), None)
+                dep_status = dep_task.get("status") if dep_task else "missing"
+                if dep_status not in ("passed", "skipped"):
+                    raise ValidationError(
+                        f"Cannot start task '{task_id}': dependency '{dep_id}' has status "
+                        f"'{dep_status}' (must be passed or skipped)."
+                    )
+            if target.get("is_writer"):
+                if target.get("status") == "running":
+                    raise ConcurrencyError(
+                        f"Cannot start writer task '{task_id}': writer task '{task_id}' is already running."
+                    )
                 active_writers = [
                     t["id"]
                     for t in tasks
@@ -544,6 +702,36 @@ class StateStore:
                         f"Cannot start writer task '{task_id}': writer task '{active_writers[0]}' is already running."
                     )
 
+    def _read_events_unlocked(
+        self,
+        run_id: Optional[str] = None,
+        after_seq: int = 0,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        if not self.events_path.exists():
+            return []
+        events: List[Dict[str, Any]] = []
+        with open(self.events_path, "r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(evt, dict):
+                    continue
+                seq = int(evt.get("seq", 0))
+                if seq <= after_seq:
+                    continue
+                if run_id and evt.get("run_id") != run_id:
+                    continue
+                events.append(evt)
+        if limit is not None and limit > 0 and len(events) > limit:
+            return events[-limit:]
+        return events
+
     def read_events(
         self,
         run_id: Optional[str] = None,
@@ -553,30 +741,267 @@ class StateStore:
         """Read normalized events from events.jsonl with optional run/sequence filtering."""
         if not self.events_path.exists():
             return []
-        events: List[Dict[str, Any]] = []
         with self._locked(exclusive=False):
-            if not self.events_path.exists():
-                return []
-            with open(self.events_path, "r", encoding="utf-8") as handle:
-                for raw_line in handle:
-                    line = raw_line.strip()
-                    if not line:
+            return self._read_events_unlocked(run_id=run_id, after_seq=after_seq, limit=limit)
+
+    def load_snapshot(
+        self,
+        requested_run_id: Optional[str] = None,
+        default_run_id: Optional[str] = None,
+        after_seq: Optional[int] = None,
+        event_limit: int = 200,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Read state and matching events atomically under a single shared lock."""
+        with self._locked(exclusive=False):
+            state = self._read_state_unlocked()
+            runs_map: Dict[str, Dict[str, Any]] = state.get("runs", {})
+            selected_id = requested_run_id or default_run_id or state.get("active_run_id")
+            if selected_id and selected_id not in runs_map:
+                selected_id = None
+            if selected_id is None and runs_map:
+                latest = max(runs_map.values(), key=lambda r: r.get("updated_at", ""))
+                selected_id = latest.get("run_id")
+
+            selected_run = runs_map.get(selected_id) if selected_id else None
+            runs_summary: List[Dict[str, Any]] = []
+            for run_item in sorted(
+                runs_map.values(),
+                key=lambda r: r.get("created_at", ""),
+                reverse=True,
+            ):
+                tasks = run_item.get("tasks", [])
+                runs_summary.append(
+                    {
+                        "run_id": run_item.get("run_id"),
+                        "title": run_item.get("title"),
+                        "status": run_item.get("status"),
+                        "created_at": run_item.get("created_at"),
+                        "updated_at": run_item.get("updated_at"),
+                        "task_count": len(tasks),
+                    }
+                )
+
+            events = (
+                self._read_events_unlocked(run_id=selected_id, limit=event_limit)
+                if selected_id
+                else []
+            )
+            delta_events = (
+                self._read_events_unlocked(run_id=selected_id, after_seq=after_seq)
+                if (selected_id and after_seq is not None)
+                else []
+            )
+
+            snapshot = {
+                "active_run_id": state.get("active_run_id"),
+                "default_run_id": default_run_id,
+                "selected_run_id": selected_id,
+                "run": selected_run,
+                "runs": runs_summary,
+                "events": events,
+                "last_seq": int(state.get("last_seq", 0)),
+                "server_time": utc_now_iso(),
+            }
+            return snapshot, delta_events
+
+    def build_checkpoint(self, run_id: str, event_limit: int = 20) -> Dict[str, Any]:
+        """Build a concise, redacted context-recovery checkpoint for a run."""
+        with self._locked(exclusive=False):
+            state = self._read_state_unlocked()
+            runs = state.get("runs", {})
+            if run_id not in runs:
+                raise ValidationError(f"Unknown run_id '{run_id}'.")
+            run_obj = runs[run_id]
+            all_events = self._read_events_unlocked(run_id=run_id)
+
+        tasks = sorted(run_obj.get("tasks", []), key=lambda t: t.get("order", 0))
+        task_by_id = {t.get("id"): t for t in tasks if t.get("id")}
+
+        counts: Dict[str, int] = {s: 0 for s in VALID_STATUSES}
+        for t in tasks:
+            st = str(t.get("status") or "queued")
+            counts[st] = counts.get(st, 0) + 1
+        counts["total"] = len(tasks)
+
+        task_commits: Dict[str, List[str]] = {}
+        task_conversations: Dict[str, str] = {}
+        for t in tasks:
+            tid = t.get("id")
+            conv = t.get("conversation_id")
+            if tid and isinstance(conv, str) and conv.strip():
+                clean_conv = redact_text(conv.strip(), max_len=120)
+                if clean_conv != REDACTED:
+                    task_conversations[tid] = clean_conv
+
+        latest_run_blocker_msg: Optional[str] = None
+        for evt in all_events:
+            tid = evt.get("task_id")
+            details = evt.get("details") if isinstance(evt.get("details"), dict) else {}
+            if tid == "__run__" and evt.get("status") in ("failed", "blocked"):
+                latest_run_blocker_msg = redact_text(str(evt.get("message") or ""), max_len=300)
+            if tid and tid != "__run__":
+                conv = details.get("conversation_id")
+                if isinstance(conv, str) and conv.strip() and tid not in task_conversations:
+                    clean_conv = redact_text(conv.strip(), max_len=120)
+                    if clean_conv != REDACTED:
+                        task_conversations[tid] = clean_conv
+                for commit_key in ("commit", "commit_sha", "sha", "commits"):
+                    raw_val = details.get(commit_key)
+                    if raw_val is None:
                         continue
-                    try:
-                        evt = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(evt, dict):
-                        continue
-                    seq = int(evt.get("seq", 0))
-                    if seq <= after_seq:
-                        continue
-                    if run_id and evt.get("run_id") != run_id:
-                        continue
-                    events.append(evt)
-        if limit is not None and limit > 0 and len(events) > limit:
-            return events[-limit:]
-        return events
+                    candidates = raw_val if isinstance(raw_val, list) else [raw_val]
+                    for cand in candidates:
+                        c_str = redact_text(str(cand).strip(), max_len=80)
+                        if c_str and c_str != REDACTED:
+                            bucket = task_commits.setdefault(tid, [])
+                            if c_str not in bucket:
+                                bucket.append(c_str)
+
+        current_tasks: List[Dict[str, Any]] = []
+        next_tasks: List[Dict[str, Any]] = []
+        open_blockers: List[Dict[str, Any]] = []
+
+        if run_obj.get("status") in ("failed", "blocked"):
+            open_blockers.append(
+                {
+                    "scope": "run",
+                    "task_id": "__run__",
+                    "status": run_obj.get("status"),
+                    "message": latest_run_blocker_msg
+                    or f"Run status is {run_obj.get('status')}",
+                }
+            )
+
+        for t in tasks:
+            tid = str(t.get("id"))
+            st = str(t.get("status") or "queued")
+            deps = list(t.get("depends_on") or [])
+            if st == "running":
+                current_tasks.append(
+                    {
+                        "id": tid,
+                        "title": redact_text(str(t.get("title") or tid), max_len=200),
+                        "agent": t.get("agent"),
+                        "is_writer": bool(t.get("is_writer")),
+                        "current_step": t.get("current_step"),
+                        "last_message": t.get("last_message"),
+                        "conversation_id": task_conversations.get(tid),
+                        "started_at": t.get("started_at"),
+                    }
+                )
+            elif st in ("failed", "blocked"):
+                open_blockers.append(
+                    {
+                        "scope": "task",
+                        "task_id": tid,
+                        "title": redact_text(str(t.get("title") or tid), max_len=200),
+                        "status": st,
+                        "current_step": t.get("current_step"),
+                        "message": t.get("last_message") or f"Task {tid} is {st}",
+                    }
+                )
+            elif st == "queued":
+                dep_statuses = {
+                    dep: (task_by_id[dep].get("status") if dep in task_by_id else "missing")
+                    for dep in deps
+                }
+                if all(ds in ("passed", "skipped") for ds in dep_statuses.values()):
+                    next_tasks.append(
+                        {
+                            "id": tid,
+                            "title": redact_text(str(t.get("title") or tid), max_len=200),
+                            "agent": t.get("agent"),
+                            "is_writer": bool(t.get("is_writer")),
+                            "depends_on": deps,
+                        }
+                    )
+                else:
+                    blocking_deps = [
+                        {"id": dep, "status": ds}
+                        for dep, ds in dep_statuses.items()
+                        if ds in ("failed", "blocked", "missing")
+                    ]
+                    if blocking_deps:
+                        open_blockers.append(
+                            {
+                                "scope": "dependency",
+                                "task_id": tid,
+                                "status": "waiting_on_blocker",
+                                "blocked_by": blocking_deps,
+                            }
+                        )
+
+        recent_slice = all_events[-event_limit:] if event_limit > 0 else []
+        recent_events = [
+            {
+                "seq": e.get("seq"),
+                "timestamp": e.get("timestamp"),
+                "task_id": e.get("task_id"),
+                "source": e.get("source"),
+                "status": e.get("status"),
+                "kind": e.get("kind"),
+                "step": e.get("step"),
+                "message": redact_text(str(e.get("message") or ""), max_len=300),
+            }
+            for e in recent_slice
+        ]
+
+        return {
+            "schema_version": 1,
+            "generated_at": utc_now_iso(),
+            "run_id": run_obj.get("run_id"),
+            "title": redact_text(str(run_obj.get("title") or ""), max_len=240),
+            "status": run_obj.get("status"),
+            "status_override": run_obj.get("status_override"),
+            "created_at": run_obj.get("created_at"),
+            "updated_at": run_obj.get("updated_at"),
+            "started_at": run_obj.get("started_at"),
+            "finished_at": run_obj.get("finished_at"),
+            "last_seq": int(state.get("last_seq", 0)),
+            "counts": counts,
+            "current_tasks": current_tasks,
+            "next_tasks": next_tasks,
+            "task_commits": task_commits,
+            "task_conversation_ids": task_conversations,
+            "open_blockers": open_blockers,
+            "recent_events": recent_events,
+        }
+
+    def write_checkpoint(
+        self,
+        run_id: str,
+        output_path: Optional[Path] = None,
+        event_limit: int = 20,
+    ) -> Tuple[Path, Path, Dict[str, Any]]:
+        """Persist JSON and Markdown context-recovery checkpoints atomically."""
+        checkpoint = self.build_checkpoint(run_id, event_limit=event_limit)
+        if output_path is None:
+            safe_run = self._safe_path_segment(run_id)
+            json_path = self.checkpoints_dir / f"{safe_run}.json"
+            md_path = self.checkpoints_dir / f"{safe_run}.md"
+        else:
+            out = Path(output_path)
+            if out.suffix.lower() == ".md":
+                md_path = out
+                json_path = out.with_suffix(".json")
+            else:
+                json_path = out
+                md_path = out.with_suffix(".md") if out.suffix else Path(f"{out}.md")
+
+        for target_path, content in (
+            (json_path, json.dumps(checkpoint, indent=2, ensure_ascii=False) + "\n"),
+            (md_path, format_checkpoint_markdown(checkpoint)),
+        ):
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_name = f".{target_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            tmp_path = target_path.parent / tmp_name
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target_path)
+
+        return json_path, md_path, checkpoint
 
     def get_run(self, run_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Return a specific run, or the active/latest run if run_id is omitted."""

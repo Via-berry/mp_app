@@ -9,14 +9,60 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .redaction import REDACTED, redact_text, redact_value
+from .redaction import REDACTED, _TOKEN_COUNT_ALLOWLIST, _normalize_key, redact_text, redact_value
 from .state import StateStore, ValidationError
 
 DEFAULT_AGY_BIN = "/opt/homebrew/bin/agy"
 VALID_MODES = ("accept-edits", "auto", "plan")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
-_REASONING_KEYWORDS = ("think", "thought", "reason")
+_REASONING_KEYWORDS = ("think", "thought", "reason", "analysis")
+_REASONING_TEXT_KEYS = frozenset(
+    {
+        "thinking",
+        "thought",
+        "thoughts",
+        "reasoning",
+        "reasoning_content",
+        "reasoning_text",
+        "thinking_text",
+        "thought_text",
+        "analysis",
+        "chain_of_thought",
+        "cot",
+        "internal_reasoning",
+    }
+)
+_EXCLUDED_CONTENT_KEYS = frozenset(
+    {
+        "content",
+        "text",
+        "text_delta",
+        "delta",
+        "thinking",
+        "thought",
+        "thoughts",
+        "reasoning",
+        "reasoning_content",
+        "reasoning_text",
+        "thinking_text",
+        "thought_text",
+        "analysis",
+        "chain_of_thought",
+        "cot",
+        "internal_reasoning",
+    }
+)
+_UNKNOWN_EVENT_SCALAR_ALLOWLIST = (
+    "conversation_id",
+    "session_id",
+    "step_index",
+    "step_type",
+    "tool_name",
+    "state",
+    "status",
+    "result_status",
+)
 _ACTIVE_STATES = frozenset({"ACTIVE", "RUNNING", "IN_PROGRESS", "STARTED", "PENDING"})
 _DONE_STATES = frozenset({"DONE", "COMPLETED", "SUCCESS", "SUCCEEDED", "FINISHED"})
 _ERROR_STATES = frozenset({"FAILED", "ERROR", "FAILURE", "CANCELLED", "CANCELED", "TIMEOUT"})
@@ -115,10 +161,47 @@ def _safe_float(value: Any) -> Optional[float]:
     return None
 
 
+def _is_reasoning_label(value: Any) -> bool:
+    if value is None:
+        return False
+    lowered = str(value).strip().lower()
+    return any(kw in lowered for kw in _REASONING_KEYWORDS)
+
+
+def _extract_event_type(payload: Dict[str, Any]) -> str:
+    raw_event = payload.get("event")
+    event_val: Any = None
+    if isinstance(raw_event, dict):
+        event_val = raw_event.get("type") or raw_event.get("name") or raw_event.get("event")
+    elif raw_event is not None:
+        event_val = raw_event
+    if not event_val:
+        event_val = payload.get("type")
+    return str(event_val or "unknown").strip().lower()
+
+
+def _strip_excluded_fields(value: Any, excluded_keys: frozenset[str] = _EXCLUDED_CONTENT_KEYS) -> Any:
+    """Recursively drop excluded content/reasoning fields at every depth."""
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for raw_key, item in value.items():
+            key_str = str(raw_key)
+            norm = _normalize_key(key_str)
+            if norm not in _TOKEN_COUNT_ALLOWLIST and (
+                norm in excluded_keys or any(kw in norm for kw in ("thinking", "thought", "reasoning"))
+            ):
+                continue
+            out[key_str] = _strip_excluded_fields(item, excluded_keys=excluded_keys)
+        return out
+    if isinstance(value, list):
+        return [_strip_excluded_fields(item, excluded_keys=excluded_keys) for item in value]
+    return value
+
+
 def _sanitize_usage(usage: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(usage, dict):
         return None
-    cleaned = redact_value(usage)
+    cleaned = _strip_excluded_fields(redact_value(usage))
     return cleaned if isinstance(cleaned, dict) else None
 
 
@@ -291,6 +374,41 @@ def _extract_tool_operational_info(
     return extra_details, summary_suffix
 
 
+def _scrub_reasoning_obj(obj: Any) -> Any:
+    """Recursively scrub hidden reasoning content from a redacted log payload."""
+    if isinstance(obj, dict):
+        is_reasoning_event = _is_reasoning_label(_extract_event_type(obj))
+        is_reasoning_step = _is_reasoning_label(obj.get("step_type"))
+        cleaned: Dict[str, Any] = {}
+        for raw_key, val in obj.items():
+            key_str = str(raw_key)
+            norm = _normalize_key(key_str)
+            if norm not in _TOKEN_COUNT_ALLOWLIST and (
+                norm in _REASONING_TEXT_KEYS
+                or any(kw in norm for kw in ("thinking", "thought", "reasoning"))
+            ):
+                cleaned[key_str] = REDACTED
+                continue
+            if (is_reasoning_event or is_reasoning_step) and norm in {
+                "text_delta",
+                "text",
+                "content",
+                "delta",
+                "summary",
+                "output",
+                "message",
+                "payload",
+                "data",
+            }:
+                cleaned[key_str] = REDACTED
+                continue
+            cleaned[key_str] = _scrub_reasoning_obj(val)
+        return cleaned
+    if isinstance(obj, list):
+        return [_scrub_reasoning_obj(item) for item in obj]
+    return obj
+
+
 def sanitize_ndjson_line_for_log(raw_line: str) -> str:
     """Conservatively redact an agy NDJSON line before persisting it to disk.
 
@@ -305,14 +423,8 @@ def sanitize_ndjson_line_for_log(raw_line: str) -> str:
         if not isinstance(parsed, (dict, list)):
             raise ValueError("Non-container JSON line")
         redacted_obj = redact_value(parsed)
-        # Also scrub hidden reasoning text_delta in persisted step_update logs.
-        if isinstance(redacted_obj, dict) and str(redacted_obj.get("event") or "").lower() == "step_update":
-            su = redacted_obj.get("step_update")
-            if isinstance(su, dict):
-                st = str(su.get("step_type") or "").lower()
-                if any(kw in st for kw in _REASONING_KEYWORDS) and "text_delta" in su:
-                    su["text_delta"] = REDACTED
-        return json.dumps(redacted_obj, ensure_ascii=False) + "\n"
+        scrubbed_obj = _scrub_reasoning_obj(redacted_obj)
+        return json.dumps(scrubbed_obj, ensure_ascii=False) + "\n"
     except Exception:
         placeholder = {
             "event": "log_parse_error",
@@ -371,7 +483,7 @@ def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
             "coalesce_kind": None,
         }
 
-    event_type = str(payload.get("event") or payload.get("type") or "unknown").strip().lower()
+    event_type = _extract_event_type(payload)
 
     if event_type == "init":
         init_obj = payload.get("init") if isinstance(payload.get("init"), dict) else {}
@@ -574,7 +686,11 @@ def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
             res_details["usage"] = usage
         if response is not None:
             if isinstance(response, (dict, list)):
-                res_details["response_preview"] = redact_value(response, max_str_len=400)
+                safe_response = _strip_excluded_fields(
+                    redact_value(response, max_str_len=400),
+                    excluded_keys=_REASONING_TEXT_KEYS,
+                )
+                res_details["response_preview"] = safe_response
             else:
                 res_details["response_preview"] = redact_text(str(response), max_len=400)
 
@@ -590,20 +706,55 @@ def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
             "coalesce_kind": None,
         }
 
-    # Unknown structured event fallback: keep safe operational summary only.
-    safe_payload = {
-        k: redact_value(v, max_str_len=200)
-        for k, v in payload.items()
-        if str(k).lower() not in {"thinking", "thought", "reasoning"}
-    }
+    # Unknown structured event fallback: allowlist safe operational keys only.
+    safe_details: Dict[str, Any] = {}
+    if isinstance(payload.get("event"), str) and payload["event"].strip():
+        safe_details["event"] = redact_text(payload["event"].strip(), max_len=80)
+    elif event_type != "unknown":
+        safe_details["event"] = redact_text(event_type, max_len=80)
+    if isinstance(payload.get("type"), str) and payload["type"].strip():
+        safe_details["type"] = redact_text(payload["type"].strip(), max_len=80)
+
+    for key in _UNKNOWN_EVENT_SCALAR_ALLOWLIST:
+        val = payload.get(key)
+        if val is None or isinstance(val, (dict, list)):
+            continue
+        if isinstance(val, (int, float, bool)):
+            safe_details[key] = val
+        else:
+            cleaned_scalar = redact_text(str(val).strip(), max_len=160)
+            if cleaned_scalar:
+                safe_details[key] = cleaned_scalar
+
+    if "result_status" not in safe_details and isinstance(payload.get("result"), dict):
+        res_st = payload["result"].get("status")
+        if res_st is not None and not isinstance(res_st, (dict, list)):
+            cleaned_res_st = redact_text(str(res_st).strip(), max_len=80)
+            if cleaned_res_st:
+                safe_details["result_status"] = cleaned_res_st
+
+    duration = _safe_float(payload.get("duration_seconds"))
+    if duration is not None:
+        safe_details["duration_seconds"] = duration
+
+    usage = _sanitize_usage(payload.get("usage"))
+    if usage is not None:
+        safe_details["usage"] = usage
+
+    safe_details = _strip_excluded_fields(safe_details)
+    if not isinstance(safe_details, dict):
+        safe_details = {}
+
+    conv_id = safe_details.get("conversation_id")
     return {
         "kind": "milestone",
         "status": "running",
         "step": f"Event: {redact_text(event_type, max_len=80)}",
         "message": f"• Stream event: {redact_text(event_type, max_len=80)}",
-        "details": safe_payload,
-        "usage": _sanitize_usage(payload.get("usage")),
-        "duration_seconds": _safe_float(payload.get("duration_seconds")),
+        "details": safe_details,
+        "conversation_id": conv_id if isinstance(conv_id, str) else None,
+        "usage": usage,
+        "duration_seconds": duration,
         "is_terminal_result": False,
         "coalesce_kind": None,
     }
@@ -679,185 +830,256 @@ def run_agy_task(
         ),
         details=launch_details,
         conversation_id=clean_conv_arg,
+        require_planned_agy=True,
+        disallow_already_running_writer=True,
     )
 
     stderr_tail: List[str] = []
     stderr_lock = threading.Lock()
+    proc: Optional[subprocess.Popen[str]] = None
+    stderr_thread: Optional[threading.Thread] = None
+    terminal_recorded = False
+
+    def _terminate_and_reap(child: Optional[subprocess.Popen[str]]) -> None:
+        if child is None:
+            return
+        try:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=3.0)
+        except Exception:
+            pass
 
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(cwd) if cwd is not None else None,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-    except OSError as exc:
-        run_obj, _ = store.record_event(
-            run_id=run_id,
-            task_id=task_id,
-            source="agy",
-            status="failed",
-            kind="error",
-            step="Launch agy",
-            message=f"✗ Failed to launch agy binary: {redact_text(str(exc), max_len=240)}",
-            details={"binary": cmd[0], "error": redact_text(str(exc), max_len=240)},
-        )
-        return 127, run_obj
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(cwd) if cwd is not None else None,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as exc:
+            run_obj, _ = store.record_event(
+                run_id=run_id,
+                task_id=task_id,
+                source="agy",
+                status="failed",
+                kind="error",
+                step="Launch agy",
+                message=f"✗ Failed to launch agy binary: {redact_text(str(exc), max_len=240)}",
+                details={"binary": cmd[0], "error": redact_text(str(exc), max_len=240)},
+            )
+            terminal_recorded = True
+            return 127, run_obj
 
-    def _drain_stderr() -> None:
-        assert proc.stderr is not None
-        with open(redacted_stderr_path, "a", encoding="utf-8") as err_handle:
-            for line in iter(proc.stderr.readline, ""):
-                sanitized_line = sanitize_stderr_line_for_log(line)
-                err_handle.write(sanitized_line)
-                err_handle.flush()
-                clean = redact_text(sanitized_line.rstrip("\r\n"), max_len=300)
-                if clean:
-                    with stderr_lock:
-                        stderr_tail.append(clean)
-                        if len(stderr_tail) > 15:
-                            del stderr_tail[0]
+        def _drain_stderr() -> None:
+            assert proc is not None and proc.stderr is not None
+            with open(redacted_stderr_path, "a", encoding="utf-8") as err_handle:
+                for line in iter(proc.stderr.readline, ""):
+                    sanitized_line = sanitize_stderr_line_for_log(line)
+                    err_handle.write(sanitized_line)
+                    err_handle.flush()
+                    clean = redact_text(sanitized_line.rstrip("\r\n"), max_len=300)
+                    if clean:
+                        with stderr_lock:
+                            stderr_tail.append(clean)
+                            if len(stderr_tail) > 15:
+                                del stderr_tail[0]
 
-    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-    stderr_thread.start()
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
 
-    last_reasoning_emitted = False
-    text_buffer: List[str] = []
-    text_buffer_step = "Assistant output"
-    final_result_event: Optional[Dict[str, Any]] = None
+        last_reasoning_emitted = False
+        text_buffer: List[str] = []
+        text_buffer_step = "Assistant output"
+        final_result_event: Optional[Dict[str, Any]] = None
 
-    def _flush_text_buffer() -> None:
-        nonlocal text_buffer
-        if not text_buffer:
-            return
-        combined = redact_text("".join(text_buffer).strip().replace("\n", " "), max_len=180)
-        text_buffer = []
-        if not combined:
-            return
-        store.record_event(
-            run_id=run_id,
-            task_id=task_id,
-            source="agy",
-            status="running",
-            kind="step",
-            step=text_buffer_step,
-            message=f"▶ {text_buffer_step}: {combined}",
-            details={"preview": combined},
-        )
-
-    assert proc.stdout is not None
-    with open(redacted_ndjson_path, "a", encoding="utf-8") as sanitized_log_handle:
-        for stream_line in iter(proc.stdout.readline, ""):
-            sanitized_ndjson = sanitize_ndjson_line_for_log(stream_line)
-            if sanitized_ndjson:
-                sanitized_log_handle.write(sanitized_ndjson)
-                sanitized_log_handle.flush()
-
-            norm = normalize_agy_line(stream_line)
-            if norm is None:
-                continue
-
-            ckind = norm.get("coalesce_kind")
-            if ckind == "reasoning_active":
-                _flush_text_buffer()
-                if last_reasoning_emitted:
-                    continue
-                last_reasoning_emitted = True
-            else:
-                last_reasoning_emitted = False
-
-            if ckind == "text_delta":
-                delta = norm.get("raw_text_delta") or ""
-                text_buffer_step = norm.get("step") or "Assistant output"
-                if delta:
-                    text_buffer.append(delta)
-                joined = "".join(text_buffer)
-                if "\n" in joined or len(joined) >= 120:
-                    _flush_text_buffer()
-                continue
-
-            _flush_text_buffer()
-
-            if norm.get("is_terminal_result"):
-                final_result_event = norm
-                continue
-
+        def _flush_text_buffer() -> None:
+            nonlocal text_buffer
+            if not text_buffer:
+                return
+            combined = redact_text("".join(text_buffer).strip().replace("\n", " "), max_len=180)
+            text_buffer = []
+            if not combined:
+                return
             store.record_event(
                 run_id=run_id,
                 task_id=task_id,
                 source="agy",
                 status="running",
-                kind=str(norm.get("kind") or "step"),
-                step=norm.get("step"),
-                message=str(norm.get("message") or ""),
-                details=norm.get("details") if isinstance(norm.get("details"), dict) else {},
-                usage=norm.get("usage"),
-                duration_seconds=norm.get("duration_seconds"),
-                conversation_id=norm.get("conversation_id"),
+                kind="step",
+                step=text_buffer_step,
+                message=f"▶ {text_buffer_step}: {combined}",
+                details={"preview": combined},
             )
 
-    _flush_text_buffer()
-    if proc.stdout is not None:
-        proc.stdout.close()
-    returncode = proc.wait()
-    stderr_thread.join(timeout=5.0)
-    if proc.stderr is not None:
-        proc.stderr.close()
+        assert proc.stdout is not None
+        with open(redacted_ndjson_path, "a", encoding="utf-8") as sanitized_log_handle:
+            for stream_line in iter(proc.stdout.readline, ""):
+                sanitized_ndjson = sanitize_ndjson_line_for_log(stream_line)
+                if sanitized_ndjson:
+                    sanitized_log_handle.write(sanitized_ndjson)
+                    sanitized_log_handle.flush()
 
-    with stderr_lock:
-        err_preview = "\n".join(stderr_tail[-8:])
+                norm = normalize_agy_line(stream_line)
+                if norm is None:
+                    continue
 
-    if returncode != 0:
-        details: Dict[str, Any] = {"exit_code": returncode}
-        if err_preview:
-            details["stderr_preview"] = err_preview
-        if final_result_event and isinstance(final_result_event.get("details"), dict):
-            details["result"] = final_result_event["details"]
+                ckind = norm.get("coalesce_kind")
+                if ckind == "reasoning_active":
+                    _flush_text_buffer()
+                    if last_reasoning_emitted:
+                        continue
+                    last_reasoning_emitted = True
+                else:
+                    last_reasoning_emitted = False
+
+                if ckind == "text_delta":
+                    delta = norm.get("raw_text_delta") or ""
+                    text_buffer_step = norm.get("step") or "Assistant output"
+                    if delta:
+                        text_buffer.append(delta)
+                    joined = "".join(text_buffer)
+                    if "\n" in joined or len(joined) >= 120:
+                        _flush_text_buffer()
+                    continue
+
+                _flush_text_buffer()
+
+                if norm.get("is_terminal_result"):
+                    final_result_event = norm
+                    continue
+
+                store.record_event(
+                    run_id=run_id,
+                    task_id=task_id,
+                    source="agy",
+                    status="running",
+                    kind=str(norm.get("kind") or "step"),
+                    step=norm.get("step"),
+                    message=str(norm.get("message") or ""),
+                    details=norm.get("details") if isinstance(norm.get("details"), dict) else {},
+                    usage=norm.get("usage"),
+                    duration_seconds=norm.get("duration_seconds"),
+                    conversation_id=norm.get("conversation_id"),
+                )
+
+        _flush_text_buffer()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        returncode = proc.wait()
+        stderr_thread.join(timeout=5.0)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+        with stderr_lock:
+            err_preview = "\n".join(stderr_tail[-8:])
+
+        if returncode != 0:
+            details: Dict[str, Any] = {"exit_code": returncode}
+            if err_preview:
+                details["stderr_preview"] = err_preview
+            if final_result_event and isinstance(final_result_event.get("details"), dict):
+                details["result"] = final_result_event["details"]
+            run_obj, _ = store.record_event(
+                run_id=run_id,
+                task_id=task_id,
+                source="agy",
+                status="failed",
+                kind="result",
+                step="Finalize result",
+                message=f"✗ agy exited with code {returncode}",
+                details=details,
+                usage=final_result_event.get("usage") if final_result_event else None,
+                duration_seconds=final_result_event.get("duration_seconds") if final_result_event else None,
+            )
+            terminal_recorded = True
+            return returncode, run_obj
+
+        if final_result_event is not None:
+            res_details = dict(final_result_event.get("details") or {})
+            res_details["exit_code"] = 0
+            if err_preview and final_result_event.get("status") == "failed":
+                res_details["stderr_preview"] = err_preview
+            run_obj, _ = store.record_event(
+                run_id=run_id,
+                task_id=task_id,
+                source="agy",
+                status=str(final_result_event.get("status") or "passed"),
+                kind="result",
+                step=final_result_event.get("step") or "Finalize result",
+                message=str(final_result_event.get("message") or "✓ agy completed"),
+                details=res_details,
+                usage=final_result_event.get("usage"),
+                duration_seconds=final_result_event.get("duration_seconds"),
+            )
+            terminal_recorded = True
+            return (1 if final_result_event.get("status") == "failed" else 0), run_obj
+
         run_obj, _ = store.record_event(
             run_id=run_id,
             task_id=task_id,
             source="agy",
-            status="failed",
+            status="passed",
             kind="result",
             step="Finalize result",
-            message=f"✗ agy exited with code {returncode}",
-            details=details,
-            usage=final_result_event.get("usage") if final_result_event else None,
-            duration_seconds=final_result_event.get("duration_seconds") if final_result_event else None,
+            message="✓ agy exited with code 0",
+            details={"exit_code": 0},
         )
-        return returncode, run_obj
-
-    if final_result_event is not None:
-        res_details = dict(final_result_event.get("details") or {})
-        res_details["exit_code"] = 0
-        if err_preview and final_result_event.get("status") == "failed":
-            res_details["stderr_preview"] = err_preview
-        run_obj, _ = store.record_event(
-            run_id=run_id,
-            task_id=task_id,
-            source="agy",
-            status=str(final_result_event.get("status") or "passed"),
-            kind="result",
-            step=final_result_event.get("step") or "Finalize result",
-            message=str(final_result_event.get("message") or "✓ agy completed"),
-            details=res_details,
-            usage=final_result_event.get("usage"),
-            duration_seconds=final_result_event.get("duration_seconds"),
-        )
-        return (1 if final_result_event.get("status") == "failed" else 0), run_obj
-
-    run_obj, _ = store.record_event(
-        run_id=run_id,
-        task_id=task_id,
-        source="agy",
-        status="passed",
-        kind="result",
-        step="Finalize result",
-        message="✓ agy exited with code 0",
-        details={"exit_code": 0},
-    )
-    return 0, run_obj
+        terminal_recorded = True
+        return 0, run_obj
+    except BaseException as exc:
+        _terminate_and_reap(proc)
+        if stderr_thread is not None and stderr_thread.is_alive():
+            stderr_thread.join(timeout=2.0)
+        if not terminal_recorded:
+            is_interrupt = isinstance(exc, KeyboardInterrupt)
+            with stderr_lock:
+                err_preview = "\n".join(stderr_tail[-8:])
+            fail_details: Dict[str, Any] = {
+                "interrupted": is_interrupt,
+                "error_type": type(exc).__name__,
+            }
+            if not is_interrupt and str(exc):
+                fail_details["error"] = redact_text(str(exc), max_len=240)
+            if err_preview:
+                fail_details["stderr_preview"] = err_preview
+            fail_msg = (
+                "✗ agy execution interrupted (KeyboardInterrupt)"
+                if is_interrupt
+                else f"✗ agy execution failed due to {type(exc).__name__}: {redact_text(str(exc), max_len=200)}"
+            )
+            try:
+                store.record_event(
+                    run_id=run_id,
+                    task_id=task_id,
+                    source="agy",
+                    status="failed",
+                    kind="error",
+                    step="Interrupted" if is_interrupt else "Execution error",
+                    message=fail_msg,
+                    details=fail_details,
+                )
+                terminal_recorded = True
+            except Exception:
+                pass
+        raise
+    finally:
+        _terminate_and_reap(proc)
+        if proc is not None:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+        if stderr_thread is not None and stderr_thread.is_alive():
+            stderr_thread.join(timeout=1.0)

@@ -83,6 +83,61 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(redacted["usage"]["output_tokens"], 110)
         self.assertEqual(redacted["usage"]["total_tokens"], 430)
 
+    def test_redacts_numeric_secrets_and_all_uri_scheme_userinfo(self) -> None:
+        payload: Dict[str, Any] = {
+            "password": 123456,
+            "pin": 4321,
+            "user_pin": 9999,
+            "token": 888888,
+            "secret": 777,
+            "has_token": True,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "reasoning_tokens": 25,
+                "total_tokens": 175,
+                "token_count": 175,
+            },
+        }
+        redacted = redact_value(payload)
+        self.assertEqual(redacted["password"], REDACTED)
+        self.assertEqual(redacted["pin"], REDACTED)
+        self.assertEqual(redacted["user_pin"], REDACTED)
+        self.assertEqual(redacted["token"], REDACTED)
+        self.assertEqual(redacted["secret"], REDACTED)
+        self.assertIs(redacted["has_token"], True)
+        self.assertEqual(redacted["usage"]["input_tokens"], 100)
+        self.assertEqual(redacted["usage"]["output_tokens"], 50)
+        self.assertEqual(redacted["usage"]["reasoning_tokens"], 25)
+        self.assertEqual(redacted["usage"]["total_tokens"], 175)
+        self.assertEqual(redacted["usage"]["token_count"], 175)
+
+        urls = (
+            "postgres://admin:pg_secret_pw@db.internal:5432/app "
+            "redis://:redis_secret_99@cache.internal:6379/0 "
+            "amqp://guest:rabbit_pw@mq.internal:5672/ "
+            "ftp://deploy:ftp_pw@files.internal/releases "
+            "mongodb+srv://root:mongo_pw@cluster0.internal/db "
+            "https://ghp_embedded_token_123@github.com/org/repo.git "
+            "https://example.com/@public_handle "
+            "https://example.com/search?email=alice@example.com"
+        )
+        cleaned = redact_text(urls)
+        for leaked in (
+            "pg_secret_pw",
+            "redis_secret_99",
+            "rabbit_pw",
+            "ftp_pw",
+            "mongo_pw",
+            "ghp_embedded_token_123",
+        ):
+            self.assertNotIn(leaked, cleaned)
+        self.assertIn("postgres://[REDACTED]@db.internal:5432/app", cleaned)
+        self.assertIn("redis://[REDACTED]@cache.internal:6379/0", cleaned)
+        self.assertIn("amqp://[REDACTED]@mq.internal:5672/", cleaned)
+        self.assertIn("https://example.com/@public_handle", cleaned)
+        self.assertIn("https://example.com/search?email=alice@example.com", cleaned)
+
 
 class StateAndCliTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -331,6 +386,244 @@ class StateAndCliTests(unittest.TestCase):
         self.assertEqual(len(events), 41)
         self.assertEqual([e["seq"] for e in events], list(range(1, 42)))
 
+    def test_run_level_override_for_failed_and_blocked_with_planned_tasks(self) -> None:
+        plan_file = Path(self.tmp.name) / "plan_override.json"
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "title": "Task 1",
+                            "depends_on": [],
+                            "agent": "codex",
+                            "write_scope": [],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "t2",
+                            "title": "Task 2",
+                            "depends_on": ["t1"],
+                            "agent": "reviewer",
+                            "write_scope": [],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.init_run("Override Check", plan_path=plan_file, run_id="run-ovr")
+        self.store.record_event("run-ovr", "t1", "codex", "passed", "t1 passed")
+
+        # Explicit __run__ failed override must survive later ordinary task events
+        with redirect_stdout(io.StringIO()):
+            rc = cli.main(
+                [
+                    "--runtime-dir",
+                    str(self.runtime_dir),
+                    "event",
+                    "--run-id",
+                    "run-ovr",
+                    "--task-id",
+                    "__run__",
+                    "--source",
+                    "codex",
+                    "--status",
+                    "failed",
+                    "--kind",
+                    "result",
+                    "--message",
+                    "Quality gate failed",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        run_obj = self.store.get_run("run-ovr")
+        assert run_obj is not None
+        self.assertEqual(run_obj["status"], "failed")
+        self.assertEqual(run_obj["status_override"], "failed")
+        failed_finished_at = run_obj["finished_at"]
+        self.assertIsNotNone(failed_finished_at)
+
+        # Ordinary task events must not overwrite __run__ terminal status or clear finished_at
+        self.store.record_event("run-ovr", "t2", "reviewer", "running", "t2 started")
+        self.store.record_event("run-ovr", "t2", "reviewer", "passed", "t2 passed")
+        run_obj = self.store.get_run("run-ovr")
+        assert run_obj is not None
+        self.assertEqual(run_obj["status"], "failed")
+        self.assertEqual(run_obj["finished_at"], failed_finished_at)
+
+        # A later explicit __run__ blocked event changes it, and ordinary events keep blocked
+        self.store.record_event("run-ovr", "__run__", "codex", "blocked", "Blocked on external review", kind="result")
+        self.store.record_event("run-ovr", "t1", "codex", "passed", "t1 re-confirmed")
+        run_obj = self.store.get_run("run-ovr")
+        assert run_obj is not None
+        self.assertEqual(run_obj["status"], "blocked")
+        self.assertIsNotNone(run_obj["finished_at"])
+
+        # A later explicit __run__ passed event updates it to passed
+        self.store.record_event("run-ovr", "__run__", "codex", "passed", "Unblocked and passed", kind="result")
+        run_obj = self.store.get_run("run-ovr")
+        assert run_obj is not None
+        self.assertEqual(run_obj["status"], "passed")
+        self.assertIsNotNone(run_obj["finished_at"])
+
+    def test_bounds_oversized_event_details_after_redaction(self) -> None:
+        self.store.init_run("Details Cap", run_id="run-cap")
+        big_details = {
+            "password": "SUPER_SECRET_PASSWORD_123",
+            "blob": "x" * 1800,
+            "extra": {f"k{i}": "y" * 600 for i in range(25)},
+        }
+        _, evt = self.store.record_event(
+            run_id="run-cap",
+            task_id="t1",
+            source="codex",
+            status="running",
+            message="Big details",
+            details=big_details,
+        )
+        details = evt["details"]
+        self.assertTrue(details["truncated"])
+        self.assertGreater(details["original_size"], 8192)
+        self.assertLessEqual(len(json.dumps(details, ensure_ascii=False).encode("utf-8")), 8192)
+        self.assertNotIn("SUPER_SECRET_PASSWORD_123", json.dumps(evt))
+
+    def test_checkpoint_cli_and_help_outputs(self) -> None:
+        plan_file = Path(self.tmp.name) / "plan_ckpt.json"
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "title": "Audit",
+                            "depends_on": [],
+                            "agent": "codex",
+                            "write_scope": [],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "t2",
+                            "title": "Implement",
+                            "depends_on": ["t1"],
+                            "agent": "agy",
+                            "write_scope": ["tools/orchestrator/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "t3",
+                            "title": "Verify",
+                            "depends_on": ["t2"],
+                            "agent": "reviewer",
+                            "write_scope": [],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "t4",
+                            "title": "Independent check",
+                            "depends_on": [],
+                            "agent": "reviewer",
+                            "write_scope": [],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.init_run("Checkpoint Run", plan_path=plan_file, run_id="run-ckpt")
+        self.store.record_event(
+            "run-ckpt",
+            "t1",
+            "codex",
+            "passed",
+            "Audit passed with token=SECRET_AUDIT_TOK",
+            details={"commit": "abc1234"},
+        )
+        self.store.record_event(
+            "run-ckpt",
+            "t2",
+            "agy",
+            "blocked",
+            "Blocked waiting for fixture",
+            details={"conversation_id": "conv-ckpt-42"},
+            require_planned_agy=True,
+        )
+
+        # Write to default .orchestrator/checkpoints/<run_id>.json + .md
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.main(
+                [
+                    "--runtime-dir",
+                    str(self.runtime_dir),
+                    "checkpoint",
+                    "--run-id",
+                    "run-ckpt",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        default_json = self.runtime_dir / "checkpoints" / "run-ckpt.json"
+        default_md = self.runtime_dir / "checkpoints" / "run-ckpt.md"
+        self.assertTrue(default_json.exists())
+        self.assertTrue(default_md.exists())
+
+        ckpt = json.loads(default_json.read_text(encoding="utf-8"))
+        self.assertEqual(ckpt["run_id"], "run-ckpt")
+        self.assertEqual(ckpt["status"], "blocked")
+        self.assertEqual(ckpt["counts"]["passed"], 1)
+        self.assertEqual(ckpt["counts"]["blocked"], 1)
+        self.assertEqual(ckpt["counts"]["queued"], 2)
+        self.assertEqual(ckpt["task_commits"]["t1"], ["abc1234"])
+        self.assertEqual(ckpt["task_conversation_ids"]["t2"], "conv-ckpt-42")
+        self.assertEqual([t["id"] for t in ckpt["next_tasks"]], ["t4"])
+        blocker_ids = {b["task_id"] for b in ckpt["open_blockers"]}
+        self.assertIn("t2", blocker_ids)
+        self.assertIn("t3", blocker_ids)
+        self.assertNotIn("SECRET_AUDIT_TOK", default_json.read_text(encoding="utf-8"))
+        self.assertNotIn("SECRET_AUDIT_TOK", default_md.read_text(encoding="utf-8"))
+
+        # Custom --output path
+        custom_out = Path(self.tmp.name) / "custom_ckpt.json"
+        with redirect_stdout(io.StringIO()):
+            rc = cli.main(
+                [
+                    "--runtime-dir",
+                    str(self.runtime_dir),
+                    "checkpoint",
+                    "--run-id",
+                    "run-ckpt",
+                    "--output",
+                    str(custom_out),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(custom_out.exists())
+        self.assertTrue(custom_out.with_suffix(".md").exists())
+
+        # Verify help texts include checkpoint and final run-level reporting syntax
+        help_out = io.StringIO()
+        with redirect_stdout(help_out):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("checkpoint", help_out.getvalue())
+        self.assertIn("event --task-id __run__ --status passed|failed|blocked --kind result", help_out.getvalue())
+
+        ev_help_out = io.StringIO()
+        with redirect_stdout(ev_help_out):
+            with self.assertRaises(SystemExit) as cm2:
+                cli.main(["event", "--help"])
+        self.assertEqual(cm2.exception.code, 0)
+        self.assertIn("event --task-id __run__ --status passed|failed|blocked --kind result", ev_help_out.getvalue())
+
 
 class AgyNormalizationAndRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -444,6 +737,80 @@ class AgyNormalizationAndRunnerTests(unittest.TestCase):
         assert non_obj is not None
         self.assertEqual(non_obj["kind"], "warning")
 
+    def test_unknown_event_allowlists_and_excludes_reasoning_at_every_depth(self) -> None:
+        ev1 = normalize_agy_line(
+            json.dumps(
+                {
+                    "event": "reasoning",
+                    "content": "SECRET_THOUGHT_CONTENT",
+                    "text": "SECRET_TEXT_1",
+                    "thinking": "SECRET_THINKING_1",
+                    "thought": "SECRET_THOUGHT_1",
+                    "reasoning": "SECRET_REASONING_1",
+                    "analysis": "SECRET_ANALYSIS_1",
+                    "conversation_id": "conv-safe-1",
+                    "session_id": "sess-safe-1",
+                    "step_index": 2,
+                    "step_type": "REASONING",
+                    "tool_name": "grep",
+                    "state": "ACTIVE",
+                    "duration_seconds": 0.5,
+                    "usage": {
+                        "input_tokens": 12,
+                        "reasoning": "SECRET_NESTED_REASONING",
+                        "nested": {
+                            "thought": "SECRET_DEEP_THOUGHT",
+                            "content": "SECRET_DEEP_CONTENT",
+                            "analysis": "SECRET_DEEP_ANALYSIS",
+                        },
+                    },
+                }
+            )
+        )
+        assert ev1 is not None
+        dumped1 = json.dumps(ev1)
+        for secret in (
+            "SECRET_THOUGHT_CONTENT",
+            "SECRET_TEXT_1",
+            "SECRET_THINKING_1",
+            "SECRET_THOUGHT_1",
+            "SECRET_REASONING_1",
+            "SECRET_ANALYSIS_1",
+            "SECRET_NESTED_REASONING",
+            "SECRET_DEEP_THOUGHT",
+            "SECRET_DEEP_CONTENT",
+            "SECRET_DEEP_ANALYSIS",
+        ):
+            self.assertNotIn(secret, dumped1)
+        self.assertEqual(ev1["conversation_id"], "conv-safe-1")
+        self.assertEqual(ev1["details"]["conversation_id"], "conv-safe-1")
+        self.assertEqual(ev1["details"]["session_id"], "sess-safe-1")
+        self.assertEqual(ev1["details"]["step_index"], 2)
+        self.assertEqual(ev1["details"]["tool_name"], "grep")
+        self.assertEqual(ev1["details"]["usage"]["input_tokens"], 12)
+
+        ev2 = normalize_agy_line(
+            json.dumps(
+                {
+                    "event": {"type": "thought", "thinking": "SECRET_EVENT_OBJ_THINKING"},
+                    "payload": {"reasoning": "SECRET_PAYLOAD_REASONING"},
+                    "result": {"status": "ok", "text": "SECRET_RESULT_TEXT"},
+                    "extra_arbitrary": "SHOULD_NOT_BE_COPIED",
+                }
+            )
+        )
+        assert ev2 is not None
+        dumped2 = json.dumps(ev2)
+        for secret in (
+            "SECRET_EVENT_OBJ_THINKING",
+            "SECRET_PAYLOAD_REASONING",
+            "SECRET_RESULT_TEXT",
+            "SHOULD_NOT_BE_COPIED",
+        ):
+            self.assertNotIn(secret, dumped2)
+        self.assertEqual(ev2["details"]["event"], "thought")
+        self.assertEqual(ev2["details"]["result_status"], "ok")
+
     def test_build_agy_command_flags(self) -> None:
         cmd_safe = build_agy_command(
             prompt_text="Check status",
@@ -503,7 +870,35 @@ class AgyNormalizationAndRunnerTests(unittest.TestCase):
         self.assertIsNone(parsed_without_conv.conversation)
 
         # StateStore.record_event preserves and updates task.conversation_id cleanly
-        self.store.init_run("Conversation Persistence", run_id="run-conv")
+        conv_plan = Path(self.tmp.name) / "conv_plan.json"
+        conv_plan.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "title": "Task 1",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["ios/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "t2",
+                            "title": "Task 2",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["android/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.init_run("Conversation Persistence", plan_path=conv_plan, run_id="run-conv")
         self.store.record_event(
             run_id="run-conv",
             task_id="t1",
@@ -536,8 +931,8 @@ class AgyNormalizationAndRunnerTests(unittest.TestCase):
             run_id="run-conv",
             task_id="t1",
             source="agy",
-            status="running",
-            message="Resumed session",
+            status="passed",
+            message="Resumed session completed",
             details={"conversation_id": "conv-active-2"},
         )
         status_out = io.StringIO()
@@ -653,6 +1048,22 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
         )
         sanitized_thinking = sanitize_ndjson_line_for_log(thinking_line)
         self.assertNotIn("INTERNAL_CHAIN_OF_THOUGHT", sanitized_thinking)
+
+        # Adversarial variants: event.type, top-level step_type/text_delta, nested step_update, thinking/thought/reasoning/analysis
+        adversarial_lines = [
+            json.dumps({"event": {"type": "reasoning"}, "content": "ADV_SECRET_1", "text": "ADV_SECRET_2"}),
+            json.dumps({"type": "thinking", "delta": "ADV_SECRET_3", "usage": {"reasoning_tokens": 42}}),
+            json.dumps({"event": "step_update", "step_type": "THINKING", "text_delta": "ADV_SECRET_4"}),
+            json.dumps({"step_type": "ANALYSIS", "text_delta": "ADV_SECRET_5"}),
+            json.dumps({"type": "step_update", "step_update": {"step_type": "REASONING", "text_delta": "ADV_SECRET_6", "content": "ADV_SECRET_7"}}),
+            json.dumps({"event": "custom", "nested": {"thinking": "ADV_SECRET_8", "thought": "ADV_SECRET_9", "reasoning": "ADV_SECRET_10", "analysis": "ADV_SECRET_11"}}),
+        ]
+        for idx, adv in enumerate(adversarial_lines, start=1):
+            san = sanitize_ndjson_line_for_log(adv)
+            for n in range(1, 12):
+                self.assertNotIn(f"ADV_SECRET_{n}", san)
+            if idx == 2:
+                self.assertEqual(json.loads(san)["usage"]["reasoning_tokens"], 42)
 
         # Stderr redaction
         stderr_out = sanitize_stderr_line_for_log("error api_key=sk-ant-1234567890abcdef123456 Cookie: sid=xyz\n")
@@ -821,7 +1232,26 @@ sys.stderr.flush()
         prompt_file = Path(self.tmp.name) / "prompt.txt"
         prompt_file.write_text("Implement change", encoding="utf-8")
 
-        self.store.init_run("Mock Agy Run", run_id="run-agy-1")
+        agy_plan = Path(self.tmp.name) / "agy_plan.json"
+        agy_plan.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "task-1",
+                            "title": "Implement change",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["shared/"],
+                            "gates": [],
+                            "status": "queued",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.init_run("Mock Agy Run", plan_path=agy_plan, run_id="run-agy-1")
         old_env = os.environ.get("MOVIEPILOT_AGY")
         os.environ["MOVIEPILOT_AGY"] = str(mock_agy)
         try:
@@ -864,6 +1294,230 @@ sys.stderr.flush()
         self.assertTrue(any("Completed tool: run_command" in m for m in messages))
         self.assertTrue(any("malformed" in m for m in messages))
         self.assertNotIn("topsecret12345", json.dumps(events))
+
+    def test_run_agy_fails_closed_on_unknown_wrong_agent_unmet_dep_and_concurrent_writers(self) -> None:
+        plan_file = Path(self.tmp.name) / "fail_closed_plan.json"
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "dep-codex",
+                            "title": "Precheck",
+                            "depends_on": [],
+                            "agent": "codex",
+                            "write_scope": [],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "writer-a",
+                            "title": "Writer A",
+                            "depends_on": ["dep-codex"],
+                            "agent": "agy",
+                            "write_scope": ["ios/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "writer-b",
+                            "title": "Writer B",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["android/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.init_run("Fail Closed Plan", plan_path=plan_file, run_id="run-fc")
+        prompt_file = Path(self.tmp.name) / "fc_prompt.txt"
+        prompt_file.write_text("Run task", encoding="utf-8")
+
+        # 1. Unknown task ID must fail closed and never auto-register
+        with self.assertRaises(ValidationError):
+            run_agy_task(self.store, "run-fc", "mistyped-task", prompt_file)
+        with self.assertRaises(ValidationError):
+            self.store.record_event("run-fc", "mistyped-agy", "agy", "running", "Should fail")
+        run_obj = self.store.get_run("run-fc")
+        assert run_obj is not None
+        self.assertNotIn("mistyped-task", [t["id"] for t in run_obj["tasks"]])
+        self.assertNotIn("mistyped-agy", [t["id"] for t in run_obj["tasks"]])
+
+        # Ad-hoc non-writer codex/reviewer progress remains allowed and non-writer
+        self.store.record_event("run-fc", "adhoc-rev", "reviewer", "running", "Ad-hoc review")
+        run_obj = self.store.get_run("run-fc")
+        assert run_obj is not None
+        adhoc = next(t for t in run_obj["tasks"] if t["id"] == "adhoc-rev")
+        self.assertFalse(adhoc["is_writer"])
+
+        # 2. Wrong agent (agent != "agy") must fail closed
+        with self.assertRaises(ValidationError):
+            run_agy_task(self.store, "run-fc", "dep-codex", prompt_file)
+
+        # 3. Unmet dependency must fail closed in both run_agy_task and record_event
+        with self.assertRaises(ValidationError):
+            run_agy_task(self.store, "run-fc", "writer-a", prompt_file)
+        with self.assertRaises(ValidationError):
+            self.store.record_event("run-fc", "writer-a", "agy", "running", "Too early")
+
+        # Mark dependency passed; now writer-a is eligible
+        self.store.record_event("run-fc", "dep-codex", "codex", "passed", "Precheck passed")
+
+        # 4. Two concurrent writer attempts must reject the second writer
+        started_flag = Path(self.tmp.name) / "writer_b_started"
+        release_flag = Path(self.tmp.name) / "writer_b_release"
+        mock_agy = Path(self.tmp.name) / "mock_agy_slow.py"
+        mock_agy.write_text(
+            f"""#!/usr/bin/env python3
+import json, time
+from pathlib import Path
+print(json.dumps({{"event": "init", "session_id": "s-slow"}}), flush=True)
+Path({repr(str(started_flag))}).write_text("1", encoding="utf-8")
+for _ in range(100):
+    if Path({repr(str(release_flag))}).exists():
+        break
+    time.sleep(0.05)
+print(json.dumps({{"event": "result", "result": {{"status": "success"}}}}), flush=True)
+""",
+            encoding="utf-8",
+        )
+        mock_agy.chmod(mock_agy.stat().st_mode | stat.S_IXUSR)
+
+        old_env = os.environ.get("MOVIEPILOT_AGY")
+        os.environ["MOVIEPILOT_AGY"] = str(mock_agy)
+        t_result: List[Any] = []
+        t_err: List[BaseException] = []
+
+        def _run_b() -> None:
+            try:
+                t_result.append(run_agy_task(self.store, "run-fc", "writer-b", prompt_file))
+            except BaseException as exc:  # pragma: no cover
+                t_err.append(exc)
+
+        worker = threading.Thread(target=_run_b, daemon=True)
+        try:
+            worker.start()
+            for _ in range(100):
+                if started_flag.exists():
+                    break
+                threading.Event().wait(0.02)
+            self.assertTrue(started_flag.exists())
+
+            with self.assertRaises(ConcurrencyError):
+                run_agy_task(self.store, "run-fc", "writer-a", prompt_file)
+            with self.assertRaises(ConcurrencyError):
+                run_agy_task(self.store, "run-fc", "writer-b", prompt_file)
+
+            release_flag.write_text("go", encoding="utf-8")
+            worker.join(timeout=5)
+            self.assertEqual(t_err, [])
+            self.assertEqual(t_result[0][0], 0)
+        finally:
+            release_flag.write_text("go", encoding="utf-8")
+            worker.join(timeout=2)
+            if old_env is None:
+                os.environ.pop("MOVIEPILOT_AGY", None)
+            else:
+                os.environ["MOVIEPILOT_AGY"] = old_env
+
+    def test_interrupted_run_agy_terminates_child_and_clears_running_state(self) -> None:
+        plan_file = Path(self.tmp.name) / "interrupt_plan.json"
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "writer-1",
+                            "title": "Interruptible Writer",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["ios/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "writer-2",
+                            "title": "Subsequent Writer",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["android/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.init_run("Interrupt Check", plan_path=plan_file, run_id="run-int")
+        prompt_file = Path(self.tmp.name) / "int_prompt.txt"
+        prompt_file.write_text("Do work", encoding="utf-8")
+
+        pid_file = Path(self.tmp.name) / "child.pid"
+        mock_agy = Path(self.tmp.name) / "mock_agy_hang.py"
+        mock_agy.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, time
+from pathlib import Path
+Path({repr(str(pid_file))}).write_text(str(os.getpid()), encoding="utf-8")
+print(json.dumps({{"event": "init", "session_id": "s-int"}}), flush=True)
+time.sleep(30)
+""",
+            encoding="utf-8",
+        )
+        mock_agy.chmod(mock_agy.stat().st_mode | stat.S_IXUSR)
+
+        orig_record = self.store.record_event
+        calls = {"count": 0}
+
+        def interrupting_record_event(*args: Any, **kwargs: Any) -> Any:
+            calls["count"] += 1
+            res = orig_record(*args, **kwargs)
+            # Trigger KeyboardInterrupt right after the init event is processed
+            if calls["count"] == 2:
+                raise KeyboardInterrupt("Simulated Ctrl-C")
+            return res
+
+        old_env = os.environ.get("MOVIEPILOT_AGY")
+        os.environ["MOVIEPILOT_AGY"] = str(mock_agy)
+        self.store.record_event = interrupting_record_event  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                run_agy_task(self.store, "run-int", "writer-1", prompt_file)
+        finally:
+            self.store.record_event = orig_record  # type: ignore[method-assign]
+            if old_env is None:
+                os.environ.pop("MOVIEPILOT_AGY", None)
+            else:
+                os.environ["MOVIEPILOT_AGY"] = old_env
+
+        # Child process must have been terminated/reaped
+        self.assertTrue(pid_file.exists())
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        for _ in range(40):
+            try:
+                os.kill(child_pid, 0)
+            except OSError:
+                break
+            threading.Event().wait(0.05)
+        with self.assertRaises(OSError):
+            os.kill(child_pid, 0)
+
+        # Writer-1 must no longer be running, and failed/interrupted event must be persisted
+        run_obj = self.store.get_run("run-int")
+        assert run_obj is not None
+        w1 = next(t for t in run_obj["tasks"] if t["id"] == "writer-1")
+        self.assertEqual(w1["status"], "failed")
+        self.assertIsNotNone(w1["finished_at"])
+        events = self.store.read_events("run-int")
+        self.assertTrue(any(e.get("step") == "Interrupted" and e.get("status") == "failed" for e in events))
+
+        # Single-writer lock must be clear so writer-2 can check/start
+        self.store.check_can_start_writer("run-int", "writer-2")
 
 
 def _is_sandbox_socket_error(exc: BaseException) -> bool:
@@ -950,6 +1604,27 @@ class ServerAndDashboardTests(unittest.TestCase):
                 self.assertEqual(json.loads(body)["selected_run_id"], "run-inproc")
             else:
                 self.assertIn("MoviePilot Orchestrator", body)
+
+        # Verify SSE /api/events sends Connection: close and consistent initial state event
+        sse_srv = _FakeServer(self.store, "run-inproc")
+        stopper = threading.Timer(0.08, sse_srv.stop_event.set)
+        stopper.start()
+        try:
+            sse_sock = _InProcessSocket(
+                b"GET /api/events?run_id=run-inproc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            DashboardRequestHandler(sse_sock, ("127.0.0.1", 0), sse_srv)  # type: ignore[arg-type]
+        finally:
+            stopper.cancel()
+        sse_raw = sse_sock.response_bytes().decode("utf-8", errors="replace")
+        sse_head, _, sse_body = sse_raw.partition("\r\n\r\n")
+        self.assertIn("200 OK", sse_head)
+        self.assertIn("Content-Type: text/event-stream; charset=utf-8", sse_head)
+        self.assertIn("Connection: close", sse_head)
+        self.assertIn("event: state\ndata: ", sse_body)
+        data_line = next(ln for ln in sse_body.splitlines() if ln.startswith("data: "))
+        snap_payload = json.loads(data_line[len("data: "):])
+        self.assertEqual(snap_payload["selected_run_id"], "run-inproc")
 
     def test_dashboard_html_escapes_all_inner_html_interpolations(self) -> None:
         html = DASHBOARD_HTML_PATH.read_text(encoding="utf-8")

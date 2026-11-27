@@ -28,6 +28,11 @@ _SECRET_KEY_EXACT = frozenset(
         "password",
         "passwd",
         "pwd",
+        "pin",
+        "passcode",
+        "otp",
+        "totp",
+        "cvv",
         "token",
         "secret",
         "cookie",
@@ -55,6 +60,9 @@ _SECRET_KEY_EXACT = frozenset(
 _SECRET_KEY_SUFFIXES = (
     "_password",
     "_passwd",
+    "_pin",
+    "_passcode",
+    "_otp",
     "_token",
     "_secret",
     "_cookie",
@@ -62,6 +70,8 @@ _SECRET_KEY_SUFFIXES = (
     "_apikey",
     "_private_key",
     "_secret_key",
+    "_credential",
+    "_credentials",
 )
 
 # Ordered from more specific structural patterns to general inline key-value rules.
@@ -74,9 +84,9 @@ _TEXT_PATTERNS: List[Tuple[Pattern[str], Any]] = [
         ),
         "[REDACTED PRIVATE KEY]",
     ),
-    # URLs containing embedded userinfo credentials (https://user:pass@host)
+    # URLs containing embedded userinfo credentials for any URI scheme (scheme://user:pass@host)
     (
-        re.compile(r"(?i)(\bhttps?://)([^\s/@:]+:[^\s/@]+)(@)"),
+        re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)([^\s/?#]+)(@[^\s/?#]+)"),
         r"\1" + REDACTED + r"\3",
     ),
     # Authorization headers (Bearer / Basic / Token)
@@ -96,10 +106,10 @@ _TEXT_PATTERNS: List[Tuple[Pattern[str], Any]] = [
         re.compile(r"(?im)(\b(?:set-)?cookie\s*:\s*)([^\r\n]+)"),
         r"\1" + REDACTED,
     ),
-    # JSON-style "key": "value"
+    # JSON-style "key": "value" or numeric value
     (
         re.compile(
-            r'(?i)(["\'](?:[a-z0-9_.-]*?(?:password|passwd|pwd|token|secret|cookie|api[_-]?key|authorization|private[_-]?key))["\']\s*:\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\')'
+            r'(?i)(["\'](?:[a-z0-9_.-]*?(?:password|passwd|pwd|pin|passcode|otp|token|secret|cookie|api[_-]?key|authorization|private[_-]?key))["\']\s*:\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'|-?\d+(?:\.\d+)?)'
         ),
         lambda m: (
             m.group(0)
@@ -110,7 +120,7 @@ _TEXT_PATTERNS: List[Tuple[Pattern[str], Any]] = [
     # Key=value or key: value in CLI args, env dumps, headers, or URLs
     (
         re.compile(
-            r"(?i)(\b(?:password|passwd|pwd|token|secret|cookie|set-cookie|api[_-]?key|apikey|x-api-key|access_token|refresh_token|client_secret)\s*[=:]\s*)([^\s,;\"'&]+)"
+            r"(?i)(\b(?:password|passwd|pwd|pin|passcode|otp|token|secret|cookie|set-cookie|api[_-]?key|apikey|x-api-key|access_token|refresh_token|client_secret)\s*[=:]\s*)([^\s,;\"'&]+)"
         ),
         r"\1" + REDACTED,
     ),
@@ -166,11 +176,8 @@ def redact_value(value: Any, max_str_len: int = 0) -> Any:
         out: Dict[str, Any] = {}
         for raw_key, item in value.items():
             key_str = str(raw_key)
-            if is_secret_key(key_str) and not isinstance(item, (bool, int, float)) and item is not None:
+            if is_secret_key(key_str) and not isinstance(item, bool) and item is not None:
                 out[key_str] = REDACTED
-            elif is_secret_key(key_str) and isinstance(item, (int, float)):
-                # Preserve numeric counts unless explicitly sensitive; redact strings/objects.
-                out[key_str] = item
             else:
                 out[key_str] = redact_value(item, max_str_len=max_str_len)
         return out

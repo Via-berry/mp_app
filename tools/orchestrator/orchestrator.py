@@ -47,6 +47,8 @@ Quick Examples:
   python3 tools/orchestrator/orchestrator.py event --run-id RUN --task-id t1 --source codex --status running --message "Starting review"
   python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --mode auto --effort medium
   python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file rework.txt --conversation CONV_ID
+  python3 tools/orchestrator/orchestrator.py event --task-id __run__ --status passed|failed|blocked --kind result --run-id RUN --source codex --message "Final run outcome"
+  python3 tools/orchestrator/orchestrator.py checkpoint --run-id RUN [--output PATH]
   python3 tools/orchestrator/orchestrator.py status --run-id RUN --json
 """
     parser = argparse.ArgumentParser(
@@ -104,7 +106,9 @@ Quick Examples:
         help="Append a normalized event and update task/run status.",
         description=(
             "Record a redacted operational event in events.jsonl and atomically update state.json. "
-            "Enforces single-writer concurrency when transitioning a writer task to 'running'."
+            "Enforces dependency readiness and single-writer concurrency when transitioning a writer task to 'running'. "
+            "For final run-level reporting, use: "
+            "event --task-id __run__ --status passed|failed|blocked --kind result ..."
         ),
     )
     p_event.add_argument("--run-id", required=True, help="Target run ID.")
@@ -190,6 +194,23 @@ Quick Examples:
     )
     p_status.add_argument("--run-id", default=None, help="Run ID to inspect (default: active/latest run).")
     p_status.add_argument("--json", action="store_true", dest="as_json", help="Output machine-readable JSON.")
+
+    # checkpoint
+    p_checkpoint = subparsers.add_parser(
+        "checkpoint",
+        help="Write a concise context-recovery checkpoint for a run.",
+        description=(
+            "Write a redacted context-recovery checkpoint JSON (and Markdown sibling) under "
+            ".orchestrator/checkpoints/<run_id>.json (or --output PATH) without secrets or full logs."
+        ),
+    )
+    p_checkpoint.add_argument("--run-id", required=True, help="Target run ID.")
+    p_checkpoint.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output file path (default: .orchestrator/checkpoints/<run_id>.json).",
+    )
 
     return parser
 
@@ -312,6 +333,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
             else:
                 sys.stdout.write(_format_human_status(run_obj, runs) + "\n")
+            return 0
+
+        if args.command == "checkpoint":
+            json_path, md_path, checkpoint = store.write_checkpoint(
+                run_id=args.run_id,
+                output_path=args.output,
+            )
+            sys.stdout.write(
+                f"Wrote checkpoint for {checkpoint['run_id']} [{checkpoint['status']}]: "
+                f"{json_path} (markdown: {md_path})\n"
+            )
             return 0
 
     except OrchestratorError as exc:

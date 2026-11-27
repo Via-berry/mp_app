@@ -46,51 +46,12 @@ def build_state_snapshot(
     event_limit: int = 200,
 ) -> Dict[str, Any]:
     """Build the JSON payload served by /api/state and SSE state updates."""
-    state = store.load_state()
-    runs_map: Dict[str, Dict[str, Any]] = state.get("runs", {})
-    selected_id = requested_run_id or default_run_id or state.get("active_run_id")
-    if selected_id and selected_id not in runs_map:
-        selected_id = None
-    if selected_id is None and runs_map:
-        latest = max(runs_map.values(), key=lambda r: r.get("updated_at", ""))
-        selected_id = latest.get("run_id")
-
-    selected_run = runs_map.get(selected_id) if selected_id else None
-
-    runs_summary: List[Dict[str, Any]] = []
-    for run_item in sorted(
-        runs_map.values(),
-        key=lambda r: r.get("created_at", ""),
-        reverse=True,
-    ):
-        tasks = run_item.get("tasks", [])
-        runs_summary.append(
-            {
-                "run_id": run_item.get("run_id"),
-                "title": run_item.get("title"),
-                "status": run_item.get("status"),
-                "created_at": run_item.get("created_at"),
-                "updated_at": run_item.get("updated_at"),
-                "task_count": len(tasks),
-            }
-        )
-
-    events = (
-        store.read_events(run_id=selected_id, limit=event_limit)
-        if selected_id
-        else []
+    snapshot, _ = store.load_snapshot(
+        requested_run_id=requested_run_id,
+        default_run_id=default_run_id,
+        event_limit=event_limit,
     )
-
-    return {
-        "active_run_id": state.get("active_run_id"),
-        "default_run_id": default_run_id,
-        "selected_run_id": selected_id,
-        "run": selected_run,
-        "runs": runs_summary,
-        "events": events,
-        "last_seq": int(state.get("last_seq", 0)),
-        "server_time": utc_now_iso(),
-    }
+    return snapshot
 
 
 class OrchestratorHTTPServer(ThreadingHTTPServer):
@@ -229,10 +190,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except ValueError:
             last_sent_seq = 0
 
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self._send_security_headers("no-cache, no-store")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
@@ -240,16 +202,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         stop_event = self.orch_server.stop_event
 
         try:
-            initial = build_state_snapshot(
-                store=store,
+            initial, missed = store.load_snapshot(
                 requested_run_id=requested_run_id,
                 default_run_id=self.orch_server.default_run_id,
+                after_seq=last_sent_seq if last_sent_seq > 0 else None,
                 event_limit=200,
             )
             self._write_sse(
                 f"event: state\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
             )
-            selected_run_id = initial.get("selected_run_id")
             if last_sent_seq == 0:
                 # Start live tailing after already-delivered initial snapshot events.
                 if initial.get("events"):
@@ -257,7 +218,6 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 else:
                     last_sent_seq = int(initial.get("last_seq", 0))
             else:
-                missed = store.read_events(run_id=selected_run_id, after_seq=last_sent_seq)
                 for evt in missed:
                     seq = int(evt.get("seq", 0))
                     self._write_sse(
@@ -282,16 +242,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 snapshot_sent = False
                 if sig != last_state_sig:
                     last_state_sig = sig
-                    snap = build_state_snapshot(
-                        store=store,
+                    snap, new_events = store.load_snapshot(
                         requested_run_id=requested_run_id,
                         default_run_id=self.orch_server.default_run_id,
-                        event_limit=200,
-                    )
-                    selected_run_id = snap.get("selected_run_id")
-                    new_events = store.read_events(
-                        run_id=selected_run_id,
                         after_seq=last_sent_seq,
+                        event_limit=200,
                     )
                     for evt in new_events:
                         seq = int(evt.get("seq", 0))
