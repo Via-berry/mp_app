@@ -208,99 +208,136 @@ struct Dian115ShareCard: View {
     }
   }
 
+  /// 卡片底部操作区：未解锁时右对齐解锁按钮；已解锁时优先单行展示轻量化复制与右对齐转存入口，窄屏或大字号下自动回退为双行布局。
   private var actionRow: some View {
     Group {
       if let unlock = effectiveUnlock {
-        VStack(alignment: .leading, spacing: 8) {
-          Button {
-            onTransfer(unlock)
-          } label: {
-            Label("转存到 115", systemImage: "square.and.arrow.down.on.square")
-              .font(.caption.weight(.semibold))
-              .frame(maxWidth: .infinity)
-              .padding(.vertical, 8)
-          }
-          .buttonStyle(.borderedProminent)
-          .tint(OmniHubTheme.accentColor)
-
-          unlockedCopyRow(unlock)
-        }
+        unlockedActionRow(unlock)
       } else {
-        HStack {
-          Button(action: onUnlock) {
-            HStack(spacing: 6) {
-              if isUnlocking {
-                ProgressView()
-                  .controlSize(.small)
-              } else {
-                Image(systemName: "lock.open.fill")
-              }
-              Text(isUnlocking ? "正在解锁…" : "解锁资源")
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
+        lockedActionRow
+      }
+    }
+  }
+
+  /// 未解锁状态操作区：前置弹性占位将紧凑解锁按钮右对齐，并保留加载与禁用态。
+  private var lockedActionRow: some View {
+    HStack {
+      Spacer(minLength: 0)
+      Button(action: onUnlock) {
+        HStack(spacing: 6) {
+          if isUnlocking {
+            ProgressView()
+              .controlSize(.small)
+          } else {
+            Image(systemName: "lock.open.fill")
           }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.small)
-          .tint(OmniHubTheme.accentColor)
-          .disabled(isUnlocking)
-
-          Spacer(minLength: 0)
+          Text(isUnlocking ? "正在解锁…" : "解锁资源")
+            .font(.caption.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
         }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
       }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.small)
+      .tint(OmniHubTheme.accentColor)
+      .disabled(isUnlocking)
     }
   }
 
-  /// 已解锁资源的复制操作行：与转存按钮分离，常规尺寸下保持单行紧凑排布，超大辅助字体下自动回退为纵向排布。
+  /// 已解锁状态操作区：常规宽度下单行左放复制、右放紧凑主转存按钮；空间不足时复制操作换行，主按钮始终保持右对齐且文案不换行。
   @ViewBuilder
-  private func unlockedCopyRow(_ unlock: Dian115UnlockResult) -> some View {
+  private func unlockedActionRow(_ unlock: Dian115UnlockResult) -> some View {
     ViewThatFits(in: .horizontal) {
-      HStack(spacing: 8) {
+      HStack(spacing: 10) {
         copyLinkButton(unlock)
         if !unlock.receiveCode.isEmpty {
           copyReceiveCodeButton(unlock.receiveCode)
         }
-        Spacer(minLength: 0)
+        Spacer(minLength: 8)
+        transferButton(unlock)
       }
 
-      VStack(alignment: .leading, spacing: 8) {
-        copyLinkButton(unlock)
-        if !unlock.receiveCode.isEmpty {
-          copyReceiveCodeButton(unlock.receiveCode)
+      VStack(alignment: .trailing, spacing: 8) {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 10) {
+            copyLinkButton(unlock)
+            if !unlock.receiveCode.isEmpty {
+              copyReceiveCodeButton(unlock.receiveCode)
+            }
+            Spacer(minLength: 0)
+          }
+
+          VStack(alignment: .leading, spacing: 4) {
+            copyLinkButton(unlock)
+            if !unlock.receiveCode.isEmpty {
+              copyReceiveCodeButton(unlock.receiveCode)
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+
+        HStack {
+          Spacer(minLength: 0)
+          transferButton(unlock)
         }
       }
     }
   }
 
-  /// 复制主链接按钮，确保文案保持单行展示。
+  /// 紧凑型主转存按钮：保持固有宽度与高亮强调样式，不拉满整行。
+  private func transferButton(_ unlock: Dian115UnlockResult) -> some View {
+    Button {
+      onTransfer(unlock)
+    } label: {
+      Label("转存到 115", systemImage: "square.and.arrow.down.on.square")
+        .font(.caption.weight(.semibold))
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+    }
+    .buttonStyle(.borderedProminent)
+    .controlSize(.small)
+    .tint(OmniHubTheme.accentColor)
+  }
+
+  /// 轻量化复制主链接按钮：采用无边框文本样式降低视觉权重，同时保留足够点击热区与无障碍标签。
   private func copyLinkButton(_ unlock: Dian115UnlockResult) -> some View {
     Button {
       copyPrimaryLink(from: unlock)
     } label: {
       Label("复制链接", systemImage: "doc.on.doc")
-        .font(.caption.weight(.semibold))
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
     }
-    .buttonStyle(.bordered)
-    .controlSize(.small)
+    .buttonStyle(.plain)
+    .accessibilityLabel("复制链接")
   }
 
-  /// 复制提取码按钮，确保文案保持单行展示。
+  /// 轻量化复制提取码按钮：采用无边框文本样式降低视觉权重，同时保留足够点击热区与无障碍标签。
   private func copyReceiveCodeButton(_ receiveCode: String) -> some View {
     Button {
       OmniHubClipboard.copy(receiveCode)
       onCopyFeedback("已复制提取码：\(receiveCode)")
     } label: {
       Text("复制提取码")
-        .font(.caption.weight(.semibold))
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
     }
-    .buttonStyle(.bordered)
-    .controlSize(.small)
+    .buttonStyle(.plain)
+    .accessibilityLabel("复制提取码")
   }
 
   private func copyPrimaryLink(from unlock: Dian115UnlockResult) {
