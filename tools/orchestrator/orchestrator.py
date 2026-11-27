@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Observable orchestration CLI for Codex supervising Antigravity CLI (agy)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+if __package__ is None or __package__ == "":
+    _pkg_parent = str(Path(__file__).resolve().parent.parent)
+    if _pkg_parent not in sys.path:
+        sys.path.insert(0, _pkg_parent)
+    __package__ = "orchestrator"
+
+from .agy_runner import VALID_EFFORTS, VALID_MODES, run_agy_task
+from .redaction import redact_text
+from .server import serve_forever
+from .state import (
+    VALID_SOURCES,
+    VALID_STATUSES,
+    OrchestratorError,
+    StateStore,
+    ValidationError,
+    find_repo_root,
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    epilog = """
+Workflow & Boundaries:
+  - Codex acts as supervisor (plans, emits milestone/gate events, coordinates reviewers).
+  - agy (Antigravity CLI) is the sole writer for business/engineering files.
+  - At most one writer task (non-empty write_scope) may be running per run;
+    read-only reviewers (empty write_scope) may run in parallel.
+  - Runtime state is stored under <repo>/.orchestrator/ (state.json, events.jsonl, logs/).
+
+Environment Overrides:
+  MOVIEPILOT_AGY               Path to agy binary (default: /opt/homebrew/bin/agy)
+  MOVIEPILOT_ORCHESTRATOR_DIR  Override .orchestrator runtime directory
+
+Quick Examples:
+  python3 tools/orchestrator/orchestrator.py init --title "Feature Sync" --plan tools/orchestrator/examples/plan.json
+  python3 tools/orchestrator/orchestrator.py serve --host 127.0.0.1 --port 8765
+  python3 tools/orchestrator/orchestrator.py event --run-id RUN --task-id t1 --source codex --status running --message "Starting review"
+  python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --mode auto --effort medium
+  python3 tools/orchestrator/orchestrator.py status --run-id RUN --json
+"""
+    parser = argparse.ArgumentParser(
+        prog="orchestrator.py",
+        description="Self-contained observable orchestration CLI for Codex supervising agy.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--runtime-dir",
+        type=Path,
+        default=None,
+        help="Optional override for runtime directory (default: <repo>/.orchestrator).",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    # init
+    p_init = subparsers.add_parser(
+        "init",
+        help="Initialize a new orchestration run (optionally from a DAG plan JSON).",
+        description=(
+            "Create a new run in .orchestrator/state.json and append an initial event. "
+            "If --plan is provided, validates task IDs, dependencies, and DAG acyclicity. "
+            "Each plan task must include: id, title, depends_on, agent, write_scope, gates, status."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_init.add_argument("--title", required=True, help="Human-readable title for the run.")
+    p_init.add_argument("--plan", type=Path, default=None, help="Path to plan JSON file.")
+    p_init.add_argument("--run-id", default=None, help="Optional explicit run ID (auto-generated if omitted).")
+
+    # serve
+    p_serve = subparsers.add_parser(
+        "serve",
+        help="Start the local HTTP dashboard and SSE event stream.",
+        description=(
+            "Serve the self-contained dark developer dashboard on loopback HTTP + SSE. "
+            "Exposes /, /api/health, /api/state, and /api/events. "
+            "Refuses non-loopback hosts unless --allow-remote is passed."
+        ),
+    )
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_serve.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    p_serve.add_argument("--run-id", default=None, help="Optional default run ID to focus in UI.")
+    p_serve.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Explicitly allow binding to a non-loopback host (unsafe on untrusted networks).",
+    )
+
+    # event
+    p_event = subparsers.add_parser(
+        "event",
+        help="Append a normalized event and update task/run status.",
+        description=(
+            "Record a redacted operational event in events.jsonl and atomically update state.json. "
+            "Enforces single-writer concurrency when transitioning a writer task to 'running'."
+        ),
+    )
+    p_event.add_argument("--run-id", required=True, help="Target run ID.")
+    p_event.add_argument(
+        "--task-id",
+        required=True,
+        help="Target task ID (or '__run__' for a run-level milestone).",
+    )
+    p_event.add_argument(
+        "--source",
+        required=True,
+        choices=VALID_SOURCES,
+        help=f"Event emitter source ({', '.join(VALID_SOURCES)}).",
+    )
+    p_event.add_argument(
+        "--status",
+        required=True,
+        choices=VALID_STATUSES,
+        help=f"Task/event status ({', '.join(VALID_STATUSES)}).",
+    )
+    p_event.add_argument("--message", required=True, help="Concise operational status message.")
+    p_event.add_argument(
+        "--details",
+        default=None,
+        help="Optional JSON object string with safe metadata (automatically redacted).",
+    )
+    p_event.add_argument("--step", default=None, help="Optional readable step label.")
+    p_event.add_argument(
+        "--kind",
+        default="status",
+        choices=("status", "step", "milestone", "result", "error", "warning"),
+        help="Optional event classification (default: status).",
+    )
+
+    # run-agy
+    p_agy = subparsers.add_parser(
+        "run-agy",
+        help="Run agy in stream-json mode for a task and stream live normalized events.",
+        description=(
+            "Invoke agy -p <prompt> --mode <mode> --output-format stream-json, persist raw NDJSON "
+            "and stderr logs under .orchestrator/logs/<run_id>/, and stream redacted GitHub-Actions-style "
+            "progress events to events.jsonl and state.json in real time."
+        ),
+    )
+    p_agy.add_argument("--run-id", required=True, help="Target run ID.")
+    p_agy.add_argument("--task-id", required=True, help="Target task ID.")
+    p_agy.add_argument("--prompt-file", required=True, type=Path, help="Path to prompt text file.")
+    p_agy.add_argument("--schema", default=None, type=Path, help="Optional JSON schema path (--json-schema).")
+    p_agy.add_argument(
+        "--mode",
+        default="auto",
+        choices=VALID_MODES,
+        help=f"agy execution mode (default: auto; choices: {', '.join(VALID_MODES)}).",
+    )
+    p_agy.add_argument(
+        "--effort",
+        default="medium",
+        choices=VALID_EFFORTS,
+        help=f"agy reasoning effort (default: medium; choices: {', '.join(VALID_EFFORTS)}).",
+    )
+    p_agy.add_argument(
+        "--allow-all-tools",
+        action="store_true",
+        help="Pass --dangerously-skip-permissions to agy (off by default).",
+    )
+    p_agy.add_argument(
+        "--print-timeout",
+        default="0",
+        help="Timeout passed to agy --print-timeout (default: 0; e.g. 0, 30, 5m).",
+    )
+
+    # status
+    p_status = subparsers.add_parser(
+        "status",
+        help="Display concise human status or full JSON state for a run.",
+        description="Read .orchestrator/state.json and print run/task summary in text or --json format.",
+    )
+    p_status.add_argument("--run-id", default=None, help="Run ID to inspect (default: active/latest run).")
+    p_status.add_argument("--json", action="store_true", dest="as_json", help="Output machine-readable JSON.")
+
+    return parser
+
+
+def _format_human_status(run_obj: Optional[Dict[str, Any]], all_runs: Dict[str, Any]) -> str:
+    if run_obj is None:
+        return "No runs recorded in .orchestrator/state.json."
+    lines: List[str] = [
+        f"Run: {run_obj.get('run_id')}  [{run_obj.get('status')}]  {run_obj.get('title')}",
+        f"Updated: {run_obj.get('updated_at')}  (total runs in store: {len(all_runs)})",
+    ]
+    tasks = sorted(run_obj.get("tasks", []), key=lambda t: t.get("order", 0))
+    if not tasks:
+        lines.append("Tasks: (none)")
+        return "\n".join(lines)
+    lines.append("Tasks:")
+    for t in tasks:
+        deps = ",".join(t.get("depends_on") or []) or "-"
+        role = "writer" if t.get("is_writer") else "read-only"
+        step = t.get("current_step") or "-"
+        lines.append(
+            f"  - {t.get('id')} [{t.get('status')}] ({t.get('agent')}/{role}, deps:{deps}) "
+            f"{t.get('title')} | step: {step}"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    store = StateStore(runtime_dir=args.runtime_dir)
+
+    try:
+        if args.command == "init":
+            run_obj = store.init_run(
+                title=args.title,
+                plan_path=args.plan,
+                run_id=args.run_id,
+            )
+            sys.stdout.write(
+                f"Initialized run {run_obj['run_id']} ({run_obj['status']}) "
+                f"with {len(run_obj.get('tasks', []))} task(s).\n"
+            )
+            return 0
+
+        if args.command == "serve":
+            serve_forever(
+                store=store,
+                host=args.host,
+                port=args.port,
+                default_run_id=args.run_id,
+                allow_remote=args.allow_remote,
+            )
+            return 0
+
+        if args.command == "event":
+            parsed_details: Optional[Dict[str, Any]] = None
+            if args.details is not None:
+                try:
+                    raw_obj = json.loads(args.details)
+                except json.JSONDecodeError as exc:
+                    raise ValidationError(f"Invalid --details JSON: {exc}") from exc
+                if not isinstance(raw_obj, dict):
+                    raise ValidationError("--details must be a JSON object.")
+                parsed_details = raw_obj
+
+            run_obj, evt = store.record_event(
+                run_id=args.run_id,
+                task_id=args.task_id,
+                source=args.source,
+                status=args.status,
+                message=args.message,
+                details=parsed_details,
+                step=args.step,
+                kind=args.kind,
+            )
+            sys.stdout.write(
+                f"[{evt['seq']}] {run_obj['run_id']}/{evt['task_id']} -> {evt['status']}: {evt['message']}\n"
+            )
+            return 0
+
+        if args.command == "run-agy":
+            exit_code, run_obj = run_agy_task(
+                store=store,
+                run_id=args.run_id,
+                task_id=args.task_id,
+                prompt_file=args.prompt_file,
+                schema_path=args.schema,
+                mode=args.mode,
+                effort=args.effort,
+                allow_all_tools=args.allow_all_tools,
+                print_timeout=args.print_timeout,
+                cwd=find_repo_root(),
+            )
+            sys.stdout.write(
+                f"agy finished for {args.run_id}/{args.task_id} with code {exit_code} "
+                f"(run status: {run_obj.get('status')}).\n"
+            )
+            return exit_code
+
+        if args.command == "status":
+            state = store.load_state()
+            runs = state.get("runs", {})
+            if args.run_id:
+                run_obj = runs.get(args.run_id)
+                if run_obj is None:
+                    raise ValidationError(f"Unknown run_id '{args.run_id}'.")
+            else:
+                run_obj = store.get_run()
+
+            if args.as_json:
+                payload = {
+                    "active_run_id": state.get("active_run_id"),
+                    "last_seq": state.get("last_seq", 0),
+                    "run": run_obj,
+                    "run_ids": list(runs.keys()),
+                }
+                sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            else:
+                sys.stdout.write(_format_human_status(run_obj, runs) + "\n")
+            return 0
+
+    except OrchestratorError as exc:
+        sys.stderr.write(f"Error: {redact_text(str(exc))}\n")
+        return 2
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

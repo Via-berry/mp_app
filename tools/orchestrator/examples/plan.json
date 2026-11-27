@@ -1,0 +1,57 @@
+{
+  "title": "MoviePilot-App Shared Token & Rust Core Verification",
+  "tasks": [
+    {
+      "id": "sync-audit",
+      "title": "Verify single-source-of-truth sync status across iOS, Android, and HarmonyOS",
+      "depends_on": [],
+      "agent": "codex",
+      "write_scope": [],
+      "gates": [
+        "python3 tools/sync-all.py --check"
+      ],
+      "status": "queued"
+    },
+    {
+      "id": "rust-core-patch",
+      "title": "Implement shared URL boundary & Cron parser update in shared/core-rust via agy",
+      "depends_on": [
+        "sync-audit"
+      ],
+      "agent": "agy",
+      "write_scope": [
+        "shared/core-rust/src/"
+      ],
+      "gates": [
+        "cargo test --manifest-path shared/core-rust/Cargo.toml"
+      ],
+      "status": "queued"
+    },
+    {
+      "id": "review-security",
+      "title": "Read-only security and cross-origin token boundary review",
+      "depends_on": [
+        "rust-core-patch"
+      ],
+      "agent": "reviewer",
+      "write_scope": [],
+      "gates": [
+        "No Bearer token or Cookie leakage on cross-origin URLs"
+      ],
+      "status": "queued"
+    },
+    {
+      "id": "review-native-parity",
+      "title": "Read-only parity check across iOS, Android, and HarmonyOS FFI bindings",
+      "depends_on": [
+        "rust-core-patch"
+      ],
+      "agent": "reviewer",
+      "write_scope": [],
+      "gates": [
+        "All three native clients consume updated shared contract"
+      ],
+      "status": "queued"
+    }
+  ]
+}
