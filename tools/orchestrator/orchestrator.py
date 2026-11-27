@@ -46,6 +46,7 @@ Quick Examples:
   python3 tools/orchestrator/orchestrator.py serve --host 127.0.0.1 --port 8765
   python3 tools/orchestrator/orchestrator.py event --run-id RUN --task-id t1 --source codex --status running --message "Starting review"
   python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --mode auto --effort medium
+  python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file rework.txt --conversation CONV_ID
   python3 tools/orchestrator/orchestrator.py status --run-id RUN --json
 """
     parser = argparse.ArgumentParser(
@@ -143,14 +144,20 @@ Quick Examples:
         "run-agy",
         help="Run agy in stream-json mode for a task and stream live normalized events.",
         description=(
-            "Invoke agy -p <prompt> --mode <mode> --output-format stream-json, persist redacted NDJSON "
-            "and stderr logs under .orchestrator/logs/<run_id>/, and stream redacted GitHub-Actions-style "
-            "progress events to events.jsonl and state.json in real time."
+            "Invoke agy -p <prompt> --mode <mode> --output-format stream-json (optionally with "
+            "--conversation <id> for rework), persist redacted NDJSON and stderr logs under "
+            ".orchestrator/logs/<run_id>/, and stream redacted GitHub-Actions-style progress events "
+            "to events.jsonl and state.json in real time."
         ),
     )
     p_agy.add_argument("--run-id", required=True, help="Target run ID.")
     p_agy.add_argument("--task-id", required=True, help="Target task ID.")
     p_agy.add_argument("--prompt-file", required=True, type=Path, help="Path to prompt text file.")
+    p_agy.add_argument(
+        "--conversation",
+        default=None,
+        help="Optional agy conversation ID to resume for rework (--conversation CONVERSATION_ID).",
+    )
     p_agy.add_argument("--schema", default=None, type=Path, help="Optional JSON schema path (--json-schema).")
     p_agy.add_argument(
         "--mode",
@@ -203,8 +210,9 @@ def _format_human_status(run_obj: Optional[Dict[str, Any]], all_runs: Dict[str, 
         deps = ",".join(t.get("depends_on") or []) or "-"
         role = "writer" if t.get("is_writer") else "read-only"
         step = t.get("current_step") or "-"
+        conv = f", conv:{t.get('conversation_id')}" if t.get("conversation_id") else ""
         lines.append(
-            f"  - {t.get('id')} [{t.get('status')}] ({t.get('agent')}/{role}, deps:{deps}) "
+            f"  - {t.get('id')} [{t.get('status')}] ({t.get('agent')}/{role}, deps:{deps}{conv}) "
             f"{t.get('title')} | step: {step}"
         )
     return "\n".join(lines)
@@ -276,6 +284,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 allow_all_tools=args.allow_all_tools,
                 print_timeout=args.print_timeout,
                 cwd=find_repo_root(),
+                conversation_id=args.conversation,
             )
             sys.stdout.write(
                 f"agy finished for {args.run_id}/{args.task_id} with code {exit_code} "

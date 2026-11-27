@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .redaction import redact_text, redact_value
+from .redaction import REDACTED, redact_text, redact_value
 
 VALID_SOURCES = ("codex", "codex-subagent", "agy", "reviewer", "system")
 VALID_STATUSES = ("queued", "running", "passed", "failed", "blocked", "skipped")
@@ -151,6 +151,7 @@ def _validate_and_order_plan(plan_data: Dict[str, Any]) -> List[Dict[str, Any]]:
             "gates": [redact_text(str(g)) for g in gates],
             "status": status,
             "is_writer": is_writer_task(item),
+            "conversation_id": None,
             "current_step": None,
             "started_at": now if status == "running" else None,
             "finished_at": now if status in TERMINAL_STATUSES else None,
@@ -388,6 +389,7 @@ class StateStore:
         usage: Optional[Dict[str, Any]] = None,
         duration_seconds: Optional[float] = None,
         update_task_status: bool = True,
+        conversation_id: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Append a normalized event and atomically update task and run state."""
         if source not in VALID_SOURCES:
@@ -427,6 +429,7 @@ class StateStore:
                         "gates": [],
                         "status": "queued",
                         "is_writer": False,
+                        "conversation_id": None,
                         "current_step": None,
                         "started_at": None,
                         "finished_at": None,
@@ -437,6 +440,19 @@ class StateStore:
                         "order": len(tasks),
                     }
                     tasks.append(target_task)
+
+            if target_task is not None:
+                raw_conv = conversation_id
+                if raw_conv is None and isinstance(details, dict):
+                    candidate = details.get("conversation_id")
+                    if isinstance(candidate, str):
+                        raw_conv = candidate
+                if isinstance(raw_conv, str) and raw_conv.strip():
+                    clean_conv = redact_text(raw_conv.strip(), max_len=120)
+                    if clean_conv and clean_conv != REDACTED:
+                        existing_conv = target_task.get("conversation_id")
+                        if not existing_conv or (source == "agy" and clean_conv != existing_conv):
+                            target_task["conversation_id"] = clean_conv
 
             if target_task is not None and update_task_status:
                 if status == "running" and target_task.get("is_writer"):

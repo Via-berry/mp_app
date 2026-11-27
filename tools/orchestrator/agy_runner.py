@@ -73,6 +73,7 @@ def build_agy_command(
     allow_all_tools: bool = False,
     print_timeout: Optional[str] = "0",
     agy_bin: Optional[str] = None,
+    conversation_id: Optional[str] = None,
 ) -> List[str]:
     """Build the argv list for invoking agy in stream-json print mode."""
     if mode not in VALID_MODES:
@@ -94,6 +95,8 @@ def build_agy_command(
         "--output-format",
         "stream-json",
     ]
+    if conversation_id is not None and str(conversation_id).strip():
+        cmd.extend(["--conversation", str(conversation_id).strip()])
     if schema_path:
         cmd.extend(["--json-schema", str(schema_path)])
     if effort:
@@ -371,18 +374,34 @@ def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
     event_type = str(payload.get("event") or payload.get("type") or "unknown").strip().lower()
 
     if event_type == "init":
+        init_obj = payload.get("init") if isinstance(payload.get("init"), dict) else {}
         details: Dict[str, Any] = {}
-        for key in ("session_id", "conversation_id", "model", "mode", "workspace"):
-            if key in payload and payload[key] is not None:
-                details[key] = redact_value(payload[key], max_str_len=200)
+        for key in ("conversation_id", "session_id", "model", "mode", "workspace"):
+            val = payload.get(key) if payload.get(key) is not None else init_obj.get(key)
+            if val is not None:
+                limit = 120 if key in ("conversation_id", "session_id") else 200
+                cleaned = redact_value(val, max_str_len=limit)
+                if isinstance(cleaned, str):
+                    cleaned = cleaned.strip()
+                if cleaned:
+                    details[key] = cleaned
         model_label = details.get("model")
-        msg = f"▶ Session initialized (model: {model_label})" if model_label else "▶ Session initialized"
+        conv_label = details.get("conversation_id")
+        if model_label and conv_label:
+            msg = f"▶ Session initialized (model: {model_label}, conversation: {conv_label})"
+        elif model_label:
+            msg = f"▶ Session initialized (model: {model_label})"
+        elif conv_label:
+            msg = f"▶ Session initialized (conversation: {conv_label})"
+        else:
+            msg = "▶ Session initialized"
         return {
             "kind": "milestone",
             "status": "running",
             "step": "Initialize agy session",
             "message": msg,
             "details": details,
+            "conversation_id": conv_label if isinstance(conv_label, str) else None,
             "usage": None,
             "duration_seconds": None,
             "is_terminal_result": False,
@@ -601,8 +620,12 @@ def run_agy_task(
     allow_all_tools: bool = False,
     print_timeout: str = "0",
     cwd: Optional[Path] = None,
+    conversation_id: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Execute agy for a task, persist redacted NDJSON/stderr logs, and stream live normalized events."""
+    """Execute agy for a task, persist redacted NDJSON/stderr logs, and stream live normalized events.
+
+    If conversation_id is provided, passes --conversation <id> to agy for rework and records it.
+    """
     prompt_path = Path(prompt_file)
     if not prompt_path.exists():
         raise ValidationError(f"Prompt file not found: {prompt_path}")
@@ -617,6 +640,10 @@ def run_agy_task(
             raise ValidationError(f"Schema file not found: {sp}")
         resolved_schema = str(sp)
 
+    clean_conv_arg: Optional[str] = None
+    if conversation_id is not None and str(conversation_id).strip():
+        clean_conv_arg = redact_text(str(conversation_id).strip(), max_len=120)
+
     store.check_can_start_writer(run_id, task_id)
     cmd = build_agy_command(
         prompt_text=prompt_text,
@@ -625,9 +652,19 @@ def run_agy_task(
         schema_path=resolved_schema,
         allow_all_tools=allow_all_tools,
         print_timeout=print_timeout,
+        conversation_id=conversation_id,
     )
 
     redacted_ndjson_path, redacted_stderr_path = store.task_log_paths(run_id, task_id)
+    launch_details: Dict[str, Any] = {
+        "mode": mode,
+        "effort": effort,
+        "allow_all_tools": bool(allow_all_tools),
+        "has_schema": resolved_schema is not None,
+    }
+    if clean_conv_arg:
+        launch_details["conversation_id"] = clean_conv_arg
+
     store.record_event(
         run_id=run_id,
         task_id=task_id,
@@ -635,13 +672,13 @@ def run_agy_task(
         status="running",
         kind="milestone",
         step="Launch agy",
-        message=f"▶ Launching agy (mode={mode}, effort={effort})",
-        details={
-            "mode": mode,
-            "effort": effort,
-            "allow_all_tools": bool(allow_all_tools),
-            "has_schema": resolved_schema is not None,
-        },
+        message=(
+            f"▶ Launching agy (mode={mode}, effort={effort}, conversation={clean_conv_arg})"
+            if clean_conv_arg
+            else f"▶ Launching agy (mode={mode}, effort={effort})"
+        ),
+        details=launch_details,
+        conversation_id=clean_conv_arg,
     )
 
     stderr_tail: List[str] = []
@@ -760,6 +797,7 @@ def run_agy_task(
                 details=norm.get("details") if isinstance(norm.get("details"), dict) else {},
                 usage=norm.get("usage"),
                 duration_seconds=norm.get("duration_seconds"),
+                conversation_id=norm.get("conversation_id"),
             )
 
     _flush_text_buffer()

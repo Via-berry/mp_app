@@ -350,6 +350,21 @@ class AgyNormalizationAndRunnerTests(unittest.TestCase):
         self.assertIn("Session initialized", init_ev["message"])
         self.assertEqual(init_ev["status"], "running")
 
+        real_init_ev = normalize_agy_line(
+            json.dumps(
+                {
+                    "event": "init",
+                    "conversation_id": "conv-top-123",
+                    "init": {"session_id": "sess_nested", "model": "gemini-pro"},
+                }
+            )
+        )
+        assert real_init_ev is not None
+        self.assertEqual(real_init_ev["conversation_id"], "conv-top-123")
+        self.assertEqual(real_init_ev["details"]["conversation_id"], "conv-top-123")
+        self.assertEqual(real_init_ev["details"]["session_id"], "sess_nested")
+        self.assertEqual(real_init_ev["details"]["model"], "gemini-pro")
+
         tool_active = normalize_agy_line(
             json.dumps(
                 {
@@ -440,6 +455,7 @@ class AgyNormalizationAndRunnerTests(unittest.TestCase):
             agy_bin="/opt/homebrew/bin/agy",
         )
         self.assertNotIn("--dangerously-skip-permissions", cmd_safe)
+        self.assertNotIn("--conversation", cmd_safe)
         self.assertIn("--output-format", cmd_safe)
         self.assertIn("stream-json", cmd_safe)
         self.assertIn("--json-schema", cmd_safe)
@@ -449,9 +465,151 @@ class AgyNormalizationAndRunnerTests(unittest.TestCase):
             allow_all_tools=True,
             print_timeout="30",
             agy_bin="/opt/homebrew/bin/agy",
+            conversation_id="conv-rework-99",
         )
         self.assertIn("--dangerously-skip-permissions", cmd_all)
         self.assertIn("30s", cmd_all)
+        conv_idx = cmd_all.index("--conversation")
+        self.assertEqual(cmd_all[conv_idx + 1], "conv-rework-99")
+
+    def test_cli_parser_and_conversation_id_persistence_for_rework(self) -> None:
+        parser = cli._build_parser()
+        parsed_with_conv = parser.parse_args(
+            [
+                "run-agy",
+                "--run-id",
+                "r1",
+                "--task-id",
+                "t1",
+                "--prompt-file",
+                "prompt.txt",
+                "--conversation",
+                "conv-cli-123",
+            ]
+        )
+        self.assertEqual(parsed_with_conv.conversation, "conv-cli-123")
+
+        parsed_without_conv = parser.parse_args(
+            [
+                "run-agy",
+                "--run-id",
+                "r1",
+                "--task-id",
+                "t1",
+                "--prompt-file",
+                "prompt.txt",
+            ]
+        )
+        self.assertIsNone(parsed_without_conv.conversation)
+
+        # StateStore.record_event preserves and updates task.conversation_id cleanly
+        self.store.init_run("Conversation Persistence", run_id="run-conv")
+        self.store.record_event(
+            run_id="run-conv",
+            task_id="t1",
+            source="agy",
+            status="running",
+            message="Session initialized",
+            details={"conversation_id": "conv-initial-1"},
+        )
+        run_obj = self.store.get_run("run-conv")
+        assert run_obj is not None
+        t1 = next(t for t in run_obj["tasks"] if t["id"] == "t1")
+        self.assertEqual(t1["conversation_id"], "conv-initial-1")
+
+        # Non-agy event must not overwrite an existing conversation_id
+        self.store.record_event(
+            run_id="run-conv",
+            task_id="t1",
+            source="reviewer",
+            status="running",
+            message="Reviewer note",
+            details={"conversation_id": "conv-stale-other"},
+        )
+        run_obj = self.store.get_run("run-conv")
+        assert run_obj is not None
+        t1 = next(t for t in run_obj["tasks"] if t["id"] == "t1")
+        self.assertEqual(t1["conversation_id"], "conv-initial-1")
+
+        # agy reporting an updated active conversation_id updates it
+        self.store.record_event(
+            run_id="run-conv",
+            task_id="t1",
+            source="agy",
+            status="running",
+            message="Resumed session",
+            details={"conversation_id": "conv-active-2"},
+        )
+        status_out = io.StringIO()
+        with redirect_stdout(status_out):
+            rc = cli.main(
+                [
+                    "--runtime-dir",
+                    str(self.runtime_dir),
+                    "status",
+                    "--run-id",
+                    "run-conv",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        status_json = json.loads(status_out.getvalue())
+        self.assertEqual(status_json["run"]["tasks"][0]["conversation_id"], "conv-active-2")
+
+        # End-to-end run-agy --conversation passes --conversation to agy and updates task.conversation_id
+        argv_capture = Path(self.tmp.name) / "argv.json"
+        mock_agy = Path(self.tmp.name) / "mock_agy_conv.py"
+        mock_agy.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+Path({repr(str(argv_capture))}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+print(json.dumps({{"event": "init", "conversation_id": "conv-from-init-99", "init": {{"model": "test-model"}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"status": "success", "duration_seconds": 0.2}}}}), flush=True)
+""",
+            encoding="utf-8",
+        )
+        mock_agy.chmod(mock_agy.stat().st_mode | stat.S_IXUSR)
+        prompt_file = Path(self.tmp.name) / "rework_prompt.txt"
+        prompt_file.write_text("Fix review comment", encoding="utf-8")
+
+        old_env = os.environ.get("MOVIEPILOT_AGY")
+        os.environ["MOVIEPILOT_AGY"] = str(mock_agy)
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli.main(
+                    [
+                        "--runtime-dir",
+                        str(self.runtime_dir),
+                        "run-agy",
+                        "--run-id",
+                        "run-conv",
+                        "--task-id",
+                        "t2",
+                        "--prompt-file",
+                        str(prompt_file),
+                        "--conversation",
+                        "conv-rework-seed",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+        finally:
+            if old_env is None:
+                os.environ.pop("MOVIEPILOT_AGY", None)
+            else:
+                os.environ["MOVIEPILOT_AGY"] = old_env
+
+        captured = json.loads(argv_capture.read_text(encoding="utf-8"))
+        self.assertIn("--conversation", captured)
+        self.assertEqual(captured[captured.index("--conversation") + 1], "conv-rework-seed")
+        events = self.store.read_events("run-conv")
+        t2_launch = next(e for e in events if e["task_id"] == "t2" and e["step"] == "Launch agy")
+        self.assertEqual(t2_launch["details"]["conversation_id"], "conv-rework-seed")
+        run_obj = self.store.get_run("run-conv")
+        assert run_obj is not None
+        t2 = next(t for t in run_obj["tasks"] if t["id"] == "t2")
+        self.assertEqual(t2["conversation_id"], "conv-from-init-99")
 
     def test_sanitize_log_lines_redacts_and_replaces_unparseable_lines(self) -> None:
         secret_line = json.dumps(
