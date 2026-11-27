@@ -1,0 +1,43 @@
+{
+  "title": "Adaptive Worker Profile Routing (read-only example)",
+  "tasks": [
+    {
+      "id": "audit-country-gate-matrix",
+      "title": "Read-only audit of regional gate matrix consistency across plan fixtures",
+      "depends_on": [],
+      "agent": "agy",
+      "write_scope": [],
+      "gates": [
+        "python3 -m json.tool tools/orchestrator/examples/plan-worker-profiles.json >/dev/null"
+      ],
+      "status": "queued",
+      "worker_profile": "gemini4_high",
+      "fallback_profile": "gemini4_xhigh",
+      "risk_flags": [
+        "cross-platform",
+        "ambiguous-requirements"
+      ],
+      "route_reason": "Read-only cross-cutting audit; inconsistent fixtures would silently invalidate later routing decisions, so judgment-heavy Gemini 4 High is the default."
+    },
+    {
+      "id": "summarize-audit-findings",
+      "title": "Summarize the audit findings into a short bounded digest",
+      "depends_on": [
+        "audit-country-gate-matrix"
+      ],
+      "agent": "agy",
+      "write_scope": [],
+      "gates": [
+        "Digest lists only findings already reported by audit-country-gate-matrix"
+      ],
+      "status": "queued",
+      "worker_profile": "workbuddy_flash",
+      "fallback_profile": "gemini4_high",
+      "risk_flags": [
+        "read-only",
+        "bounded-input"
+      ],
+      "route_reason": "Low-risk summarization of verified upstream output with no file writes; reruns are cheap, so WorkBuddy Flash is acceptable here."
+    }
+  ]
+}
