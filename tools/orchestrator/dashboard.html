@@ -584,10 +584,16 @@
           .replace(/'/g, "&#39;");
       }
 
+      const VALID_STATUS_CLASSES = new Set(["queued", "running", "passed", "failed", "blocked", "skipped"]);
+      function safeStatusClass(status) {
+        const s = String(status || "queued").toLowerCase();
+        return VALID_STATUS_CLASSES.has(s) ? s : "queued";
+      }
+
       function statusBadgeHtml(status) {
-        const s = (status || "queued").toLowerCase();
+        const s = safeStatusClass(status);
         const pulse = s === "running" ? '<span class="pulse" aria-hidden="true"></span>' : "";
-        return `<span class="badge status-${esc(s)}">${pulse}${esc(s)}</span>`;
+        return `<span class="badge status-${s}">${pulse}${esc(status || "queued")}</span>`;
       }
 
       function formatDuration(startIso, endIso, fallbackSeconds) {
@@ -646,8 +652,9 @@
         el.tasksCard.style.display = "block";
 
         el.runTitle.textContent = run.title || run.run_id;
-        el.runStatusBadge.className = `badge status-${(run.status || "queued").toLowerCase()}`;
-        el.runStatusBadge.innerHTML = (run.status === "running" ? '<span class="pulse" aria-hidden="true"></span>' : "") + esc(run.status || "queued");
+        const safeRunStatus = safeStatusClass(run.status);
+        el.runStatusBadge.className = `badge status-${safeRunStatus}`;
+        el.runStatusBadge.innerHTML = (safeRunStatus === "running" ? '<span class="pulse" aria-hidden="true"></span>' : "") + esc(run.status || "queued");
         el.runIdText.textContent = run.run_id;
         el.runElapsedText.textContent = formatDuration(run.started_at || run.created_at, run.finished_at);
         el.runCreatedText.textContent = formatShortTime(run.created_at);
@@ -700,9 +707,8 @@
             ? t.depends_on.map((d) => `<span class="chip">${esc(d)}</span>`).join("")
             : '<span class="muted mono" style="font-size:12px;">root</span>';
 
-          const gates = (t.gates || []).length
-            ? `<div class="task-sub">gates: ${t.gates.map((g) => `<span class="chip">${esc(g)}</span>`).join("")}</div>`
-            : "";
+          const gatesChips = (t.gates || []).map((g) => `<span class="chip">${esc(g)}</span>`).join("");
+          const gates = gatesChips ? `<div class="task-sub">gates: ${gatesChips}</div>` : "";
 
           const scopeText = (t.write_scope || []).length ? t.write_scope.join(", ") : "read-only";
           const roleChip = t.is_writer

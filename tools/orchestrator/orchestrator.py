@@ -143,7 +143,7 @@ Quick Examples:
         "run-agy",
         help="Run agy in stream-json mode for a task and stream live normalized events.",
         description=(
-            "Invoke agy -p <prompt> --mode <mode> --output-format stream-json, persist raw NDJSON "
+            "Invoke agy -p <prompt> --mode <mode> --output-format stream-json, persist redacted NDJSON "
             "and stderr logs under .orchestrator/logs/<run_id>/, and stream redacted GitHub-Actions-style "
             "progress events to events.jsonl and state.json in real time."
         ),

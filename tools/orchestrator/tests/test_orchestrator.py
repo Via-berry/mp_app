@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+import errno
 import io
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
@@ -20,9 +23,20 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.orchestrator import orchestrator as cli
-from tools.orchestrator.agy_runner import build_agy_command, normalize_agy_line, run_agy_task
+from tools.orchestrator.agy_runner import (
+    build_agy_command,
+    normalize_agy_line,
+    run_agy_task,
+    sanitize_ndjson_line_for_log,
+    sanitize_stderr_line_for_log,
+)
 from tools.orchestrator.redaction import REDACTED, redact_text, redact_value
-from tools.orchestrator.server import create_server, is_loopback_host
+from tools.orchestrator.server import (
+    DASHBOARD_HTML_PATH,
+    DashboardRequestHandler,
+    create_server,
+    is_loopback_host,
+)
 from tools.orchestrator.state import ConcurrencyError, StateStore, ValidationError
 
 
@@ -439,17 +453,207 @@ class AgyNormalizationAndRunnerTests(unittest.TestCase):
         self.assertIn("--dangerously-skip-permissions", cmd_all)
         self.assertIn("30s", cmd_all)
 
-    def test_run_agy_streams_raw_ndjson_and_normalizes_live(self) -> None:
+    def test_sanitize_log_lines_redacts_and_replaces_unparseable_lines(self) -> None:
+        secret_line = json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "state": "DONE",
+                    "step_type": "TOOL_CALL",
+                    "tool_name": "run_command",
+                    "tool_info": {
+                        "parameters": {"CommandLine": "curl -H 'Authorization: Bearer tok_live_987654' https://example.com"},
+                        "output": "Set-Cookie: sid=cookie_secret_456; HttpOnly",
+                    },
+                },
+            }
+        )
+        sanitized = sanitize_ndjson_line_for_log(secret_line)
+        self.assertNotIn("tok_live_987654", sanitized)
+        self.assertNotIn("cookie_secret_456", sanitized)
+        parsed = json.loads(sanitized)
+        self.assertEqual(parsed["event"], "step_update")
+        self.assertIn(REDACTED, parsed["step_update"]["tool_info"]["parameters"]["CommandLine"])
+
+        # Unparseable line carrying a secret must be replaced by a safe placeholder
+        broken = '{"password": "unterminated_secret_value_999'
+        placeholder = sanitize_ndjson_line_for_log(broken)
+        self.assertNotIn("unterminated_secret_value_999", placeholder)
+        ph_obj = json.loads(placeholder)
+        self.assertEqual(ph_obj["event"], "log_parse_error")
+
+        # Reasoning text_delta is scrubbed even in sanitized NDJSON logs
+        thinking_line = json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "state": "ACTIVE",
+                    "step_type": "THINKING",
+                    "text_delta": "INTERNAL_CHAIN_OF_THOUGHT",
+                },
+            }
+        )
+        sanitized_thinking = sanitize_ndjson_line_for_log(thinking_line)
+        self.assertNotIn("INTERNAL_CHAIN_OF_THOUGHT", sanitized_thinking)
+
+        # Stderr redaction
+        stderr_out = sanitize_stderr_line_for_log("error api_key=sk-ant-1234567890abcdef123456 Cookie: sid=xyz\n")
+        self.assertNotIn("sk-ant-1234567890abcdef123456", stderr_out)
+        self.assertNotIn("sid=xyz", stderr_out)
+
+    def test_normalize_tool_info_parameters_and_previews(self) -> None:
+        # 1. run_command ACTIVE + DONE with oversized output (>500 chars) & secret
+        cmd_active = normalize_agy_line(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "state": "ACTIVE",
+                        "step_type": "TOOL_CALL",
+                        "tool_name": "run_command",
+                        "tool_info": {
+                            "parameters": {
+                                "CommandLine": "curl -H 'Authorization: Bearer secret_cmd_123456' http://127.0.0.1:8765/api/health"
+                            }
+                        },
+                    },
+                }
+            )
+        )
+        assert cmd_active is not None
+        self.assertNotIn("secret_cmd_123456", json.dumps(cmd_active))
+        self.assertIn("curl", cmd_active["details"]["command"])
+        self.assertIn("Running tool: run_command:", cmd_active["message"])
+
+        long_output = ("ok_line " * 120) + "password=super_secret_pw"
+        cmd_done = normalize_agy_line(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "state": "DONE",
+                        "step_type": "TOOL_CALL",
+                        "tool_name": "run_command",
+                        "duration_seconds": 0.75,
+                        "tool_info": {
+                            "parameters": {"CommandLine": "python3 -m unittest"},
+                            "output": long_output,
+                        },
+                    },
+                }
+            )
+        )
+        assert cmd_done is not None
+        self.assertIn("python3 -m unittest", cmd_done["message"])
+        self.assertLessEqual(len(cmd_done["details"]["output_preview"]), 500)
+        self.assertNotIn("super_secret_pw", cmd_done["details"]["output_preview"])
+
+        # 2. update_steps
+        steps_ev = normalize_agy_line(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "state": "DONE",
+                        "step_type": "TOOL_CALL",
+                        "tool_name": "update_steps",
+                        "tool_info": {
+                            "parameters": {
+                                "steps": [
+                                    {"title": "Redact logs", "status": "done"},
+                                    {"title": "Expose tool progress", "status": "in_progress"},
+                                    {"title": "Run tests", "status": "pending"},
+                                ]
+                            }
+                        },
+                    },
+                }
+            )
+        )
+        assert steps_ev is not None
+        self.assertEqual(steps_ev["details"]["steps_summary"]["total"], 3)
+        self.assertEqual(steps_ev["details"]["steps_summary"]["counts"]["done"], 1)
+        self.assertIn("Expose tool progress", steps_ev["message"])
+
+        # 3. write_file / edit_file / grep
+        write_ev = normalize_agy_line(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "state": "ACTIVE",
+                        "step_type": "TOOL_CALL",
+                        "tool_name": "write_file",
+                        "tool_info": {
+                            "parameters": {
+                                "Path": "/Users/vias/moviepilot_app/tools/orchestrator/server.py",
+                                "Content": "FULL_FILE_CONTENT_SHOULD_NOT_BE_IN_DETAILS",
+                            }
+                        },
+                    },
+                }
+            )
+        )
+        assert write_ev is not None
+        self.assertEqual(
+            write_ev["details"]["path"],
+            "/Users/vias/moviepilot_app/tools/orchestrator/server.py",
+        )
+        self.assertIn("server.py", write_ev["message"])
+        self.assertNotIn("FULL_FILE_CONTENT_SHOULD_NOT_BE_IN_DETAILS", json.dumps(write_ev))
+
+        grep_ev = normalize_agy_line(
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "state": "DONE",
+                        "step_type": "TOOL_CALL",
+                        "tool_name": "grep",
+                        "tool_info": {
+                            "parameters": {
+                                "Pattern": "Bearer",
+                                "Path": "tools/orchestrator",
+                            },
+                            "output": "tools/orchestrator/redaction.py:10",
+                        },
+                    },
+                }
+            )
+        )
+        assert grep_ev is not None
+        self.assertEqual(grep_ev["details"]["pattern"], "Bearer")
+        self.assertEqual(grep_ev["details"]["path"], "tools/orchestrator")
+        self.assertIn("output_preview", grep_ev["details"])
+
+    def test_run_agy_redacts_persisted_ndjson_and_stderr_logs(self) -> None:
         mock_agy = Path(self.tmp.name) / "mock_agy.py"
         mock_agy.write_text(
             """#!/usr/bin/env python3
 import json, sys
 print(json.dumps({"event": "init", "session_id": "s1", "model": "test-model"}), flush=True)
-print("{malformed_line", flush=True)
-print(json.dumps({"event": "step_update", "step_update": {"state": "ACTIVE", "step_type": "TOOL_CALL", "tool_name": "run_command"}}), flush=True)
-print(json.dumps({"event": "step_update", "step_update": {"state": "DONE", "step_type": "TOOL_CALL", "tool_name": "run_command", "duration_seconds": 0.5}}), flush=True)
+print('{"broken_json": "SECRET_BROKEN_999', flush=True)
+print(json.dumps({
+    "event": "step_update",
+    "step_update": {
+        "state": "ACTIVE",
+        "step_type": "TOOL_CALL",
+        "tool_name": "run_command",
+        "tool_info": {"parameters": {"CommandLine": "curl -H 'Authorization: Bearer SECRET_BEARER_777' http://localhost"}}
+    }
+}), flush=True)
+print(json.dumps({
+    "event": "step_update",
+    "step_update": {
+        "state": "DONE",
+        "step_type": "TOOL_CALL",
+        "tool_name": "run_command",
+        "duration_seconds": 0.5,
+        "tool_info": {"parameters": {"CommandLine": "echo ok"}, "output": "Cookie: session=SECRET_COOKIE_888"}
+    }
+}), flush=True)
 print(json.dumps({"event": "result", "result": {"status": "success", "response": "Done Authorization: Bearer topsecret12345", "duration_seconds": 1.1, "usage": {"total_tokens": 99}}}), flush=True)
-sys.stderr.write("stderr warning token=abcsecret\\n")
+sys.stderr.write("stderr warning token=SECRET_STDERR_555 Cookie: sid=SECRET_COOKIE_STDERR\\n")
 sys.stderr.flush()
 """,
             encoding="utf-8",
@@ -480,7 +684,20 @@ sys.stderr.flush()
         ndjson_path, stderr_path = self.store.task_log_paths("run-agy-1", "task-1")
         self.assertTrue(ndjson_path.exists())
         self.assertTrue(stderr_path.exists())
-        self.assertIn("{malformed_line", ndjson_path.read_text(encoding="utf-8"))
+
+        persisted_ndjson = ndjson_path.read_text(encoding="utf-8")
+        persisted_stderr = stderr_path.read_text(encoding="utf-8")
+        for leaked in (
+            "SECRET_BROKEN_999",
+            "SECRET_BEARER_777",
+            "SECRET_COOKIE_888",
+            "topsecret12345",
+            "SECRET_STDERR_555",
+            "SECRET_COOKIE_STDERR",
+        ):
+            self.assertNotIn(leaked, persisted_ndjson)
+            self.assertNotIn(leaked, persisted_stderr)
+        self.assertIn("log_parse_error", persisted_ndjson)
 
         events = self.store.read_events("run-agy-1")
         messages = [e["message"] for e in events]
@@ -491,7 +708,47 @@ sys.stderr.flush()
         self.assertNotIn("topsecret12345", json.dumps(events))
 
 
-class ServerSmokeTests(unittest.TestCase):
+def _is_sandbox_socket_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException):
+        return _is_sandbox_socket_error(exc.reason)
+    if isinstance(exc, OSError) and exc.errno in (errno.EPERM, errno.EACCES):
+        return True
+    return False
+
+
+class _InProcessSocket:
+    """Minimal socket adapter for exercising BaseHTTPRequestHandler without TCP bind."""
+
+    def __init__(self, request_bytes: bytes) -> None:
+        self._rfile = io.BytesIO(request_bytes)
+        self._wfile = io.BytesIO()
+
+    def makefile(self, mode: str, *_args: Any, **_kwargs: Any) -> io.BytesIO:
+        if "r" in mode:
+            return self._rfile
+        return self._wfile
+
+    def sendall(self, data: bytes) -> None:
+        self._wfile.write(data)
+
+    def close(self) -> None:
+        pass
+
+    def response_bytes(self) -> bytes:
+        return self._wfile.getvalue()
+
+
+class _FakeServer:
+    def __init__(self, store: StateStore, default_run_id: str) -> None:
+        self.store = store
+        self.default_run_id = default_run_id
+        self.stop_event = threading.Event()
+        self.quiet = True
+
+
+class ServerAndDashboardTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.runtime_dir = Path(self.tmp.name) / ".orchestrator"
@@ -508,11 +765,142 @@ class ServerSmokeTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             create_server(self.store, host="0.0.0.0", port=0, allow_remote=False, quiet=True)
 
+    def test_inprocess_http_routes_and_security_headers(self) -> None:
+        self.store.init_run("In-Process Check", run_id="run-inproc")
+        fake_srv = _FakeServer(self.store, "run-inproc")
+
+        for path, expected_ct in (
+            ("/", "text/html"),
+            ("/api/health", "application/json"),
+            ("/api/state", "application/json"),
+        ):
+            sock = _InProcessSocket(
+                f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            DashboardRequestHandler(sock, ("127.0.0.1", 0), fake_srv)  # type: ignore[arg-type]
+            raw_resp = sock.response_bytes().decode("utf-8", errors="replace")
+            head, _, body = raw_resp.partition("\r\n\r\n")
+            self.assertIn("200 OK", head)
+            self.assertIn(f"Content-Type: {expected_ct}", head)
+            self.assertIn("Cache-Control: no-store", head)
+            self.assertIn("X-Content-Type-Options: nosniff", head)
+            self.assertIn("X-Frame-Options: DENY", head)
+            self.assertIn("Content-Security-Policy:", head)
+            if path == "/api/health":
+                self.assertTrue(json.loads(body)["ok"])
+            elif path == "/api/state":
+                self.assertEqual(json.loads(body)["selected_run_id"], "run-inproc")
+            else:
+                self.assertIn("MoviePilot Orchestrator", body)
+
+    def test_dashboard_html_escapes_all_inner_html_interpolations(self) -> None:
+        html = DASHBOARD_HTML_PATH.read_text(encoding="utf-8")
+        # Verify esc() handles all 5 dangerous HTML characters.
+        self.assertIn('.replace(/&/g, "&amp;")', html)
+        self.assertIn('.replace(/</g, "&lt;")', html)
+        self.assertIn('.replace(/>/g, "&gt;")', html)
+        self.assertIn('.replace(/"/g, "&quot;")', html)
+        self.assertIn('.replace(/\'/g, "&#39;")', html)
+
+        # Verify no raw CDN references exist.
+        self.assertNotIn("https://", html)
+        self.assertNotIn("http://", html)
+
+        # Regression check: every ${...} inside template literals assigned to .innerHTML
+        # must use esc(...), statusBadgeHtml(...), Number(...), or allowlisted safe tokens.
+        safe_direct_tokens = {
+            "s",
+            "pulse",
+            "selected",
+            "k",
+            "pct.toFixed(2)",
+            "counts[k] || 0",
+            "idx + 1",
+            "rowClass",
+            "gates",
+            "deps",
+            "roleChip",
+            "scopeSub",
+            "stepHtml",
+            "msgHtml",
+            "detailsHtml",
+            'id === currentTaskFilter ? " selected" : ""',
+            'currentTaskFilter === "__run__" ? " selected" : ""',
+            'r.run_id === state.selectedRunId ? " selected" : ""',
+            'run.status === "running" ? \'<span class="pulse" aria-hidden="true"></span>\' : ""',
+            'safeRunStatus === "running" ? \'<span class="pulse" aria-hidden="true"></span>\' : ""',
+        }
+        script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+        # Extract top-level ${...} expressions with balanced braces.
+        interpolations: List[str] = []
+        idx = 0
+        while idx < len(script_body):
+            pos = script_body.find("${", idx)
+            if pos == -1:
+                break
+            depth = 1
+            cur = pos + 2
+            while cur < len(script_body) and depth > 0:
+                ch = script_body[cur]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                cur += 1
+            interpolations.append(script_body[pos + 2 : cur - 1])
+            idx = pos + 2
+
+        for expr in interpolations:
+            stripped = expr.strip()
+            if (
+                stripped.startswith("esc(")
+                or stripped.startswith("statusBadgeHtml(")
+                or stripped in safe_direct_tokens
+                or re.match(r"^[a-zA-Z0-9_.()]+\.map\(", stripped)
+                or stripped.startswith("`")
+                or "safeStatusClass" in stripped
+            ):
+                continue
+            # Also allow harmless non-HTML URL/text/duration templates (fetch/EventSource/hay/formatDuration)
+            if any(
+                allowed in stripped
+                for allowed in (
+                    "encodeURIComponent(",
+                    "params.toString()",
+                    "qs",
+                    "resp.status",
+                    "fallbackSeconds.toFixed",
+                    "sec",
+                    "min",
+                    "rem",
+                    "hr",
+                    "doneCount",
+                    "total",
+                    "tasks.length",
+                    "filtered.length",
+                    "state.events",
+                    "ev.task_id",
+                    "ev.step",
+                    "ev.message",
+                    "text_buffer_step",
+                    "safeRunStatus",
+                    "gatesChips",
+                )
+            ):
+                continue
+            self.fail(f"Unexpected unescaped template interpolation in dashboard.html: ${{{stripped}}}")
+
     def test_http_endpoints_and_sse_smoke(self) -> None:
         self.store.init_run("Dashboard Smoke", run_id="run-srv")
-        server, stop_event = create_server(
-            self.store, host="127.0.0.1", port=0, default_run_id="run-srv", quiet=True
-        )
+        try:
+            server, stop_event = create_server(
+                self.store, host="127.0.0.1", port=0, default_run_id="run-srv", quiet=True
+            )
+        except OSError as exc:
+            if _is_sandbox_socket_error(exc):
+                self.skipTest(f"Loopback socket bind restricted by sandbox: {exc}")
+            raise
+
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         thread.start()
         port = server.server_address[1]
@@ -521,6 +909,9 @@ class ServerSmokeTests(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"{base_url}/api/health", timeout=3) as resp:
                 self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertIn("default-src 'none'", resp.headers.get("Content-Security-Policy", ""))
                 health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
                 self.assertEqual(health["runs_count"], 1)
@@ -556,6 +947,10 @@ class ServerSmokeTests(unittest.TestCase):
                     if "SSE live check" in collected:
                         break
                 self.assertIn("SSE live check", collected)
+        except Exception as exc:
+            if _is_sandbox_socket_error(exc):
+                self.skipTest(f"Loopback socket connect restricted by sandbox: {exc}")
+            raise
         finally:
             stop_event.set()
             server.shutdown()

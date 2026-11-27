@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .redaction import redact_text, redact_value
+from .redaction import REDACTED, redact_text, redact_value
 from .state import StateStore, ValidationError
 
 DEFAULT_AGY_BIN = "/opt/homebrew/bin/agy"
@@ -20,6 +20,29 @@ _REASONING_KEYWORDS = ("think", "thought", "reason")
 _ACTIVE_STATES = frozenset({"ACTIVE", "RUNNING", "IN_PROGRESS", "STARTED", "PENDING"})
 _DONE_STATES = frozenset({"DONE", "COMPLETED", "SUCCESS", "SUCCEEDED", "FINISHED"})
 _ERROR_STATES = frozenset({"FAILED", "ERROR", "FAILURE", "CANCELLED", "CANCELED", "TIMEOUT"})
+
+_COMMAND_TOOLS = frozenset(
+    {"run_command", "bash", "shell", "execute_command", "terminal", "exec_command"}
+)
+_FILE_PATH_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "read_file",
+        "read",
+        "view_file",
+        "view",
+        "sed",
+        "find",
+        "find_by_name",
+        "grep",
+        "grep_search",
+        "list_dir",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+_TOOL_OUTPUT_MAX_CHARS = 500
 
 
 def resolve_agy_binary() -> str:
@@ -96,6 +119,215 @@ def _sanitize_usage(usage: Any) -> Optional[Dict[str, Any]]:
     return cleaned if isinstance(cleaned, dict) else None
 
 
+def _coerce_dict(value: Any) -> Dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _first_str(mapping: Dict[str, Any], keys: Tuple[str, ...], max_len: int = 200) -> Optional[str]:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            val = str(mapping[key]).strip()
+            if val:
+                return redact_text(val, max_len=max_len)
+    return None
+
+
+def _extract_tool_output_preview(
+    su: Dict[str, Any],
+    tool_info: Dict[str, Any],
+    payload: Dict[str, Any],
+) -> Optional[str]:
+    """Extract a redacted, bounded preview of tool output for completed/errored tool steps."""
+    candidates = (
+        tool_info.get("output"),
+        tool_info.get("result"),
+        tool_info.get("response"),
+        tool_info.get("error"),
+        tool_info.get("stdout"),
+        tool_info.get("stderr"),
+        su.get("tool_output"),
+        su.get("output"),
+        su.get("result"),
+        su.get("response"),
+        su.get("error"),
+        su.get("text_delta"),
+        payload.get("output"),
+    )
+    for cand in candidates:
+        if cand is None:
+            continue
+        if isinstance(cand, (dict, list)):
+            serialized = json.dumps(redact_value(cand, max_str_len=240), ensure_ascii=False)
+            if serialized and serialized not in ("{}", "[]"):
+                return redact_text(serialized, max_len=_TOOL_OUTPUT_MAX_CHARS)
+        else:
+            text = str(cand).strip()
+            if text:
+                return redact_text(text, max_len=_TOOL_OUTPUT_MAX_CHARS)
+    return None
+
+
+def _extract_tool_operational_info(
+    tool_name: str,
+    su: Dict[str, Any],
+    tool_info: Dict[str, Any],
+) -> Tuple[Dict[str, Any], str]:
+    """Extract safe, redacted operational details and concise human suffix for a tool event."""
+    raw_params = (
+        tool_info.get("parameters")
+        if "parameters" in tool_info
+        else su.get("parameters")
+    )
+    if raw_params is None:
+        raw_params = (
+            tool_info.get("arguments")
+            or su.get("arguments")
+            or tool_info.get("args")
+            or su.get("args")
+            or tool_info.get("input")
+            or su.get("input")
+        )
+    params = _coerce_dict(raw_params)
+    t_lower = tool_name.strip().lower()
+    extra_details: Dict[str, Any] = {}
+    summary_suffix = ""
+
+    if t_lower in _COMMAND_TOOLS:
+        cmd_str = _first_str(
+            params,
+            ("CommandLine", "command_line", "command", "cmd", "script"),
+            max_len=240,
+        )
+        if cmd_str:
+            extra_details["command"] = cmd_str
+            short_cmd = redact_text(cmd_str, max_len=90)
+            summary_suffix = f": {short_cmd}"
+        return extra_details, summary_suffix
+
+    if t_lower in _FILE_PATH_TOOLS:
+        path_val = _first_str(
+            params,
+            (
+                "Path",
+                "path",
+                "TargetFile",
+                "target_file",
+                "file_path",
+                "AbsolutePath",
+                "DirectoryPath",
+                "directory",
+                "SearchPath",
+                "SearchDirectory",
+                "file",
+            ),
+            max_len=200,
+        )
+        pattern_val = _first_str(
+            params,
+            ("Pattern", "pattern", "Query", "query", "regex", "glob", "Includes"),
+            max_len=140,
+        )
+        if path_val:
+            extra_details["path"] = path_val
+        if pattern_val:
+            extra_details["pattern"] = pattern_val
+
+        parts: List[str] = []
+        if pattern_val:
+            parts.append(f"pattern={redact_text(pattern_val, max_len=50)}")
+        if path_val:
+            parts.append(redact_text(path_val, max_len=80))
+        if parts:
+            summary_suffix = ": " + " ".join(parts)
+        return extra_details, summary_suffix
+
+    if t_lower == "update_steps":
+        raw_steps = params.get("steps")
+        if isinstance(raw_steps, list):
+            sanitized_steps: List[Dict[str, str]] = []
+            counts: Dict[str, int] = {}
+            active_titles: List[str] = []
+            for item in raw_steps[:24]:
+                if not isinstance(item, dict):
+                    continue
+                title = redact_text(str(item.get("title") or "").strip(), max_len=120)
+                st = str(item.get("status") or "pending").strip().lower()
+                if not title:
+                    continue
+                sanitized_steps.append({"title": title, "status": st})
+                counts[st] = counts.get(st, 0) + 1
+                if st == "in_progress":
+                    active_titles.append(title)
+            if sanitized_steps:
+                extra_details["steps"] = sanitized_steps
+                extra_details["steps_summary"] = {
+                    "total": len(sanitized_steps),
+                    "counts": counts,
+                }
+                count_str = ", ".join(f"{k}={v}" for k, v in counts.items())
+                if active_titles:
+                    summary_suffix = f" ({count_str}; active: {redact_text(active_titles[0], max_len=60)})"
+                else:
+                    summary_suffix = f" ({count_str})"
+        return extra_details, summary_suffix
+
+    # Generic fallback: capture path or target if present, never full file contents.
+    generic_path = _first_str(params, ("Path", "path", "TargetFile", "file_path", "url"), max_len=160)
+    if generic_path:
+        extra_details["target"] = generic_path
+        summary_suffix = f": {redact_text(generic_path, max_len=80)}"
+    return extra_details, summary_suffix
+
+
+def sanitize_ndjson_line_for_log(raw_line: str) -> str:
+    """Conservatively redact an agy NDJSON line before persisting it to disk.
+
+    If the line is not valid JSON or cannot be safely redacted structurally,
+    returns a redacted parse-error placeholder instead of the original line.
+    """
+    stripped = raw_line.strip()
+    if not stripped:
+        return ""
+    try:
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, (dict, list)):
+            raise ValueError("Non-container JSON line")
+        redacted_obj = redact_value(parsed)
+        # Also scrub hidden reasoning text_delta in persisted step_update logs.
+        if isinstance(redacted_obj, dict) and str(redacted_obj.get("event") or "").lower() == "step_update":
+            su = redacted_obj.get("step_update")
+            if isinstance(su, dict):
+                st = str(su.get("step_type") or "").lower()
+                if any(kw in st for kw in _REASONING_KEYWORDS) and "text_delta" in su:
+                    su["text_delta"] = REDACTED
+        return json.dumps(redacted_obj, ensure_ascii=False) + "\n"
+    except Exception:
+        placeholder = {
+            "event": "log_parse_error",
+            "message": "Unparseable NDJSON line omitted after redaction safety check",
+            "line_length": len(stripped),
+        }
+        return json.dumps(placeholder, ensure_ascii=False) + "\n"
+
+
+def sanitize_stderr_line_for_log(raw_line: str) -> str:
+    """Conservatively redact a stderr line before persisting it to disk."""
+    try:
+        cleaned = redact_text(raw_line.rstrip("\r\n"))
+        return cleaned + "\n"
+    except Exception:
+        return "[REDACTED STDERR LINE]\n"
+
+
 def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
     """Normalize a single line of agy stream-json output into a safe operational event dict.
 
@@ -115,7 +347,7 @@ def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
             "message": "Skipped malformed stream-json line",
             "details": {
                 "error": redact_text(str(exc), max_len=160),
-                "preview": redact_text(stripped, max_len=120),
+                "line_length": len(stripped),
             },
             "usage": None,
             "duration_seconds": None,
@@ -129,7 +361,7 @@ def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
             "status": "running",
             "step": "Parse stream output",
             "message": f"Skipped non-object stream-json payload ({type(payload).__name__})",
-            "details": {"preview": redact_text(stripped, max_len=120)},
+            "details": {"line_length": len(stripped)},
             "usage": None,
             "duration_seconds": None,
             "is_terminal_result": False,
@@ -161,13 +393,19 @@ def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
         su = payload.get("step_update")
         if not isinstance(su, dict):
             su = payload
+        tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+
         raw_state = su.get("state") if su.get("state") is not None else payload.get("state")
         state = str(raw_state or "").strip().upper()
         raw_step_type = (
             su.get("step_type") if su.get("step_type") is not None else payload.get("step_type")
         )
         step_type = str(raw_step_type or "").strip()
-        tool_name = su.get("tool_name") if su.get("tool_name") is not None else payload.get("tool_name")
+        tool_name = (
+            su.get("tool_name")
+            if su.get("tool_name") is not None
+            else (tool_info.get("tool_name") or tool_info.get("name") or payload.get("tool_name"))
+        )
         text_delta = su.get("text_delta") if "text_delta" in su else payload.get("text_delta")
         duration = _safe_float(
             su.get("duration_seconds") if "duration_seconds" in su else payload.get("duration_seconds")
@@ -209,24 +447,33 @@ def normalize_agy_line(raw_line: str) -> Optional[Dict[str, Any]]:
 
         if tool_name is not None and str(tool_name).strip():
             clean_tool = redact_text(str(tool_name).strip(), max_len=100)
+            op_details, op_suffix = _extract_tool_operational_info(clean_tool, su, tool_info)
+
             if state in _DONE_STATES:
-                msg = f"✓ Completed tool: {clean_tool}{dur_suffix}"
+                msg = f"✓ Completed tool: {clean_tool}{op_suffix}{dur_suffix}"
             elif state in _ERROR_STATES:
-                msg = f"✗ Tool error: {clean_tool}{dur_suffix}"
+                msg = f"✗ Tool error: {clean_tool}{op_suffix}{dur_suffix}"
             elif state in _ACTIVE_STATES or not state:
-                msg = f"▶ Running tool: {clean_tool}"
+                msg = f"▶ Running tool: {clean_tool}{op_suffix}"
             else:
-                msg = f"• Tool {clean_tool}: {state}"
+                msg = f"• Tool {clean_tool}{op_suffix}: {state}"
+
             tool_details: Dict[str, Any] = {
                 "tool_name": clean_tool,
                 "state": state or "ACTIVE",
             }
+            tool_details.update(op_details)
             if step_type:
                 tool_details["step_type"] = redact_text(step_type, max_len=80)
             if duration is not None:
                 tool_details["duration_seconds"] = duration
             if usage is not None:
                 tool_details["usage"] = usage
+            if state in _DONE_STATES or state in _ERROR_STATES:
+                output_preview = _extract_tool_output_preview(su, tool_info, payload)
+                if output_preview:
+                    tool_details["output_preview"] = output_preview
+
             return {
                 "kind": "step",
                 "status": "running",
@@ -355,7 +602,7 @@ def run_agy_task(
     print_timeout: str = "0",
     cwd: Optional[Path] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Execute agy for a task, stream NDJSON logs, and emit live normalized events."""
+    """Execute agy for a task, persist redacted NDJSON/stderr logs, and stream live normalized events."""
     prompt_path = Path(prompt_file)
     if not prompt_path.exists():
         raise ValidationError(f"Prompt file not found: {prompt_path}")
@@ -380,7 +627,7 @@ def run_agy_task(
         print_timeout=print_timeout,
     )
 
-    ndjson_path, stderr_path = store.task_log_paths(run_id, task_id)
+    redacted_ndjson_path, redacted_stderr_path = store.task_log_paths(run_id, task_id)
     store.record_event(
         run_id=run_id,
         task_id=task_id,
@@ -426,11 +673,12 @@ def run_agy_task(
 
     def _drain_stderr() -> None:
         assert proc.stderr is not None
-        with open(stderr_path, "a", encoding="utf-8") as err_handle:
+        with open(redacted_stderr_path, "a", encoding="utf-8") as err_handle:
             for line in iter(proc.stderr.readline, ""):
-                err_handle.write(line)
+                sanitized_line = sanitize_stderr_line_for_log(line)
+                err_handle.write(sanitized_line)
                 err_handle.flush()
-                clean = redact_text(line.rstrip("\r\n"), max_len=300)
+                clean = redact_text(sanitized_line.rstrip("\r\n"), max_len=300)
                 if clean:
                     with stderr_lock:
                         stderr_tail.append(clean)
@@ -465,12 +713,14 @@ def run_agy_task(
         )
 
     assert proc.stdout is not None
-    with open(ndjson_path, "a", encoding="utf-8") as raw_handle:
-        for raw_line in iter(proc.stdout.readline, ""):
-            raw_handle.write(raw_line)
-            raw_handle.flush()
+    with open(redacted_ndjson_path, "a", encoding="utf-8") as sanitized_log_handle:
+        for stream_line in iter(proc.stdout.readline, ""):
+            sanitized_ndjson = sanitize_ndjson_line_for_log(stream_line)
+            if sanitized_ndjson:
+                sanitized_log_handle.write(sanitized_ndjson)
+                sanitized_log_handle.flush()
 
-            norm = normalize_agy_line(raw_line)
+            norm = normalize_agy_line(stream_line)
             if norm is None:
                 continue
 

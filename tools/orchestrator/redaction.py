@@ -74,6 +74,11 @@ _TEXT_PATTERNS: List[Tuple[Pattern[str], Any]] = [
         ),
         "[REDACTED PRIVATE KEY]",
     ),
+    # URLs containing embedded userinfo credentials (https://user:pass@host)
+    (
+        re.compile(r"(?i)(\bhttps?://)([^\s/@:]+:[^\s/@]+)(@)"),
+        r"\1" + REDACTED + r"\3",
+    ),
     # Authorization headers (Bearer / Basic / Token)
     (
         re.compile(
@@ -83,7 +88,7 @@ _TEXT_PATTERNS: List[Tuple[Pattern[str], Any]] = [
     ),
     # Standalone Bearer <token>
     (
-        re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})"),
+        re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{6,})"),
         r"\1" + REDACTED,
     ),
     # Cookie / Set-Cookie HTTP headers
@@ -94,18 +99,24 @@ _TEXT_PATTERNS: List[Tuple[Pattern[str], Any]] = [
     # JSON-style "key": "value"
     (
         re.compile(
-            r'(?i)(["\'](?:[a-z0-9_.-]*?(?:password|passwd|token|secret|cookie|api[_-]?key|authorization|private[_-]?key))["\']\s*:\s*["\'])([^"\']+)(["\'])'
+            r'(?i)(["\'](?:[a-z0-9_.-]*?(?:password|passwd|pwd|token|secret|cookie|api[_-]?key|authorization|private[_-]?key))["\']\s*:\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\')'
         ),
         lambda m: (
             m.group(0)
             if _normalize_key(m.group(1).split(":")[0].strip(" \"'")) in _TOKEN_COUNT_ALLOWLIST
-            else f"{m.group(1)}{REDACTED}{m.group(3)}"
+            else f'{m.group(1)}"{REDACTED}"'
         ),
     ),
-    # Key=value or key: value in CLI args, env dumps, or URLs
+    # Key=value or key: value in CLI args, env dumps, headers, or URLs
     (
         re.compile(
-            r"(?i)(\b(?:password|passwd|token|secret|cookie|api[_-]?key|access_token|refresh_token|client_secret)\s*[=:]\s*)([^\s,;\"'&]+)"
+            r"(?i)(\b(?:password|passwd|pwd|token|secret|cookie|set-cookie|api[_-]?key|apikey|x-api-key|access_token|refresh_token|client_secret)\s*[=:]\s*)([^\s,;\"'&]+)"
+        ),
+        r"\1" + REDACTED,
+    ),
+    (
+        re.compile(
+            r"(?i)(\bauthorization\s*[=:]\s*(?!(?:bearer|basic|token)\b))([^\s,;\"'&]+)"
         ),
         r"\1" + REDACTED,
     ),

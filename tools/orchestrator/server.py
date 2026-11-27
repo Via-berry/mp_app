@@ -16,6 +16,16 @@ from urllib.parse import parse_qs, urlparse
 from .state import StateStore, ValidationError, utc_now_iso
 
 DASHBOARD_HTML_PATH = Path(__file__).resolve().with_name("dashboard.html")
+DASHBOARD_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self' data:; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors 'none'"
+)
 
 
 def is_loopback_host(host: str) -> bool:
@@ -119,12 +129,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         sys.stderr.write(f"[orchestrator-http] {self.address_string()} - {fmt % args}\n")
 
+    def _send_security_headers(self, cache_control: str = "no-store") -> None:
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", DASHBOARD_CSP)
+
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers("no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -133,7 +152,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers("no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -212,7 +231,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
+        self._send_security_headers("no-cache, no-store")
         self.send_header("Connection", "keep-alive")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
