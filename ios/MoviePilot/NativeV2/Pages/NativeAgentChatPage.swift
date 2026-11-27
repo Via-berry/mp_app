@@ -30,6 +30,7 @@ final class NativeAgentChatStore: ObservableObject {
   }
 
   let session: NativeSession
+  let actionCoordinator: OmniHubAgentActionCoordinator
 
   @Published fileprivate var activeSessionID = "ios-\(UUID().uuidString.prefix(12).lowercased())"
   @Published fileprivate var messages: [NativeAgentMessage] = []
@@ -42,10 +43,26 @@ final class NativeAgentChatStore: ObservableObject {
 
   private var sendTask: Task<Void, Never>?
   private var processingPollTask: Task<Void, Never>?
+  private var inFlightCallbackCardIDs: Set<String> = []
   private var hasBootstrapped = false
 
   private init(session: NativeSession) {
     self.session = session
+    let coordinator = OmniHubAgentActionCoordinator(session: session)
+    self.actionCoordinator = coordinator
+    coordinator.onFeedback = { [weak self] isError, message in
+      self?.feedback = NativeAgentFeedback(isError: isError, message: message)
+    }
+    coordinator.onSendHiddenTechnicalResult = { [weak self] technicalResult in
+      self?.sendMessage(
+        technicalResult,
+        uploads: [],
+        displayText: nil,
+        choiceSelection: nil,
+        originalMessageID: nil,
+        echoUser: false
+      )
+    }
   }
 
   private var lastSessionStorageKey: String {
@@ -57,6 +74,8 @@ final class NativeAgentChatStore: ObservableObject {
     sendTask = nil
     processingPollTask?.cancel()
     processingPollTask = nil
+    inFlightCallbackCardIDs.removeAll()
+    actionCoordinator.cancelActiveTasks()
     isSending = false
   }
 
@@ -236,13 +255,16 @@ final class NativeAgentChatStore: ObservableObject {
     uploads: [NativeAgentUploadedAttachment],
     displayText: String? = nil,
     choiceSelection: JSONValue? = nil,
-    originalMessageID: String? = nil
+    originalMessageID: String? = nil,
+    echoUser: Bool = true
   ) {
     let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty || !uploads.isEmpty else { return }
 
     let isSteeringFollowUp = isSending
-    feedback = nil
+    if echoUser {
+      feedback = nil
+    }
 
     let userAttachments = uploads.map {
       NativeAgentAttachmentItem(
@@ -250,25 +272,29 @@ final class NativeAgentChatStore: ObservableObject {
         mimeType: $0.mimeType, size: $0.size)
     }
     let userDisplay = displayText ?? (text.isEmpty ? "（已发送附件）" : text)
-    messages.append(
-      NativeAgentMessage(
-        id: UUID().uuidString,
-        isUser: true,
-        content: userDisplay,
-        tools: [],
-        segments: userDisplay.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-          ? [] : [.text(userDisplay)],
-        attachments: userAttachments,
-        choices: [],
-        isProtected: false
-      ))
+    if echoUser {
+      messages.append(
+        NativeAgentMessage(
+          id: UUID().uuidString,
+          isUser: true,
+          content: userDisplay,
+          tools: [],
+          segments: userDisplay.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? [] : [.text(userDisplay)],
+          attachments: userAttachments,
+          choices: [],
+          isProtected: false
+        ))
+    }
 
     var payload: [String: JSONValue] = [
       "text": .string(text),
-      "display_text": .string(userDisplay),
       "session_id": .string(activeSessionID),
-      "echo_user": .bool(true),
+      "echo_user": .bool(echoUser),
     ]
+    if echoUser {
+      payload["display_text"] = .string(userDisplay)
+    }
     let imageRefs = uploads.filter { $0.kind == "image" }.map(\.ref)
     if !imageRefs.isEmpty {
       payload["images"] = .array(imageRefs.map(JSONValue.string))
@@ -610,6 +636,21 @@ final class NativeAgentChatStore: ObservableObject {
   fileprivate func triggerChoiceCallback(
     card: NativeAgentChoiceCard, button: NativeAgentChoiceButton, messageID: String
   ) async {
+    let markedActionID = NativeAgentChatPage.extractOmniHubActionID(from: card)
+    if let markedActionID {
+      guard !inFlightCallbackCardIDs.contains(card.id) else { return }
+      if actionCoordinator.isActionLockedForNewTrigger(actionID: markedActionID) {
+        await actionCoordinator.retryOrResume(actionID: markedActionID)
+        return
+      }
+      inFlightCallbackCardIDs.insert(card.id)
+    }
+    defer {
+      if markedActionID != nil {
+        inFlightCallbackCardIDs.remove(card.id)
+      }
+    }
+
     do {
       let body = try JSONEncoder().encode([
         "session_id": activeSessionID,
@@ -619,6 +660,63 @@ final class NativeAgentChatStore: ObservableObject {
       let ep = try APIEndpoint(
         path: ["message", "agent", "callback"], method: .post, body: body)
       let res = try await session.request(ep, as: NativeAgentCallbackResponse.self).value
+
+      if let markedActionID {
+        let selection: OmniHubAgentCallbackSelection
+        do {
+          selection = try OmniHubAgentCallbackParser.resolveAndParse(
+            message: res.message,
+            feedbackSelectedValue: res.feedback?.selectedValue,
+            choiceSelectionSelectedValue: res.choiceSelectionSelectedValue,
+            expectedActionID: markedActionID
+          )
+        } catch {
+          feedback = NativeAgentFeedback(
+            isError: true,
+            message: "选择回调内容无效或与当前 OmniHub 动作卡片不匹配，已拦截未发送或执行。"
+          )
+          return
+        }
+
+        if let mi = messages.firstIndex(where: { $0.id == messageID }),
+          let ci = messages[mi].choices.firstIndex(where: { $0.id == card.id })
+        {
+          messages[mi].choices[ci].selectedLabel = res.feedback?.selectedLabel ?? button.label
+        }
+
+        switch selection {
+        case .cancel(let actionID):
+          actionCoordinator.markCancelled(actionID: actionID)
+          if !res.alreadySelected && !res.message.isEmpty {
+            let display = res.displayMessage.isEmpty ? "选择：\(button.label)" : res.displayMessage
+            sendMessage(
+              res.message,
+              uploads: [],
+              displayText: display,
+              choiceSelection: res.choiceSelection,
+              originalMessageID: messageID)
+          }
+
+        case .confirm(let actionID):
+          if res.alreadySelected {
+            if let existing = actionCoordinator.record(for: actionID) {
+              feedback = NativeAgentFeedback(
+                isError: existing.phase == .failed || existing.phase == .expired,
+                message: existing.statusMessage
+              )
+            } else {
+              feedback = NativeAgentFeedback(
+                isError: false,
+                message: "该确认选择已提交处理，不会重复执行。"
+              )
+            }
+            return
+          }
+          await actionCoordinator.handleConfirmedCallback(actionID: actionID)
+        }
+        return
+      }
+
       if let mi = messages.firstIndex(where: { $0.id == messageID }),
         let ci = messages[mi].choices.firstIndex(where: { $0.id == card.id })
       {
@@ -646,6 +744,7 @@ struct NativeAgentChatPage: View {
 
   @ObservedObject private var appearance = NativeAppearanceStore.shared
   @ObservedObject private var store: NativeAgentChatStore
+  @ObservedObject private var actionCoordinator: OmniHubAgentActionCoordinator
   @StateObject private var audioBridge = NativeAgentAudioController()
   @State private var draftText: String
   @State private var pendingUploads: [NativeAgentUploadedAttachment] = []
@@ -673,7 +772,9 @@ struct NativeAgentChatPage: View {
   /// 初始化智能助手对话页；外部链接仅可预填输入草稿，绝不自动替用户发送消息。
   init(session: NativeSession, initialPrompt: String = "") {
     self.session = session
-    _store = ObservedObject(wrappedValue: NativeAgentChatStore.shared(for: session))
+    let chatStore = NativeAgentChatStore.shared(for: session)
+    _store = ObservedObject(wrappedValue: chatStore)
+    _actionCoordinator = ObservedObject(wrappedValue: chatStore.actionCoordinator)
     _draftText = State(initialValue: initialPrompt)
   }
 
@@ -802,6 +903,39 @@ struct NativeAgentChatPage: View {
     }
     .sheet(item: $shareFileItem) { item in
       NativeAgentActivityShareView(activityItems: [item.url])
+    }
+    .sheet(
+      item: $actionCoordinator.pendingPan115LoginTarget,
+      onDismiss: {
+        actionCoordinator.handlePan115LoginSheetDismissed()
+      }
+    ) { target in
+      One115QrLoginSheet(store: actionCoordinator.omniHubStore) {
+        actionCoordinator.markPan115LoginSucceeded(for: target.actionID)
+      }
+      .omniGlassSheet()
+      .omniAdaptiveSheetSizing()
+    }
+    .sheet(
+      item: $actionCoordinator.pendingTurnstileTarget,
+      onDismiss: {
+        actionCoordinator.handleTurnstileSheetDismissed()
+      }
+    ) { target in
+      Dian115TurnstileVerifySheet(
+        store: actionCoordinator.omniHubStore,
+        tmdbId: target.tmdbId,
+        mediaType: target.mediaType,
+        season: target.season,
+        onTokenReceived: { token in
+          actionCoordinator.markTurnstileTokenReceived(token, for: target.actionID)
+        },
+        onFallbackUnlockSucceeded: {
+          actionCoordinator.markTurnstileFallbackSucceeded(for: target.actionID)
+        }
+      )
+      .omniGlassSheet()
+      .omniAdaptiveSheetSizing()
     }
     .task {
       await store.loadBootstrap()
@@ -1052,11 +1186,33 @@ struct NativeAgentChatPage: View {
                 if let actionID = Self.extractOmniHubActionID(from: card) {
                   OmniHubAgentActionCard(
                     actionID: actionID,
-                    client: OmniHubAgentActionClient(session: session),
+                    client: actionCoordinator.actionClient,
+                    executionRecord: actionCoordinator.record(for: actionID),
                     fallbackTitle: card.title.map(OmniHubAgentActionMarker.strip(from:)),
-                    fallbackPrompt: OmniHubAgentActionMarker.strip(from: card.prompt)
+                    fallbackPrompt: OmniHubAgentActionMarker.strip(from: card.prompt),
+                    onActionLoaded: { action in
+                      actionCoordinator.cacheLoadedAction(action)
+                    },
+                    onLoadStateChanged: { state in
+                      actionCoordinator.reconcileLoadedState(state, for: actionID)
+                    },
+                    onRetryExecution: {
+                      Task {
+                        await actionCoordinator.retryOrResume(actionID: actionID)
+                      }
+                    },
+                    onRequestPan115Login: {
+                      actionCoordinator.requestPan115Login(for: actionID)
+                    },
+                    onRequestTurnstile: {
+                      actionCoordinator.requestTurnstileVerification(for: actionID)
+                    }
                   ) {
-                    choiceButtonsSection(card, messageID: message.id)
+                    choiceButtonsSection(
+                      card,
+                      messageID: message.id,
+                      isOmniHubActionCard: true
+                    )
                   }
                 } else {
                   choiceCardView(card, messageID: message.id)
@@ -1171,7 +1327,11 @@ struct NativeAgentChatPage: View {
 
   /// 交互选择卡片通用按钮与已选状态区（供普通选择卡与 OmniHub 富交互卡片复用）。
   @ViewBuilder
-  private func choiceButtonsSection(_ card: NativeAgentChoiceCard, messageID: String) -> some View {
+  private func choiceButtonsSection(
+    _ card: NativeAgentChoiceCard,
+    messageID: String,
+    isOmniHubActionCard: Bool = false
+  ) -> some View {
     if let selected = card.selectedLabel, !selected.isEmpty {
       HStack(spacing: 6) {
         Image(systemName: "checkmark.circle.fill").foregroundStyle(NativeTheme.success)
@@ -1184,9 +1344,9 @@ struct NativeAgentChatPage: View {
       let rows: [[NativeAgentChoiceButton]] =
         card.buttonRows.isEmpty ? card.buttons.map { [$0] } : card.buttonRows
       VStack(alignment: .leading, spacing: 6) {
-        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+        ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
           HStack(spacing: 7) {
-            ForEach(row, id: \.callbackData) { btn in
+            ForEach(Array(row.enumerated()), id: \.element.callbackData) { colIdx, btn in
               Button {
                 Task {
                   await triggerChoiceCallback(card: card, button: btn, messageID: messageID)
@@ -1213,6 +1373,13 @@ struct NativeAgentChatPage: View {
               }
               .buttonStyle(.plain)
               .disabled(isSending)
+              .modifier(
+                NativeAgentOptionalAccessibilityID(
+                  identifier: isOmniHubActionCard
+                    ? "omnihub-action-card-choice-\(rowIdx)-\(colIdx)"
+                    : nil
+                )
+              )
             }
           }
         }
@@ -1221,7 +1388,7 @@ struct NativeAgentChatPage: View {
   }
 
   /// 通过 `OmniHubKit` 共享解析器从选择卡片文案或标题提取合法的 `ohact_` 动作 ID。
-  private static func extractOmniHubActionID(from card: NativeAgentChoiceCard) -> String? {
+  fileprivate static func extractOmniHubActionID(from card: NativeAgentChoiceCard) -> String? {
     if let id = OmniHubAgentActionMarker.extractFirstID(from: card.prompt) {
       return id
     }
@@ -2263,6 +2430,18 @@ private final class NativeAgentAudioController: NSObject, ObservableObject, AVAu
 
 // MARK: - 模型定义
 
+private struct NativeAgentOptionalAccessibilityID: ViewModifier {
+  let identifier: String?
+
+  func body(content: Content) -> some View {
+    if let identifier {
+      content.accessibilityIdentifier(identifier)
+    } else {
+      content
+    }
+  }
+}
+
 private struct NativeAgentFeedback {
   let isError: Bool
   let message: String
@@ -2414,13 +2593,26 @@ private struct NativeAgentUploadedAttachment: Decodable, Sendable, Identifiable 
 private struct NativeAgentCallbackResponse: Decodable, Sendable {
   struct Feedback: Decodable, Sendable {
     let selectedLabel: String?
-    private enum CodingKeys: String, CodingKey { case selectedLabel = "selected_label" }
+    let selectedValue: String?
+    private enum CodingKeys: String, CodingKey {
+      case selectedLabel = "selected_label"
+      case selectedValue = "selected_value"
+    }
   }
   let message: String
   let alreadySelected: Bool
   let displayMessage: String
   let choiceSelection: JSONValue?
   let feedback: Feedback?
+
+  var choiceSelectionSelectedValue: String? {
+    if case .object(let dict) = choiceSelection,
+      case .string(let raw) = dict["selected_value"]
+    {
+      return raw
+    }
+    return nil
+  }
 
   private enum CodingKeys: String, CodingKey {
     case message, feedback

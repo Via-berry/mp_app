@@ -199,8 +199,9 @@ final class OmniHubStore: ObservableObject {
 
   // MARK: - 癫影状态、签到与解锁
 
-  /// 刷新癫影网关账号状态、积分与签到状态。
-  func refreshDian115Status() async {
+  /// 刷新癫影网关账号状态、积分与签到状态；返回本次状态拉取是否成功。
+  @discardableResult
+  func refreshDian115Status() async -> Bool {
     isRefreshingDian115Status = true
     dian115StatusError = nil
     defer { isRefreshingDian115Status = false }
@@ -208,10 +209,22 @@ final class OmniHubStore: ObservableObject {
     do {
       let status = try await dian115Client.status()
       dian115Status = status
+      return true
     } catch {
       dian115Status = .offlineFallback
       dian115StatusError = humanReadableError(error)
+      return false
     }
+  }
+
+  /// 同步本地设置并返回指定目标目录分类对应的 115 CID。
+  func resolvePan115Cid(for directoryKind: OmniHubAgentMediaType) -> String {
+    reloadSettingsFromStore()
+    return OmniHubAgentExecutionPlan.resolveTargetCid(
+      directoryKind: directoryKind,
+      movieCid: movieCid,
+      tvCid: tvCid
+    )
   }
 
   /// 执行癫影每日签到并刷新账号积分状态。

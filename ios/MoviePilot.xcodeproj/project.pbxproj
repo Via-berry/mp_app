@@ -79,6 +79,7 @@
 		A00578865C31AF937E3631BA /* DanmakuRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3191247C287F641E8A353FB /* DanmakuRepository.swift */; };
 		A1B2C3D4E5F60123456789A4 /* OmniHubAgentActionCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60123456789A2 /* OmniHubAgentActionCard.swift */; };
 		A1B2C3D4E5F60123456789A5 /* OmniHubAgentActionClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60123456789A3 /* OmniHubAgentActionClient.swift */; };
+		A1B2C3D4E5F60123456789A7 /* OmniHubAgentActionExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60123456789A6 /* OmniHubAgentActionExecutor.swift */; };
 		A0AB51CE161F94808B6EE599 /* AccountAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 274895617146E30E9DDE5876 /* AccountAppearance.swift */; };
 		A2064D5F490C78CF9AF2AD29 /* PluginWebViewPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45EAB81992967CE5216573A7 /* PluginWebViewPool.swift */; };
 		A642DFCFFE0254BB381EE957 /* MoviePilotCore in Frameworks */ = {isa = PBXBuildFile; productRef = 0A56C13BC20DA849FEC8E121 /* MoviePilotCore */; };
@@ -239,6 +240,7 @@
 		9AC3FDF874F421F138E7F0B4 /* PluginHostBridgeV2.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginHostBridgeV2.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60123456789A2 /* OmniHubAgentActionCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniHubAgentActionCard.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60123456789A3 /* OmniHubAgentActionClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniHubAgentActionClient.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60123456789A6 /* OmniHubAgentActionExecutor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniHubAgentActionExecutor.swift; sourceTree = "<group>"; };
 		A214F452230E5D4805759D1F /* VlcPlaybackEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VlcPlaybackEngine.swift; sourceTree = "<group>"; };
 		A6E9D58111CB3F6D0CC5F8EB /* MoviePilotWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoviePilotWidgets.swift; sourceTree = "<group>"; };
 		A7076717937113403C755586 /* NativeAgentChatPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeAgentChatPage.swift; sourceTree = "<group>"; };
@@ -602,6 +604,7 @@
 			children = (
 				A1B2C3D4E5F60123456789A2 /* OmniHubAgentActionCard.swift */,
 				A1B2C3D4E5F60123456789A3 /* OmniHubAgentActionClient.swift */,
+				A1B2C3D4E5F60123456789A6 /* OmniHubAgentActionExecutor.swift */,
 			);
 			path = Agent;
 			sourceTree = "<group>";
@@ -869,6 +872,7 @@
 				DA3FABE82588FF8D01FFBE03 /* OmniCloudResourceSearchPage.swift in Sources */,
 				A1B2C3D4E5F60123456789A4 /* OmniHubAgentActionCard.swift in Sources */,
 				A1B2C3D4E5F60123456789A5 /* OmniHubAgentActionClient.swift in Sources */,
+				A1B2C3D4E5F60123456789A7 /* OmniHubAgentActionExecutor.swift in Sources */,
 				379480ECA43E360C3001D2C4 /* OmniHubDesignBridge.swift in Sources */,
 				3E8E7357BAEADB12344A777F /* OmniHubEntryBridge.swift in Sources */,
 				C038C56E2C3BE1E9F29851DE /* OmniHubSettingsPage.swift in Sources */,

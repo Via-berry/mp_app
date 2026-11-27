@@ -1,13 +1,20 @@
 import OmniHubKit
 import SwiftUI
 
-/// OmniHub 智能助手原生富交互动作卡片：按 `action_id` 拉取安全动作详情并展示来源、媒体、规格、积分费用、目标目录与风险/过期提示，底部透传通用选择按钮且不消费或执行动作。
+/// OmniHub 智能助手原生富交互动作卡片：按 `action_id` 拉取安全动作详情并展示来源、媒体、规格、积分费用、目标目录与风险/过期提示，
+/// 并在确认后展示原生执行进度、成功/部分失败/重试状态与稳定无障碍标识。
 @MainActor
 struct OmniHubAgentActionCard<ChoiceButtons: View>: View {
   let actionID: String
   private let provider: any OmniHubAgentActionProviding
+  private let executionRecord: OmniHubAgentPersistedExecutionRecord?
   private let fallbackTitle: String?
   private let fallbackPrompt: String
+  private let onActionLoaded: ((OmniHubAgentAction) -> Void)?
+  private let onLoadStateChanged: ((OmniHubAgentActionLoadState) -> Void)?
+  private let onRetryExecution: (() -> Void)?
+  private let onRequestPan115Login: (() -> Void)?
+  private let onRequestTurnstile: (() -> Void)?
   private let choiceButtons: ChoiceButtons
 
   @State private var loadState: OmniHubAgentActionLoadState = .loading
@@ -17,15 +24,27 @@ struct OmniHubAgentActionCard<ChoiceButtons: View>: View {
   init(
     actionID: String,
     client: any OmniHubAgentActionProviding,
+    executionRecord: OmniHubAgentPersistedExecutionRecord? = nil,
     fallbackTitle: String? = nil,
     fallbackPrompt: String = "",
+    onActionLoaded: ((OmniHubAgentAction) -> Void)? = nil,
+    onLoadStateChanged: ((OmniHubAgentActionLoadState) -> Void)? = nil,
+    onRetryExecution: (() -> Void)? = nil,
+    onRequestPan115Login: (() -> Void)? = nil,
+    onRequestTurnstile: (() -> Void)? = nil,
     @ViewBuilder choiceButtons: () -> ChoiceButtons
   ) {
     self.actionID = actionID
     self.provider = client
+    self.executionRecord = executionRecord
     let trimmedTitle = fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
     self.fallbackTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
     self.fallbackPrompt = fallbackPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.onActionLoaded = onActionLoaded
+    self.onLoadStateChanged = onLoadStateChanged
+    self.onRetryExecution = onRetryExecution
+    self.onRequestPan115Login = onRequestPan115Login
+    self.onRequestTurnstile = onRequestTurnstile
     self.choiceButtons = choiceButtons()
   }
 
@@ -42,15 +61,41 @@ struct OmniHubAgentActionCard<ChoiceButtons: View>: View {
           case .ready(let action):
             actionDetailSection(action, nowUnixSeconds: nowUnix, statusNotice: nil)
           case .expired(let action):
-            expiredSection(action, nowUnixSeconds: nowUnix)
+            if let record = executionRecord,
+              record.phase == .pendingResultRetry
+                || record.phase == .pendingAgentNotification
+                || record.phase == .succeeded
+                || record.phase == .failed
+            {
+              if let action {
+                actionMetadataBody(action, nowUnixSeconds: nowUnix, includeExpiryRow: false)
+              } else {
+                fallbackContextSection
+              }
+            } else {
+              expiredSection(action, nowUnixSeconds: nowUnix)
+            }
           case .unavailable(let reason, let action):
-            unavailableSection(reason: reason, action: action, nowUnixSeconds: nowUnix)
+            if let record = executionRecord, record.phase != .idle {
+              if let action {
+                actionMetadataBody(action, nowUnixSeconds: nowUnix, includeExpiryRow: false)
+              } else {
+                fallbackContextSection
+              }
+            } else {
+              unavailableSection(reason: reason, action: action, nowUnixSeconds: nowUnix)
+            }
           case .error(let message):
             errorSection(message: message)
           }
 
-          OmniHubFormDivider()
-          choiceButtons
+          if let record = executionRecord, record.phase != .idle {
+            OmniHubFormDivider()
+            executionStatusSection(record)
+          } else {
+            OmniHubFormDivider()
+            choiceButtons
+          }
         }
       }
       .accessibilityElement(children: .contain)
@@ -58,6 +103,202 @@ struct OmniHubAgentActionCard<ChoiceButtons: View>: View {
     }
     .task(id: "\(actionID)#\(reloadNonce)") {
       await loadActionDetail()
+    }
+  }
+
+  // MARK: - 原生执行状态与重试控制区
+
+  @ViewBuilder
+  private func executionStatusSection(_ record: OmniHubAgentPersistedExecutionRecord) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      switch record.phase {
+      case .idle:
+        EmptyView()
+
+      case .checkingPreconditions, .claiming, .claimed, .unlocking, .unlocked, .transferring,
+        .submittingResult:
+        HStack(spacing: 10) {
+          ProgressView()
+            .controlSize(.small)
+            .tint(OmniHubTheme.accentColor)
+          VStack(alignment: .leading, spacing: 2) {
+            Text(executionStageTitle(record.phase))
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.primary)
+            Text(record.statusMessage)
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background {
+          RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(OmniHubTheme.info.opacity(0.10))
+            .overlay {
+              RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(OmniHubTheme.info.opacity(0.24), lineWidth: 0.6)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("omnihub-action-card-executing")
+
+      case .awaitingPan115Login:
+        VStack(alignment: .leading, spacing: 8) {
+          statusBanner(
+            icon: "qrcode.viewfinder",
+            tone: OmniHubTheme.warning,
+            title: "等待 115 扫码登录",
+            detail: record.statusMessage
+          )
+          if let onRequestPan115Login {
+            OmniHubPrimaryButton("扫码登录 115 并继续", symbol: "qrcode.viewfinder") {
+              onRequestPan115Login()
+            }
+            .accessibilityIdentifier("omnihub-action-card-login-115")
+          }
+        }
+        .accessibilityIdentifier("omnihub-action-card-awaiting-login")
+
+      case .preconditionBlocked:
+        VStack(alignment: .leading, spacing: 8) {
+          statusBanner(
+            icon: "exclamationmark.triangle.fill",
+            tone: OmniHubTheme.warning,
+            title: "暂未满足执行条件",
+            detail: record.statusMessage
+          )
+          if let onRetryExecution {
+            OmniHubPrimaryButton("重新检查并继续", symbol: "arrow.clockwise") {
+              onRetryExecution()
+            }
+            .accessibilityIdentifier("omnihub-action-card-retry")
+          }
+        }
+
+      case .awaitingTurnstile:
+        VStack(alignment: .leading, spacing: 8) {
+          statusBanner(
+            icon: "checkmark.shield.fill",
+            tone: OmniHubTheme.warning,
+            title: "等待人机验证",
+            detail: record.statusMessage
+          )
+          if let onRequestTurnstile {
+            OmniHubPrimaryButton("完成人机验证", symbol: "checkmark.shield") {
+              onRequestTurnstile()
+            }
+            .accessibilityIdentifier("omnihub-action-card-retry")
+          }
+        }
+
+      case .pendingResultRetry:
+        VStack(alignment: .leading, spacing: 8) {
+          statusBanner(
+            icon: "arrow.triangle.2.circlepath.circle.fill",
+            tone: OmniHubTheme.warning,
+            title: "待补报执行结果",
+            detail: record.statusMessage
+          )
+          if let onRetryExecution {
+            OmniHubPrimaryButton("重试上报结果", symbol: "arrow.clockwise") {
+              onRetryExecution()
+            }
+            .accessibilityIdentifier("omnihub-action-card-retry")
+          }
+        }
+
+      case .pendingAgentNotification:
+        VStack(alignment: .leading, spacing: 8) {
+          statusBanner(
+            icon: "checkmark.circle.fill",
+            tone: OmniHubTheme.info,
+            title: "结果已提交，待同步助手",
+            detail: record.statusMessage
+          )
+          if let onRetryExecution {
+            OmniHubPrimaryButton("同步结果给助手", symbol: "paperplane.fill") {
+              onRetryExecution()
+            }
+            .accessibilityIdentifier("omnihub-action-card-retry")
+          }
+        }
+
+      case .succeeded:
+        statusBanner(
+          icon: "checkmark.seal.fill",
+          tone: OmniHubTheme.success,
+          title: "已转存到 115 网盘",
+          detail: record.statusMessage
+        )
+        .accessibilityIdentifier("omnihub-action-card-succeeded")
+
+      case .failed:
+        statusBanner(
+          icon: "xmark.octagon.fill",
+          tone: record.didUnlock ? OmniHubTheme.warning : OmniHubTheme.danger,
+          title: record.didUnlock ? "已解锁但转存未完成" : "执行失败",
+          detail: record.statusMessage
+        )
+        .accessibilityIdentifier("omnihub-action-card-failed")
+
+      case .cancelled:
+        statusBanner(
+          icon: "minus.circle.fill",
+          tone: .secondary,
+          title: "已取消操作",
+          detail: record.statusMessage
+        )
+        .accessibilityIdentifier("omnihub-action-card-cancelled")
+
+      case .expired:
+        statusBanner(
+          icon: "clock.badge.exclamationmark.fill",
+          tone: OmniHubTheme.danger,
+          title: "动作已过期",
+          detail: record.statusMessage
+        )
+        .accessibilityIdentifier("omnihub-action-card-expiry")
+
+      case .ambiguous:
+        VStack(alignment: .leading, spacing: 8) {
+          statusBanner(
+            icon: "lock.shield.fill",
+            tone: OmniHubTheme.warning,
+            title: "已锁定防重复执行",
+            detail: record.statusMessage
+          )
+          .accessibilityIdentifier("omnihub-action-card-failed")
+          if let onRetryExecution {
+            Button {
+              onRetryExecution()
+            } label: {
+              Label("核实并同步状态", systemImage: "arrow.clockwise")
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(OmniHubTheme.accentColor)
+            .accessibilityIdentifier("omnihub-action-card-retry")
+          }
+        }
+      }
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("omnihub-action-card-execution-status")
+  }
+
+  private func executionStageTitle(_ phase: OmniHubAgentExecutionPhase) -> String {
+    switch phase {
+    case .checkingPreconditions: return "正在核对积分与条件"
+    case .claiming: return "正在认领动作"
+    case .claimed: return "认领校验通过"
+    case .unlocking: return "正在解锁资源"
+    case .unlocked: return "解锁成功，准备转存"
+    case .transferring: return "正在转存至 115"
+    case .submittingResult: return "正在同步执行结果"
+    default: return "正在处理"
     }
   }
 
@@ -135,6 +376,7 @@ struct OmniHubAgentActionCard<ChoiceButtons: View>: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .tint(OmniHubTheme.accentColor)
+        .accessibilityIdentifier("omnihub-action-card-reload")
       }
     }
   }
@@ -403,6 +645,10 @@ struct OmniHubAgentActionCard<ChoiceButtons: View>: View {
     )
     guard !Task.isCancelled else { return }
     loadState = nextState
+    onLoadStateChanged?(nextState)
+    if case .ready(let action) = nextState {
+      onActionLoaded?(action)
+    }
   }
 
   // MARK: - 纯展示文本与标签投影
@@ -598,3 +844,139 @@ private struct OmniHubActionFlowLayout: Layout {
     return (CGSize(width: finalWidth, height: totalHeight), origins, sizes)
   }
 }
+
+#if DEBUG
+  /// 仅供界面预览与走查使用的离线合成动作夹具（严禁任何真实网络请求与真实凭据）。
+  @MainActor
+  private struct SyntheticOmniHubAgentActionProvider: OmniHubAgentActionProviding {
+    let action: OmniHubAgentAction
+
+    func loadState(actionID: String, nowUnixSeconds: Int64) async -> OmniHubAgentActionLoadState {
+      OmniHubAgentActionClient.mapAction(action, nowUnixSeconds: nowUnixSeconds)
+    }
+
+    static let sampleAction = OmniHubAgentAction(
+      actionId: "ohact_preview_001",
+      state: .proposed,
+      media: OmniHubAgentMedia(
+        tmdbId: 603,
+        mediaType: .movie,
+        title: "合成预览电影",
+        year: 2025,
+        season: nil
+      ),
+      candidate: OmniHubAgentCandidate(
+        source: .dian115,
+        candidateId: "ohcand_preview_001",
+        displayTitle: "Synthetic.Preview.2025.2160p.DV.HEVC",
+        resolution: "4K",
+        videoCodec: "HEVC",
+        audioCodec: "TrueHD",
+        hdr: "DV",
+        hasChineseSubtitle: true,
+        sizeBytes: 42_949_672_960,
+        useCount: 128,
+        unlockCost: 15,
+        recommendation: "优选 4K 杜比视界中字版"
+      ),
+      operation: OmniHubAgentOperation(
+        kind: .unlockAndTransfer,
+        target: .pan115,
+        directoryKind: .movie
+      ),
+      risk: OmniHubAgentRisk(spendsPoints: true, writesRemoteFiles: true),
+      expiresAt: Int64(Date().timeIntervalSince1970) + 540
+    )
+  }
+
+  #Preview("就绪 / 执行中 / 重试 / 成功 / 部分失败") {
+    ScrollView {
+      VStack(spacing: 14) {
+        OmniHubAgentActionCard(
+          actionID: "ohact_preview_001",
+          client: SyntheticOmniHubAgentActionProvider(
+            action: SyntheticOmniHubAgentActionProvider.sampleAction
+          ),
+          executionRecord: nil
+        ) {
+          HStack(spacing: 8) {
+            Button("确认解锁并转存") {}
+              .buttonStyle(.borderedProminent)
+            Button("取消操作") {}
+              .buttonStyle(.bordered)
+          }
+        }
+
+        OmniHubAgentActionCard(
+          actionID: "ohact_preview_001",
+          client: SyntheticOmniHubAgentActionProvider(
+            action: SyntheticOmniHubAgentActionProvider.sampleAction
+          ),
+          executionRecord: OmniHubAgentPersistedExecutionRecord(
+            actionID: "ohact_preview_001",
+            phase: .transferring,
+            didUnlock: true,
+            statusMessage: "正在转存至 /电影/合成预览电影…",
+            errorCategory: nil,
+            pendingResult: nil,
+            pendingAgentMessage: nil,
+            updatedAt: 1_900_000_000
+          )
+        ) { EmptyView() }
+
+        OmniHubAgentActionCard(
+          actionID: "ohact_preview_001",
+          client: SyntheticOmniHubAgentActionProvider(
+            action: SyntheticOmniHubAgentActionProvider.sampleAction
+          ),
+          executionRecord: OmniHubAgentPersistedExecutionRecord(
+            actionID: "ohact_preview_001",
+            phase: .pendingResultRetry,
+            didUnlock: true,
+            statusMessage: "本地转存已完成，但同步服务端失败；点击重试仅补报结果，不会重复扣分或转存",
+            errorCategory: nil,
+            pendingResult: nil,
+            pendingAgentMessage: nil,
+            updatedAt: 1_900_000_000
+          ),
+          onRetryExecution: {}
+        ) { EmptyView() }
+
+        OmniHubAgentActionCard(
+          actionID: "ohact_preview_001",
+          client: SyntheticOmniHubAgentActionProvider(
+            action: SyntheticOmniHubAgentActionProvider.sampleAction
+          ),
+          executionRecord: OmniHubAgentPersistedExecutionRecord(
+            actionID: "ohact_preview_001",
+            phase: .succeeded,
+            didUnlock: true,
+            statusMessage: "已完成《合成预览电影》转存至 115 电影目录",
+            errorCategory: nil,
+            pendingResult: nil,
+            pendingAgentMessage: nil,
+            updatedAt: 1_900_000_000
+          )
+        ) { EmptyView() }
+
+        OmniHubAgentActionCard(
+          actionID: "ohact_preview_001",
+          client: SyntheticOmniHubAgentActionProvider(
+            action: SyntheticOmniHubAgentActionProvider.sampleAction
+          ),
+          executionRecord: OmniHubAgentPersistedExecutionRecord(
+            actionID: "ohact_preview_001",
+            phase: .failed,
+            didUnlock: true,
+            statusMessage: "资源已解锁（凭据已缓存 24 小时），但转存失败：115 登录凭证已失效",
+            errorCategory: "unlock_succeeded_pan115_offline",
+            pendingResult: nil,
+            pendingAgentMessage: nil,
+            updatedAt: 1_900_000_000
+          )
+        ) { EmptyView() }
+      }
+      .padding(16)
+    }
+  }
+#endif
