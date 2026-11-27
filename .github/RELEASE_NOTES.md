@@ -1,7 +1,13 @@
-MoviePilot 现已全面提供 **iOS / iPadOS**、**Android** 与 **HarmonyOS NEXT** 三端全原生客户端（统一版本 **`2.0.5`**），基于 Rust 共享业务内核直连 MoviePilot V3 后端，带来一致的核心功能闭环与地道原生界面体验。
+MoviePilot 现已全面提供 **iOS / iPadOS**、**Android** 与 **HarmonyOS NEXT** 三端全原生客户端（统一版本 **`2.0.6`**），基于 Rust 共享业务内核直连 MoviePilot V3 后端，带来一致的核心功能闭环与地道原生界面体验。
 
 ### 本版本核心亮点
 
+- **智能助手原生动作卡片与本地受控执行闭环（iOS 优先上线）**：
+  - 服务端支持只读资源聚合检索，并仅生成一条使用不透明标识的待确认动作提案，不在服务端代执行解锁或网盘转存。
+  - iOS 智能助手页原生渲染确认动作卡片并接入原生执行桥接（Android 与 HarmonyOS 本版本同步纳入共享协议契约，暂未包含富交互动作卡片界面）。
+  - 执行前校验 115 登录态与积分余额，配合一次性认领（claim）与状态幂等提交机制，确保不触发重复解锁或重复转存等副作用。
+  - 模型上下文、工具返回与运行日志均严格脱敏，绝不暴露原始分享链接、提取码、Cookie、Token 或凭据。
+  - 同步提供跨端共享契约（JSON Schema / Rust / Swift）、MoviePilot Agent Bridge 服务端插件（`OmniHubAgentBridge`）及内置工作流 Skill。
 - **订阅顶栏优化与原生订阅历史**：
   - 将订阅页顶栏的「追剧日历」与「订阅广场」移至左上角，并在右上角新增原生「订阅历史」入口。
   - 支持按电影 / 电视剧 / 音乐分类分页查看已完成订阅记录，支持查看媒体详情、保留原过滤规则一键重新订阅与删除记录。
@@ -13,16 +19,16 @@ MoviePilot 现已全面提供 **iOS / iPadOS**、**Android** 与 **HarmonyOS NEX
 - **多选筛选菜单保持展开与三端连续勾选体验**：
   - 统一优化 iOS、Android 与 HarmonyOS 三端的全局搜索「来源」多选菜单、站点资源搜索「搜索站点」范围菜单与结果多维级联筛选菜单（`#67`）：勾选/取消任意筛选项时菜单保持展开并实时更新勾选项与结果列表，点击互斥重置项（「默认（系统设置）」「全部站点」「清空当前维度」）或外部区域自动收起。
 - **Android 固定正式签名证书与播放内核加固**：
-  - 正式发布构建全面切换并永久锁定官方 Release 签名密钥（附发版签名校验门禁），后续版本支持直接覆盖升级安装，不再因每次构建更换临时证书而要求重装（从旧临时证书版本首次升至 `2.0.5` 需重装一次，此后永久免重装升级）。
+  - 正式发布构建全面切换并永久锁定官方 Release 签名密钥（附发版签名校验门禁），后续版本支持直接覆盖升级安装，不再因每次构建更换临时证书而要求重装（从旧临时证书版本首次升至 `2.0.6` 需重装一次，此后永久免重装升级）。
   - 修复 Android 播放器 DEX 寄存器溢出（`VerifyError`）、MPV `SimpleBasePlayer` 递归栈溢出与切集/切核异步释放竞态（`#63`），新增 Android 系统状态栏消息通知同步（`#66`）、文件管理 7 种自然排序与筛选（`#64`）以及 Cloudflare Access OAuth RFC 8707 `resource` 参数兼容（`#65`）。
 
 ### 安装包说明
 
 | 平台 | 版本 | 产物文件 | 适用设备与安装说明 |
 | :--- | :--- | :--- | :--- |
-| **iOS / iPadOS** | `2.0.5` | `MoviePilot-2.0.5-ios-unsigned.ipa` | 需要 **iOS 16+**（小组件需 iOS 17+），下载后使用个人或企业证书重签安装（重签小组件请保持一致的 App Groups）。 |
-| **Android（推荐）** | `2.0.5` | `MoviePilot-2.0.5-android-arm64-v8a.apk` | 适用于绝大多数现代 64 位 ARM 手机与平板（**Android 10 / API 29+**），体积更小，可直接安装。 |
-| **Android（通用）** | `2.0.5` | `MoviePilot-2.0.5-android-universal.apk` | 同时包含 `arm64-v8a`、`armeabi-v7a` 与 `x86_64` 架构，兼容 32 位旧设备、电视盒子与桌面模拟器。 |
-| **HarmonyOS NEXT** | `2.0.5` | `MoviePilot-2.0.5-harmony-unsigned.hap` | 适用于 **HarmonyOS NEXT（API 12+）**，供开发者使用 DevEco Studio / 签名工具配置证书后安装至真机或模拟器。 |
+| **iOS / iPadOS** | `2.0.6` | `MoviePilot-2.0.6-ios-unsigned.ipa` | 需要 **iOS 16+**（小组件需 iOS 17+），下载后使用个人或企业证书重签安装（重签小组件请保持一致的 App Groups）。 |
+| **Android（推荐）** | `2.0.6` | `MoviePilot-2.0.6-android-arm64-v8a.apk` | 适用于绝大多数现代 64 位 ARM 手机与平板（**Android 10 / API 29+**），体积更小，可直接安装。 |
+| **Android（通用）** | `2.0.6` | `MoviePilot-2.0.6-android-universal.apk` | 同时包含 `arm64-v8a`、`armeabi-v7a` 与 `x86_64` 架构，兼容 32 位旧设备、电视盒子与桌面模拟器。 |
+| **HarmonyOS NEXT** | `2.0.6` | `MoviePilot-2.0.6-harmony-unsigned.hap` | 适用于 **HarmonyOS NEXT（API 12+）**，供开发者使用 DevEco Studio / 签名工具配置证书后安装至真机或模拟器。 |
 
 Release 同时提供统一校验文件 `SHA256SUMS`。
