@@ -620,12 +620,19 @@ class StateStore:
                 if duration_seconds is not None:
                     target_task["duration_seconds"] = duration_seconds
 
-            # Update run summary status and timestamps, respecting explicit __run__ overrides.
+            # Update run summary status and timestamps, respecting explicit terminal __run__ overrides.
             prev_run_status = run_obj.get("status")
             if task_id == "__run__":
-                run_obj["status_override"] = status
-                run_obj["status"] = status
-            elif run_obj.get("status_override"):
+                if status in TERMINAL_STATUSES:
+                    run_obj["status_override"] = status
+                    run_obj["status"] = status
+                else:
+                    run_obj.pop("status_override", None)
+                    computed = compute_run_status(tasks, fallback=status)
+                    run_obj["status"] = (
+                        status if (status == "running" and computed == "queued") else computed
+                    )
+            elif run_obj.get("status_override") in TERMINAL_STATUSES:
                 run_obj["status"] = run_obj["status_override"]
             else:
                 run_obj["status"] = compute_run_status(tasks, fallback=status)

@@ -470,6 +470,58 @@ class StateAndCliTests(unittest.TestCase):
         self.assertEqual(run_obj["status"], "passed")
         self.assertIsNotNone(run_obj["finished_at"])
 
+    def test_non_terminal_run_milestone_does_not_set_status_override(self) -> None:
+        plan_file = Path(self.tmp.name) / "plan_nonterminal.json"
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "title": "Task 1",
+                            "depends_on": [],
+                            "agent": "codex",
+                            "write_scope": [],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "t2",
+                            "title": "Task 2",
+                            "depends_on": ["t1"],
+                            "agent": "reviewer",
+                            "write_scope": [],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.init_run("Nonterminal Milestone", plan_path=plan_file, run_id="run-nt")
+        self.store.record_event(
+            "run-nt",
+            "__run__",
+            "codex",
+            "running",
+            "Starting orchestrated run",
+            kind="milestone",
+        )
+        run_obj = self.store.get_run("run-nt")
+        assert run_obj is not None
+        self.assertIsNone(run_obj.get("status_override"))
+        self.assertEqual(run_obj["status"], "running")
+
+        # Ordinary task completion must still derive 'passed' normally
+        self.store.record_event("run-nt", "t1", "codex", "passed", "t1 passed")
+        self.store.record_event("run-nt", "t2", "reviewer", "passed", "t2 passed")
+        run_obj = self.store.get_run("run-nt")
+        assert run_obj is not None
+        self.assertIsNone(run_obj.get("status_override"))
+        self.assertEqual(run_obj["status"], "passed")
+        self.assertIsNotNone(run_obj["finished_at"])
+
     def test_bounds_oversized_event_details_after_redaction(self) -> None:
         self.store.init_run("Details Cap", run_id="run-cap")
         big_details = {
@@ -1057,13 +1109,76 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
             json.dumps({"step_type": "ANALYSIS", "text_delta": "ADV_SECRET_5"}),
             json.dumps({"type": "step_update", "step_update": {"step_type": "REASONING", "text_delta": "ADV_SECRET_6", "content": "ADV_SECRET_7"}}),
             json.dumps({"event": "custom", "nested": {"thinking": "ADV_SECRET_8", "thought": "ADV_SECRET_9", "reasoning": "ADV_SECRET_10", "analysis": "ADV_SECRET_11"}}),
+            # Inherited reasoning_context cases:
+            json.dumps({"event": "step_update", "step_type": "THINKING", "step_update": {"text_delta": "ADV_SECRET_12"}}),
+            json.dumps({"event": {"type": "thought"}, "result": {"status": "ok", "text": "ADV_SECRET_13"}}),
+            json.dumps(
+                {
+                    "event": "reasoning",
+                    "step_index": 7,
+                    "duration_seconds": 1.25,
+                    "tool_name": "read_file",
+                    "path": "tools/orchestrator/state.py",
+                    "usage": {"input_tokens": 80, "output_tokens": 20, "reasoning_tokens": 15},
+                    "choices": [{"delta": {"content": "ADV_SECRET_14"}, "message": {"text": "ADV_SECRET_15"}}],
+                    "parts": [{"text": "ADV_SECRET_16"}, "ADV_SECRET_17"],
+                    "blocks": [{"summary": "ADV_SECRET_18", "output": "ADV_SECRET_19"}],
+                    "details": {"message": "ADV_SECRET_20", "text_delta": "ADV_SECRET_21"},
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_type": "TEXT",
+                    "analysis_text": "ADV_SECRET_22",
+                    "analysis_delta": "ADV_SECRET_23",
+                    "nested": {"internal_analysis": {"summary": "ADV_SECRET_24", "parts": [{"text": "ADV_SECRET_25"}]}},
+                }
+            ),
         ]
         for idx, adv in enumerate(adversarial_lines, start=1):
             san = sanitize_ndjson_line_for_log(adv)
-            for n in range(1, 12):
+            for n in range(1, 26):
                 self.assertNotIn(f"ADV_SECRET_{n}", san)
+            parsed_san = json.loads(san)
             if idx == 2:
-                self.assertEqual(json.loads(san)["usage"]["reasoning_tokens"], 42)
+                self.assertEqual(parsed_san["usage"]["reasoning_tokens"], 42)
+            elif idx == 7:
+                self.assertEqual(parsed_san["event"], "step_update")
+                self.assertEqual(parsed_san["step_type"], "THINKING")
+                self.assertEqual(parsed_san["step_update"]["text_delta"], REDACTED)
+            elif idx == 8:
+                self.assertEqual(parsed_san["event"]["type"], "thought")
+                self.assertEqual(parsed_san["result"]["status"], "ok")
+                self.assertEqual(parsed_san["result"]["text"], REDACTED)
+            elif idx == 9:
+                self.assertEqual(parsed_san["event"], "reasoning")
+                self.assertEqual(parsed_san["step_index"], 7)
+                self.assertEqual(parsed_san["duration_seconds"], 1.25)
+                self.assertEqual(parsed_san["tool_name"], "read_file")
+                self.assertEqual(parsed_san["path"], "tools/orchestrator/state.py")
+                self.assertEqual(parsed_san["usage"], {"input_tokens": 80, "output_tokens": 20, "reasoning_tokens": 15})
+                self.assertEqual(parsed_san["choices"][0]["delta"]["content"], REDACTED)
+                self.assertEqual(parsed_san["choices"][0]["message"]["text"], REDACTED)
+                self.assertEqual(parsed_san["parts"][0]["text"], REDACTED)
+                self.assertEqual(parsed_san["parts"][1], REDACTED)
+                self.assertEqual(parsed_san["blocks"][0]["summary"], REDACTED)
+                self.assertEqual(parsed_san["blocks"][0]["output"], REDACTED)
+                self.assertEqual(parsed_san["details"]["message"], REDACTED)
+                self.assertEqual(parsed_san["details"]["text_delta"], REDACTED)
+
+        # Verify shipped example agy result schema exists and is usable with build_agy_command
+        schema_path = REPO_ROOT / "tools" / "orchestrator" / "examples" / "agy-result.schema.json"
+        self.assertTrue(schema_path.exists())
+        schema_obj = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(schema_obj["type"], "object")
+        self.assertIn("status", schema_obj["properties"])
+        self.assertIn("summary", schema_obj["properties"])
+        self.assertIn("changed_files", schema_obj["properties"])
+        self.assertIn("checks", schema_obj["properties"])
+        cmd = build_agy_command("Verify", schema_path=str(schema_path), agy_bin="/opt/homebrew/bin/agy")
+        self.assertIn("--json-schema", cmd)
+        self.assertIn(str(schema_path), cmd)
 
         # Stderr redaction
         stderr_out = sanitize_stderr_line_for_log("error api_key=sk-ant-1234567890abcdef123456 Cookie: sid=xyz\n")

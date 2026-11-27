@@ -45,7 +45,7 @@ Quick Examples:
   python3 tools/orchestrator/orchestrator.py init --title "Feature Sync" --plan tools/orchestrator/examples/plan.json
   python3 tools/orchestrator/orchestrator.py serve --host 127.0.0.1 --port 8765
   python3 tools/orchestrator/orchestrator.py event --run-id RUN --task-id t1 --source codex --status running --message "Starting review"
-  python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --mode auto --effort medium
+  python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --schema tools/orchestrator/examples/agy-result.schema.json --mode auto --effort medium
   python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file rework.txt --conversation CONV_ID
   python3 tools/orchestrator/orchestrator.py event --task-id __run__ --status passed|failed|blocked --kind result --run-id RUN --source codex --message "Final run outcome"
   python3 tools/orchestrator/orchestrator.py checkpoint --run-id RUN [--output PATH]

@@ -17,6 +17,7 @@ VALID_MODES = ("accept-edits", "auto", "plan")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 _REASONING_KEYWORDS = ("think", "thought", "reason", "analysis")
+_REASONING_KEY_SUBSTRINGS = ("thinking", "thought", "reasoning", "analysis")
 _REASONING_TEXT_KEYS = frozenset(
     {
         "thinking",
@@ -28,11 +29,54 @@ _REASONING_TEXT_KEYS = frozenset(
         "thinking_text",
         "thought_text",
         "analysis",
+        "analysis_text",
+        "analysis_delta",
+        "internal_analysis",
         "chain_of_thought",
         "cot",
         "internal_reasoning",
     }
 )
+_SAFE_OPERATIONAL_KEYS_IN_REASONING = frozenset(
+    {
+        "event",
+        "type",
+        "event_type",
+        "step_type",
+        "step_index",
+        "state",
+        "status",
+        "result_status",
+        "tool_name",
+        "name",
+        "id",
+        "event_id",
+        "seq",
+        "timestamp",
+        "run_id",
+        "task_id",
+        "source",
+        "kind",
+        "conversation_id",
+        "session_id",
+        "model",
+        "mode",
+        "workspace",
+        "duration_seconds",
+        "duration",
+        "elapsed_seconds",
+        "path",
+        "target",
+        "command",
+        "pattern",
+        "line_length",
+        "exit_code",
+        "role",
+        "index",
+        "finish_reason",
+        "usage",
+    }
+) | _TOKEN_COUNT_ALLOWLIST
 _EXCLUDED_CONTENT_KEYS = frozenset(
     {
         "content",
@@ -188,7 +232,7 @@ def _strip_excluded_fields(value: Any, excluded_keys: frozenset[str] = _EXCLUDED
             key_str = str(raw_key)
             norm = _normalize_key(key_str)
             if norm not in _TOKEN_COUNT_ALLOWLIST and (
-                norm in excluded_keys or any(kw in norm for kw in ("thinking", "thought", "reasoning"))
+                norm in excluded_keys or any(kw in norm for kw in _REASONING_KEY_SUBSTRINGS)
             ):
                 continue
             out[key_str] = _strip_excluded_fields(item, excluded_keys=excluded_keys)
@@ -374,38 +418,50 @@ def _extract_tool_operational_info(
     return extra_details, summary_suffix
 
 
-def _scrub_reasoning_obj(obj: Any) -> Any:
-    """Recursively scrub hidden reasoning content from a redacted log payload."""
+def _scrub_reasoning_obj(obj: Any, reasoning_context: bool = False) -> Any:
+    """Recursively scrub hidden reasoning content, propagating reasoning context downward."""
     if isinstance(obj, dict):
-        is_reasoning_event = _is_reasoning_label(_extract_event_type(obj))
-        is_reasoning_step = _is_reasoning_label(obj.get("step_type"))
+        in_reasoning_ctx = (
+            reasoning_context
+            or _is_reasoning_label(_extract_event_type(obj))
+            or _is_reasoning_label(obj.get("step_type"))
+        )
         cleaned: Dict[str, Any] = {}
         for raw_key, val in obj.items():
             key_str = str(raw_key)
             norm = _normalize_key(key_str)
-            if norm not in _TOKEN_COUNT_ALLOWLIST and (
+            is_reasoning_key = norm not in _TOKEN_COUNT_ALLOWLIST and (
                 norm in _REASONING_TEXT_KEYS
-                or any(kw in norm for kw in ("thinking", "thought", "reasoning"))
-            ):
-                cleaned[key_str] = REDACTED
+                or any(kw in norm for kw in _REASONING_KEY_SUBSTRINGS)
+            )
+            if is_reasoning_key:
+                if isinstance(val, (dict, list)):
+                    cleaned[key_str] = _scrub_reasoning_obj(val, reasoning_context=True)
+                else:
+                    cleaned[key_str] = REDACTED
                 continue
-            if (is_reasoning_event or is_reasoning_step) and norm in {
-                "text_delta",
-                "text",
-                "content",
-                "delta",
-                "summary",
-                "output",
-                "message",
-                "payload",
-                "data",
-            }:
-                cleaned[key_str] = REDACTED
+            if in_reasoning_ctx:
+                if isinstance(val, (dict, list)):
+                    cleaned[key_str] = _scrub_reasoning_obj(val, reasoning_context=True)
+                elif isinstance(val, str) and norm not in _SAFE_OPERATIONAL_KEYS_IN_REASONING:
+                    cleaned[key_str] = REDACTED
+                else:
+                    cleaned[key_str] = val
                 continue
-            cleaned[key_str] = _scrub_reasoning_obj(val)
+            cleaned[key_str] = _scrub_reasoning_obj(val, reasoning_context=False)
         return cleaned
     if isinstance(obj, list):
-        return [_scrub_reasoning_obj(item) for item in obj]
+        out_list: List[Any] = []
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                out_list.append(_scrub_reasoning_obj(item, reasoning_context=reasoning_context))
+            elif reasoning_context and isinstance(item, str):
+                out_list.append(REDACTED)
+            else:
+                out_list.append(item)
+        return out_list
+    if reasoning_context and isinstance(obj, str):
+        return REDACTED
     return obj
 
 
