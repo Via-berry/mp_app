@@ -10,9 +10,54 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .redaction import REDACTED, _TOKEN_COUNT_ALLOWLIST, _normalize_key, redact_text, redact_value
-from .state import StateStore, ValidationError
+from .state import DEFAULT_WORKER_PROFILE, VALID_WORKER_PROFILES, StateStore, ValidationError
 
 DEFAULT_AGY_BIN = "/opt/homebrew/bin/agy"
+DEFAULT_WORKBUDDY_BIN = "~/.local/bin/agy-ds"
+DEFAULT_GEMINI_BIN = "~/.local/bin/agy-gemini"
+DEFAULT_GEMINI_HIGH_MODEL = "gemini-4-hydrogen-high"
+DEFAULT_GEMINI_XHIGH_MODEL = "gemini-4-hydrogen-xhigh"
+WORKBUDDY_EXPECTED_MODEL = "wb-deepseek-v4.1-flash"
+
+WORKER_PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
+    "legacy": {
+        "backend": "agy",
+        "binary_env": "MOVIEPILOT_AGY",
+        "default_binary": DEFAULT_AGY_BIN,
+        "model_env": None,
+        "default_model": None,
+        "pass_model_flag": False,
+        "default_effort": "medium",
+    },
+    "workbuddy_flash": {
+        "backend": "workbuddy",
+        "binary_env": "MOVIEPILOT_AGY_WORKBUDDY",
+        "default_binary": DEFAULT_WORKBUDDY_BIN,
+        "model_env": None,
+        "default_model": WORKBUDDY_EXPECTED_MODEL,
+        "pass_model_flag": False,
+        "default_effort": "medium",
+    },
+    "gemini4_high": {
+        "backend": "gemini",
+        "binary_env": "MOVIEPILOT_AGY_GEMINI",
+        "default_binary": DEFAULT_GEMINI_BIN,
+        "model_env": "MOVIEPILOT_GEMINI_HIGH_MODEL",
+        "default_model": DEFAULT_GEMINI_HIGH_MODEL,
+        "pass_model_flag": True,
+        "default_effort": "high",
+    },
+    "gemini4_xhigh": {
+        "backend": "gemini",
+        "binary_env": "MOVIEPILOT_AGY_GEMINI",
+        "default_binary": DEFAULT_GEMINI_BIN,
+        "model_env": "MOVIEPILOT_GEMINI_XHIGH_MODEL",
+        "default_model": DEFAULT_GEMINI_XHIGH_MODEL,
+        "pass_model_flag": True,
+        "default_effort": "xhigh",
+    },
+}
+
 VALID_MODES = ("accept-edits", "auto", "plan")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -135,10 +180,64 @@ _FILE_PATH_TOOLS = frozenset(
 _TOOL_OUTPUT_MAX_CHARS = 500
 
 
-def resolve_agy_binary() -> str:
-    """Return the agy binary path from MOVIEPILOT_AGY or the default Homebrew path."""
-    override = os.environ.get("MOVIEPILOT_AGY", "").strip()
-    return override if override else DEFAULT_AGY_BIN
+def resolve_agy_binary(worker_profile: str = DEFAULT_WORKER_PROFILE) -> str:
+    """Return the worker binary path from profile env override or default path."""
+    if worker_profile not in WORKER_PROFILE_SPECS:
+        raise ValidationError(
+            f"Invalid worker_profile '{worker_profile}'. Expected one of: {', '.join(VALID_WORKER_PROFILES)}"
+        )
+    spec = WORKER_PROFILE_SPECS[worker_profile]
+    env_name = str(spec["binary_env"])
+    default_bin = str(spec["default_binary"])
+    override = os.environ.get(env_name, "").strip()
+    raw_path = override if override else default_bin
+    return os.path.expanduser(raw_path)
+
+
+def resolve_worker_profile(
+    worker_profile: str = DEFAULT_WORKER_PROFILE,
+    *,
+    agy_bin: Optional[str] = None,
+    effort: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve binary, backend, effort, and model settings for a validated worker profile."""
+    if not isinstance(worker_profile, str) or worker_profile not in WORKER_PROFILE_SPECS:
+        raise ValidationError(
+            f"Invalid worker_profile '{worker_profile}'. Expected one of: {', '.join(VALID_WORKER_PROFILES)}"
+        )
+    spec = WORKER_PROFILE_SPECS[worker_profile]
+    resolved_effort = spec["default_effort"] if effort is None else effort
+    if resolved_effort and resolved_effort not in VALID_EFFORTS:
+        raise ValidationError(
+            f"Invalid agy effort '{resolved_effort}'. Expected one of: {', '.join(VALID_EFFORTS)}"
+        )
+
+    if agy_bin is not None and str(agy_bin).strip():
+        binary = os.path.expanduser(str(agy_bin).strip())
+    else:
+        binary = resolve_agy_binary(worker_profile)
+
+    cli_model: Optional[str] = None
+    expected_model: Optional[str] = spec["default_model"]
+    if spec["pass_model_flag"]:
+        if model is not None and str(model).strip():
+            resolved_model = str(model).strip()
+        else:
+            model_env = spec["model_env"]
+            env_model = os.environ.get(model_env, "").strip() if model_env else ""
+            resolved_model = env_model or str(spec["default_model"])
+        cli_model = resolved_model
+        expected_model = resolved_model
+
+    return {
+        "worker_profile": worker_profile,
+        "backend": str(spec["backend"]),
+        "binary": binary,
+        "effort": resolved_effort,
+        "cli_model": cli_model,
+        "expected_model": expected_model,
+    }
 
 
 def format_print_timeout(timeout_value: Optional[str]) -> Optional[str]:
@@ -158,26 +257,32 @@ def format_print_timeout(timeout_value: Optional[str]) -> Optional[str]:
 def build_agy_command(
     prompt_text: str,
     mode: str = "auto",
-    effort: str = "medium",
+    effort: Optional[str] = None,
     schema_path: Optional[str] = None,
     allow_all_tools: bool = False,
     print_timeout: Optional[str] = "0",
     agy_bin: Optional[str] = None,
     conversation_id: Optional[str] = None,
+    worker_profile: str = DEFAULT_WORKER_PROFILE,
+    model: Optional[str] = None,
 ) -> List[str]:
     """Build the argv list for invoking agy in stream-json print mode."""
     if mode not in VALID_MODES:
         raise ValidationError(
             f"Invalid agy mode '{mode}'. Expected one of: {', '.join(VALID_MODES)}"
         )
-    if effort and effort not in VALID_EFFORTS:
-        raise ValidationError(
-            f"Invalid agy effort '{effort}'. Expected one of: {', '.join(VALID_EFFORTS)}"
-        )
 
-    binary = agy_bin or resolve_agy_binary()
+    profile_cfg = resolve_worker_profile(
+        worker_profile=worker_profile,
+        agy_bin=agy_bin,
+        effort=effort,
+        model=model,
+    )
+    resolved_effort = profile_cfg["effort"]
+    cli_model = profile_cfg["cli_model"]
+
     cmd: List[str] = [
-        binary,
+        profile_cfg["binary"],
         "-p",
         prompt_text,
         "--mode",
@@ -185,12 +290,14 @@ def build_agy_command(
         "--output-format",
         "stream-json",
     ]
+    if cli_model:
+        cmd.extend(["--model", cli_model])
     if conversation_id is not None and str(conversation_id).strip():
         cmd.extend(["--conversation", str(conversation_id).strip()])
     if schema_path:
         cmd.extend(["--json-schema", str(schema_path)])
-    if effort:
-        cmd.extend(["--effort", effort])
+    if resolved_effort:
+        cmd.extend(["--effort", resolved_effort])
     if allow_all_tools:
         cmd.append("--dangerously-skip-permissions")
     formatted_timeout = format_print_timeout(print_timeout)
@@ -823,11 +930,12 @@ def run_agy_task(
     prompt_file: Path,
     schema_path: Optional[Path] = None,
     mode: str = "auto",
-    effort: str = "medium",
+    effort: Optional[str] = None,
     allow_all_tools: bool = False,
     print_timeout: str = "0",
     cwd: Optional[Path] = None,
     conversation_id: Optional[str] = None,
+    worker_profile: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute agy for a task, persist redacted NDJSON/stderr logs, and stream live normalized events.
 
@@ -851,7 +959,30 @@ def run_agy_task(
     if conversation_id is not None and str(conversation_id).strip():
         clean_conv_arg = redact_text(str(conversation_id).strip(), max_len=120)
 
+    if mode not in VALID_MODES:
+        raise ValidationError(
+            f"Invalid agy mode '{mode}'. Expected one of: {', '.join(VALID_MODES)}"
+        )
+    if effort is not None and effort and effort not in VALID_EFFORTS:
+        raise ValidationError(
+            f"Invalid agy effort '{effort}'. Expected one of: {', '.join(VALID_EFFORTS)}"
+        )
+
     store.check_can_start_writer(run_id, task_id)
+    resolved_profile = store.resolve_task_worker_profile(
+        run_id=run_id,
+        task_id=task_id,
+        requested_profile=worker_profile,
+        conversation_id=clean_conv_arg,
+    )
+    profile_cfg = resolve_worker_profile(
+        worker_profile=resolved_profile,
+        effort=effort,
+    )
+    backend = str(profile_cfg["backend"])
+    expected_model: Optional[str] = profile_cfg["expected_model"]
+    resolved_effort = str(profile_cfg["effort"])
+
     cmd = build_agy_command(
         prompt_text=prompt_text,
         mode=mode,
@@ -859,18 +990,32 @@ def run_agy_task(
         schema_path=resolved_schema,
         allow_all_tools=allow_all_tools,
         print_timeout=print_timeout,
+        agy_bin=profile_cfg["binary"],
         conversation_id=conversation_id,
+        worker_profile=resolved_profile,
+        model=profile_cfg["cli_model"],
     )
 
     redacted_ndjson_path, redacted_stderr_path = store.task_log_paths(run_id, task_id)
     launch_details: Dict[str, Any] = {
+        "worker_profile": resolved_profile,
+        "backend": backend,
         "mode": mode,
-        "effort": effort,
+        "effort": resolved_effort,
         "allow_all_tools": bool(allow_all_tools),
         "has_schema": resolved_schema is not None,
     }
+    if expected_model:
+        launch_details["model"] = expected_model
     if clean_conv_arg:
         launch_details["conversation_id"] = clean_conv_arg
+
+    launch_meta_parts = [f"profile={resolved_profile}", f"backend={backend}"]
+    if expected_model:
+        launch_meta_parts.append(f"model={expected_model}")
+    launch_meta_parts.extend([f"mode={mode}", f"effort={resolved_effort}"])
+    if clean_conv_arg:
+        launch_meta_parts.append(f"conversation={clean_conv_arg}")
 
     store.record_event(
         run_id=run_id,
@@ -879,15 +1024,14 @@ def run_agy_task(
         status="running",
         kind="milestone",
         step="Launch agy",
-        message=(
-            f"▶ Launching agy (mode={mode}, effort={effort}, conversation={clean_conv_arg})"
-            if clean_conv_arg
-            else f"▶ Launching agy (mode={mode}, effort={effort})"
-        ),
+        message=f"▶ Launching agy ({', '.join(launch_meta_parts)})",
         details=launch_details,
         conversation_id=clean_conv_arg,
         require_planned_agy=True,
         disallow_already_running_writer=True,
+        worker_profile=resolved_profile,
+        backend=backend,
+        model=expected_model,
     )
 
     stderr_tail: List[str] = []
@@ -910,6 +1054,13 @@ def run_agy_task(
         except Exception:
             pass
 
+    def _attach_profile_meta(target_details: Dict[str, Any]) -> Dict[str, Any]:
+        target_details.setdefault("worker_profile", resolved_profile)
+        target_details.setdefault("backend", backend)
+        if expected_model:
+            target_details.setdefault("model", expected_model)
+        return target_details
+
     try:
         try:
             proc = subprocess.Popen(
@@ -931,7 +1082,9 @@ def run_agy_task(
                 kind="error",
                 step="Launch agy",
                 message=f"✗ Failed to launch agy binary: {redact_text(str(exc), max_len=240)}",
-                details={"binary": cmd[0], "error": redact_text(str(exc), max_len=240)},
+                details=_attach_profile_meta(
+                    {"binary": cmd[0], "error": redact_text(str(exc), max_len=240)}
+                ),
             )
             terminal_recorded = True
             return 127, run_obj
@@ -1014,6 +1167,14 @@ def run_agy_task(
                     final_result_event = norm
                     continue
 
+                evt_details = (
+                    dict(norm.get("details") or {})
+                    if isinstance(norm.get("details"), dict)
+                    else {}
+                )
+                if norm.get("step") == "Initialize agy session":
+                    _attach_profile_meta(evt_details)
+
                 store.record_event(
                     run_id=run_id,
                     task_id=task_id,
@@ -1022,7 +1183,7 @@ def run_agy_task(
                     kind=str(norm.get("kind") or "step"),
                     step=norm.get("step"),
                     message=str(norm.get("message") or ""),
-                    details=norm.get("details") if isinstance(norm.get("details"), dict) else {},
+                    details=evt_details,
                     usage=norm.get("usage"),
                     duration_seconds=norm.get("duration_seconds"),
                     conversation_id=norm.get("conversation_id"),
@@ -1040,7 +1201,7 @@ def run_agy_task(
             err_preview = "\n".join(stderr_tail[-8:])
 
         if returncode != 0:
-            details: Dict[str, Any] = {"exit_code": returncode}
+            details: Dict[str, Any] = _attach_profile_meta({"exit_code": returncode})
             if err_preview:
                 details["stderr_preview"] = err_preview
             if final_result_event and isinstance(final_result_event.get("details"), dict):
@@ -1061,7 +1222,7 @@ def run_agy_task(
             return returncode, run_obj
 
         if final_result_event is not None:
-            res_details = dict(final_result_event.get("details") or {})
+            res_details = _attach_profile_meta(dict(final_result_event.get("details") or {}))
             res_details["exit_code"] = 0
             if err_preview and final_result_event.get("status") == "failed":
                 res_details["stderr_preview"] = err_preview
@@ -1088,7 +1249,7 @@ def run_agy_task(
             kind="result",
             step="Finalize result",
             message="✓ agy exited with code 0",
-            details={"exit_code": 0},
+            details=_attach_profile_meta({"exit_code": 0}),
         )
         terminal_recorded = True
         return 0, run_obj
@@ -1100,10 +1261,12 @@ def run_agy_task(
             is_interrupt = isinstance(exc, KeyboardInterrupt)
             with stderr_lock:
                 err_preview = "\n".join(stderr_tail[-8:])
-            fail_details: Dict[str, Any] = {
-                "interrupted": is_interrupt,
-                "error_type": type(exc).__name__,
-            }
+            fail_details: Dict[str, Any] = _attach_profile_meta(
+                {
+                    "interrupted": is_interrupt,
+                    "error_type": type(exc).__name__,
+                }
+            )
             if not is_interrupt and str(exc):
                 fail_details["error"] = redact_text(str(exc), max_len=240)
             if err_preview:

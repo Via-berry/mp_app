@@ -21,6 +21,7 @@ from .server import serve_forever
 from .state import (
     VALID_SOURCES,
     VALID_STATUSES,
+    VALID_WORKER_PROFILES,
     OrchestratorError,
     StateStore,
     ValidationError,
@@ -38,14 +39,28 @@ Workflow & Boundaries:
   - Runtime state is stored under <repo>/.orchestrator/ (state.json, events.jsonl, logs/).
 
 Environment Overrides:
-  MOVIEPILOT_AGY               Path to agy binary (default: /opt/homebrew/bin/agy)
+  MOVIEPILOT_AGY               Path to legacy agy binary (default: /opt/homebrew/bin/agy)
+  MOVIEPILOT_AGY_WORKBUDDY     Path to agy-ds binary for workbuddy_flash (default: ~/.local/bin/agy-ds)
+  MOVIEPILOT_AGY_GEMINI        Path to agy-gemini binary for gemini4_high/gemini4_xhigh (default: ~/.local/bin/agy-gemini)
+  MOVIEPILOT_GEMINI_HIGH_MODEL Model passed for gemini4_high (default: gemini-4-hydrogen-high)
+  MOVIEPILOT_GEMINI_XHIGH_MODEL Model passed for gemini4_xhigh (default: gemini-4-hydrogen-xhigh)
   MOVIEPILOT_ORCHESTRATOR_DIR  Override .orchestrator runtime directory
+
+Worker Profiles (run-agy --worker-profile):
+  legacy           MOVIEPILOT_AGY, no forced --model, default effort: medium
+  workbuddy_flash  MOVIEPILOT_AGY_WORKBUDDY, no --model (session-pinned; records wb-deepseek-v4.1-flash), default effort: medium
+  gemini4_high     MOVIEPILOT_AGY_GEMINI, --model MOVIEPILOT_GEMINI_HIGH_MODEL, default effort: high
+  gemini4_xhigh    MOVIEPILOT_AGY_GEMINI, --model MOVIEPILOT_GEMINI_XHIGH_MODEL, default effort: xhigh
+  Resolution order: explicit CLI --worker-profile -> task.worker_profile -> legacy.
+  Rejects conflicts with non-legacy task profiles and cross-profile --conversation resumes.
+  --allow-all-tools remains opt-in across all profiles.
 
 Quick Examples:
   python3 tools/orchestrator/orchestrator.py init --title "Feature Sync" --plan tools/orchestrator/examples/plan.json
   python3 tools/orchestrator/orchestrator.py serve --host 127.0.0.1 --port 8765
   python3 tools/orchestrator/orchestrator.py event --run-id RUN --task-id t1 --source codex --status running --message "Starting review"
   python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --schema tools/orchestrator/examples/agy-result.schema.json --mode auto --effort medium
+  python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --worker-profile gemini4_high
   python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file rework.txt --conversation CONV_ID
   python3 tools/orchestrator/orchestrator.py event --task-id __run__ --status passed|failed|blocked --kind result --run-id RUN --source codex --message "Final run outcome"
   python3 tools/orchestrator/orchestrator.py checkpoint --run-id RUN [--output PATH]
@@ -153,10 +168,28 @@ Quick Examples:
             ".orchestrator/logs/<run_id>/, and stream redacted GitHub-Actions-style progress events "
             "to events.jsonl and state.json in real time."
         ),
+        epilog=(
+            "Worker Profiles & Environment Overrides:\n"
+            "  legacy           MOVIEPILOT_AGY (default /opt/homebrew/bin/agy), no --model, effort=medium\n"
+            "  workbuddy_flash  MOVIEPILOT_AGY_WORKBUDDY (default ~/.local/bin/agy-ds), no --model, effort=medium\n"
+            "  gemini4_high     MOVIEPILOT_AGY_GEMINI (default ~/.local/bin/agy-gemini), --model MOVIEPILOT_GEMINI_HIGH_MODEL, effort=high\n"
+            "  gemini4_xhigh    MOVIEPILOT_AGY_GEMINI (default ~/.local/bin/agy-gemini), --model MOVIEPILOT_GEMINI_XHIGH_MODEL, effort=xhigh\n"
+            "Resolution precedence: explicit --worker-profile -> task.worker_profile -> legacy."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_agy.add_argument("--run-id", required=True, help="Target run ID.")
     p_agy.add_argument("--task-id", required=True, help="Target task ID.")
     p_agy.add_argument("--prompt-file", required=True, type=Path, help="Path to prompt text file.")
+    p_agy.add_argument(
+        "--worker-profile",
+        default=None,
+        choices=VALID_WORKER_PROFILES,
+        help=(
+            "Optional worker profile override (default: None; resolves CLI -> task.worker_profile -> legacy; "
+            f"choices: {', '.join(VALID_WORKER_PROFILES)})."
+        ),
+    )
     p_agy.add_argument(
         "--conversation",
         default=None,
@@ -171,9 +204,13 @@ Quick Examples:
     )
     p_agy.add_argument(
         "--effort",
-        default="medium",
+        default=None,
         choices=VALID_EFFORTS,
-        help=f"agy reasoning effort (default: medium; choices: {', '.join(VALID_EFFORTS)}).",
+        help=(
+            "agy reasoning effort override (default: None; uses profile default: "
+            "medium for legacy/workbuddy_flash, high for gemini4_high, xhigh for gemini4_xhigh; "
+            f"choices: {', '.join(VALID_EFFORTS)})."
+        ),
     )
     p_agy.add_argument(
         "--allow-all-tools",
@@ -232,8 +269,19 @@ def _format_human_status(run_obj: Optional[Dict[str, Any]], all_runs: Dict[str, 
         role = "writer" if t.get("is_writer") else "read-only"
         step = t.get("current_step") or "-"
         conv = f", conv:{t.get('conversation_id')}" if t.get("conversation_id") else ""
+        prof_bits: List[str] = []
+        profile = t.get("worker_profile")
+        backend = t.get("backend")
+        model = t.get("model")
+        if profile and (t.get("agent") == "agy" or profile != "legacy" or backend or model):
+            prof_bits.append(f"profile:{redact_text(str(profile), max_len=40)}")
+        if backend:
+            prof_bits.append(f"backend:{redact_text(str(backend), max_len=40)}")
+        if model:
+            prof_bits.append(f"model:{redact_text(str(model), max_len=80)}")
+        prof_str = (", " + ", ".join(prof_bits)) if prof_bits else ""
         lines.append(
-            f"  - {t.get('id')} [{t.get('status')}] ({t.get('agent')}/{role}, deps:{deps}{conv}) "
+            f"  - {t.get('id')} [{t.get('status')}] ({t.get('agent')}/{role}, deps:{deps}{prof_str}{conv}) "
             f"{t.get('title')} | step: {step}"
         )
     return "\n".join(lines)
@@ -306,6 +354,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print_timeout=args.print_timeout,
                 cwd=find_repo_root(),
                 conversation_id=args.conversation,
+                worker_profile=args.worker_profile,
             )
             sys.stdout.write(
                 f"agy finished for {args.run_id}/{args.task_id} with code {exit_code} "

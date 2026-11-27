@@ -313,6 +313,9 @@
       color: var(--muted);
       margin-top: 3px;
     }
+    .task-sub:empty {
+      display: none;
+    }
     .step-title {
       font-weight: 500;
       color: var(--text);
@@ -714,6 +717,23 @@
           .join("");
       }
 
+      function taskProfileBadges(t) {
+        const tags = [];
+        const profile = t && t.worker_profile ? String(t.worker_profile) : "";
+        const backend = t && t.backend ? String(t.backend) : "";
+        const model = t && t.model ? String(t.model) : "";
+        if (profile && (t.agent === "agy" || profile !== "legacy" || backend || model)) {
+          tags.push("profile:" + profile);
+        }
+        if (backend) {
+          tags.push("backend:" + backend);
+        }
+        if (model) {
+          tags.push("model:" + model);
+        }
+        return tags;
+      }
+
       function renderTasks() {
         const run = state.run;
         if (!run) return;
@@ -766,6 +786,7 @@
             <td>${deps}</td>
             <td>
               <div><span class="chip">${esc(t.agent || "agy")}</span>${roleChip}</div>
+              <div class="task-sub">${taskProfileBadges(t).map((tag) => `<span class="chip">${esc(tag)}</span>`).join("")}</div>
               ${scopeSub}
             </td>
             <td>${statusBadgeHtml(t.status)}</td>

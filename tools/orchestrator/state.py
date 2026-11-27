@@ -20,6 +20,12 @@ TERMINAL_STATUSES = frozenset({"passed", "failed", "blocked", "skipped"})
 _AD_HOC_ALLOWED_SOURCES = frozenset({"codex", "codex-subagent", "reviewer", "system"})
 MAX_EVENT_DETAILS_BYTES = 8192
 
+DEFAULT_WORKER_PROFILE = "legacy"
+VALID_WORKER_PROFILES = ("legacy", "workbuddy_flash", "gemini4_high", "gemini4_xhigh")
+MAX_RISK_FLAG_LEN = 64
+MAX_RISK_FLAGS_COUNT = 32
+MAX_ROUTE_REASON_LEN = 240
+
 
 class OrchestratorError(Exception):
     """Base error for orchestrator state and validation failures."""
@@ -106,9 +112,19 @@ def format_checkpoint_markdown(checkpoint: Dict[str, Any]) -> str:
         lines.append("- None")
     else:
         for t in current_tasks:
-            conv = f" | conv={t['conversation_id']}" if t.get("conversation_id") else ""
-            step = f" | step={t['current_step']}" if t.get("current_step") else ""
-            lines.append(f"- `{t.get('id')}` ({t.get('agent')}): {t.get('title')}{step}{conv}")
+            meta_bits: List[str] = []
+            if t.get("worker_profile"):
+                meta_bits.append(f"profile={t['worker_profile']}")
+            if t.get("backend"):
+                meta_bits.append(f"backend={t['backend']}")
+            if t.get("model"):
+                meta_bits.append(f"model={t['model']}")
+            if t.get("current_step"):
+                meta_bits.append(f"step={t['current_step']}")
+            if t.get("conversation_id"):
+                meta_bits.append(f"conv={t['conversation_id']}")
+            meta_suffix = (" | " + " | ".join(meta_bits)) if meta_bits else ""
+            lines.append(f"- `{t.get('id')}` ({t.get('agent')}): {t.get('title')}{meta_suffix}")
 
     lines.extend(["", "## Next Ready Tasks"])
     next_tasks = checkpoint.get("next_tasks") or []
@@ -117,7 +133,13 @@ def format_checkpoint_markdown(checkpoint: Dict[str, Any]) -> str:
     else:
         for t in next_tasks:
             role = "writer" if t.get("is_writer") else "read-only"
-            lines.append(f"- `{t.get('id')}` ({t.get('agent')}/{role}): {t.get('title')}")
+            prof = t.get("worker_profile")
+            prof_suffix = (
+                f", profile={prof}"
+                if prof and (t.get("agent") == "agy" or prof != DEFAULT_WORKER_PROFILE)
+                else ""
+            )
+            lines.append(f"- `{t.get('id')}` ({t.get('agent')}/{role}{prof_suffix}): {t.get('title')}")
 
     lines.extend(["", "## Open Blockers"])
     blockers = checkpoint.get("open_blockers") or []
@@ -129,14 +151,31 @@ def format_checkpoint_markdown(checkpoint: Dict[str, Any]) -> str:
                 deps = ", ".join(f"{d['id']}={d['status']}" for d in b.get("blocked_by") or [])
                 lines.append(f"- `{b.get('task_id')}` waiting on failed/blocked deps: {deps}")
             else:
-                lines.append(f"- `{b.get('task_id')}` [{b.get('status')}]: {b.get('message')}")
+                prof_bits: List[str] = []
+                if b.get("worker_profile"):
+                    prof_bits.append(f"profile={b['worker_profile']}")
+                if b.get("backend"):
+                    prof_bits.append(f"backend={b['backend']}")
+                if b.get("model"):
+                    prof_bits.append(f"model={b['model']}")
+                prof_str = f" ({', '.join(prof_bits)})" if prof_bits else ""
+                lines.append(f"- `{b.get('task_id')}` [{b.get('status')}]{prof_str}: {b.get('message')}")
 
     commits = checkpoint.get("task_commits") or {}
     convs = checkpoint.get("task_conversation_ids") or {}
-    if commits or convs:
+    profiles = checkpoint.get("task_profiles") or {}
+    if commits or convs or profiles:
         lines.extend(["", "## Task Artifacts"])
-        for tid in sorted(set(commits.keys()) | set(convs.keys())):
+        for tid in sorted(set(commits.keys()) | set(convs.keys()) | set(profiles.keys())):
             parts: List[str] = []
+            if tid in profiles:
+                p_info = profiles[tid] or {}
+                if p_info.get("worker_profile"):
+                    parts.append(f"profile={p_info['worker_profile']}")
+                if p_info.get("backend"):
+                    parts.append(f"backend={p_info['backend']}")
+                if p_info.get("model"):
+                    parts.append(f"model={p_info['model']}")
             if tid in commits:
                 parts.append(f"commits={', '.join(commits[tid])}")
             if tid in convs:
@@ -173,6 +212,93 @@ def compute_run_status(tasks: List[Dict[str, Any]], fallback: str = "queued") ->
     if any(s in ("passed", "skipped") for s in statuses):
         return "running"
     return "queued"
+
+
+def _validate_task_profile_fields(task_id: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate optional adaptive worker-profile routing metadata on a plan task."""
+    raw_profile = item.get("worker_profile")
+    if raw_profile is None:
+        worker_profile = DEFAULT_WORKER_PROFILE
+    else:
+        if not isinstance(raw_profile, str):
+            raise ValidationError(f"Task '{task_id}' field 'worker_profile' must be a string.")
+        worker_profile = raw_profile.strip()
+        if worker_profile not in VALID_WORKER_PROFILES:
+            raise ValidationError(
+                f"Task '{task_id}' has invalid worker_profile '{raw_profile}'. "
+                f"Expected one of: {', '.join(VALID_WORKER_PROFILES)}"
+            )
+
+    raw_fallback = item.get("fallback_profile")
+    if raw_fallback is None:
+        fallback_profile: Optional[str] = None
+    else:
+        if not isinstance(raw_fallback, str):
+            raise ValidationError(
+                f"Task '{task_id}' field 'fallback_profile' must be a string or null."
+            )
+        fallback_profile = raw_fallback.strip()
+        if fallback_profile not in VALID_WORKER_PROFILES:
+            raise ValidationError(
+                f"Task '{task_id}' has invalid fallback_profile '{raw_fallback}'. "
+                f"Expected null or one of: {', '.join(VALID_WORKER_PROFILES)}"
+            )
+        if fallback_profile == worker_profile:
+            raise ValidationError(
+                f"Task '{task_id}' field 'fallback_profile' cannot reference its own "
+                f"worker_profile '{worker_profile}'."
+            )
+
+    raw_flags = item.get("risk_flags")
+    if raw_flags is None:
+        risk_flags: List[str] = []
+    else:
+        if not isinstance(raw_flags, list):
+            raise ValidationError(
+                f"Task '{task_id}' field 'risk_flags' must be a list of short strings."
+            )
+        if len(raw_flags) > MAX_RISK_FLAGS_COUNT:
+            raise ValidationError(
+                f"Task '{task_id}' field 'risk_flags' exceeds maximum of {MAX_RISK_FLAGS_COUNT} items."
+            )
+        risk_flags = []
+        for flag in raw_flags:
+            if not isinstance(flag, str):
+                raise ValidationError(
+                    f"Task '{task_id}' field 'risk_flags' must contain only strings."
+                )
+            cleaned_flag = flag.strip()
+            if not cleaned_flag:
+                raise ValidationError(
+                    f"Task '{task_id}' field 'risk_flags' must not contain empty strings."
+                )
+            if len(cleaned_flag) > MAX_RISK_FLAG_LEN:
+                raise ValidationError(
+                    f"Task '{task_id}' field 'risk_flags' entry exceeds {MAX_RISK_FLAG_LEN} characters."
+                )
+            risk_flags.append(redact_text(cleaned_flag, max_len=MAX_RISK_FLAG_LEN))
+
+    raw_reason = item.get("route_reason")
+    if raw_reason is None:
+        route_reason: Optional[str] = None
+    else:
+        if not isinstance(raw_reason, str):
+            raise ValidationError(
+                f"Task '{task_id}' field 'route_reason' must be a string or null."
+            )
+        stripped_reason = raw_reason.strip()
+        route_reason = (
+            redact_text(stripped_reason, max_len=MAX_ROUTE_REASON_LEN)
+            if stripped_reason
+            else None
+        )
+
+    return {
+        "worker_profile": worker_profile,
+        "fallback_profile": fallback_profile,
+        "risk_flags": risk_flags,
+        "route_reason": route_reason,
+    }
 
 
 def _validate_and_order_plan(plan_data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -219,6 +345,7 @@ def _validate_and_order_plan(plan_data: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not isinstance(write_scope, (list, str)):
             raise ValidationError(f"Task '{task_id}' field 'write_scope' must be a list or string.")
 
+        profile_meta = _validate_task_profile_fields(task_id, item)
         now = utc_now_iso()
         normalized_task: Dict[str, Any] = {
             "id": task_id,
@@ -233,6 +360,12 @@ def _validate_and_order_plan(plan_data: Dict[str, Any]) -> List[Dict[str, Any]]:
             "gates": [redact_text(str(g)) for g in gates],
             "status": status,
             "is_writer": is_writer_task(item),
+            "worker_profile": profile_meta["worker_profile"],
+            "fallback_profile": profile_meta["fallback_profile"],
+            "route_reason": profile_meta["route_reason"],
+            "risk_flags": profile_meta["risk_flags"],
+            "backend": None,
+            "model": None,
             "conversation_id": None,
             "current_step": None,
             "started_at": now if status == "running" else None,
@@ -495,6 +628,9 @@ class StateStore:
         conversation_id: Optional[str] = None,
         require_planned_agy: bool = False,
         disallow_already_running_writer: bool = False,
+        worker_profile: Optional[str] = None,
+        backend: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Append a normalized event and atomically update task and run state."""
         if source not in VALID_SOURCES:
@@ -507,6 +643,10 @@ class StateStore:
             )
         if not task_id or not task_id.strip():
             raise ValidationError("task_id must not be empty.")
+        if worker_profile is not None and worker_profile not in VALID_WORKER_PROFILES:
+            raise ValidationError(
+                f"Invalid worker_profile '{worker_profile}'. Expected one of: {', '.join(VALID_WORKER_PROFILES)}"
+            )
 
         with self._locked(exclusive=True):
             state = self._read_state_unlocked()
@@ -539,6 +679,12 @@ class StateStore:
                         "gates": [],
                         "status": "queued",
                         "is_writer": False,
+                        "worker_profile": DEFAULT_WORKER_PROFILE,
+                        "fallback_profile": None,
+                        "route_reason": None,
+                        "risk_flags": [],
+                        "backend": None,
+                        "model": None,
                         "conversation_id": None,
                         "current_step": None,
                         "started_at": None,
@@ -558,6 +704,30 @@ class StateStore:
                     )
 
             if target_task is not None:
+                if worker_profile is not None:
+                    target_task["worker_profile"] = worker_profile
+                if backend is not None and str(backend).strip():
+                    clean_backend = redact_text(str(backend).strip(), max_len=64)
+                    if clean_backend and clean_backend != REDACTED:
+                        target_task["backend"] = clean_backend
+                if model is not None and str(model).strip():
+                    clean_model = redact_text(str(model).strip(), max_len=120)
+                    if clean_model and clean_model != REDACTED:
+                        target_task["model"] = clean_model
+                elif (
+                    worker_profile == DEFAULT_WORKER_PROFILE
+                    and source == "agy"
+                    and step == "Launch agy"
+                    and not (conversation_id and str(conversation_id).strip())
+                ):
+                    target_task["model"] = None
+                elif not target_task.get("model") and source == "agy" and isinstance(details, dict):
+                    cand_model = details.get("model")
+                    if isinstance(cand_model, str) and cand_model.strip():
+                        clean_cand_model = redact_text(cand_model.strip(), max_len=120)
+                        if clean_cand_model and clean_cand_model != REDACTED:
+                            target_task["model"] = clean_cand_model
+
                 raw_conv = conversation_id
                 if raw_conv is None and isinstance(details, dict):
                     candidate = details.get("conversation_id")
@@ -709,6 +879,66 @@ class StateStore:
                         f"Cannot start writer task '{task_id}': writer task '{active_writers[0]}' is already running."
                     )
 
+    def resolve_task_worker_profile(
+        self,
+        run_id: str,
+        task_id: str,
+        requested_profile: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> str:
+        """Resolve worker_profile (CLI -> task.worker_profile -> legacy) and enforce conflict/resume rules."""
+        req: Optional[str] = None
+        if requested_profile is not None:
+            if not isinstance(requested_profile, str):
+                raise ValidationError("worker_profile must be a string.")
+            req = requested_profile.strip()
+            if req not in VALID_WORKER_PROFILES:
+                raise ValidationError(
+                    f"Invalid worker_profile '{requested_profile}'. "
+                    f"Expected one of: {', '.join(VALID_WORKER_PROFILES)}"
+                )
+
+        with self._locked(exclusive=False):
+            state = self._read_state_unlocked()
+            runs = state.get("runs", {})
+            if run_id not in runs:
+                raise ValidationError(f"Unknown run_id '{run_id}'. Run 'init' first.")
+            tasks = runs[run_id].get("tasks", [])
+            target = next((t for t in tasks if t.get("id") == task_id), None)
+            if target is None:
+                raise ValidationError(
+                    f"Unknown task_id '{task_id}' in run '{run_id}'. Target task must exist in the plan."
+                )
+            if target.get("agent") != "agy":
+                raise ValidationError(
+                    f"Task '{task_id}' has agent '{target.get('agent')}', expected 'agy'."
+                )
+            raw_task_profile = target.get("worker_profile")
+            task_profile = (
+                str(raw_task_profile).strip()
+                if isinstance(raw_task_profile, str) and raw_task_profile.strip()
+                else DEFAULT_WORKER_PROFILE
+            )
+            if task_profile not in VALID_WORKER_PROFILES:
+                raise ValidationError(
+                    f"Task '{task_id}' has invalid stored worker_profile '{task_profile}'."
+                )
+
+        if req is not None and task_profile != DEFAULT_WORKER_PROFILE and req != task_profile:
+            raise ValidationError(
+                f"Explicit worker_profile '{req}' conflicts with task '{task_id}' "
+                f"configured worker_profile '{task_profile}'."
+            )
+
+        resolved = req if req is not None else (task_profile or DEFAULT_WORKER_PROFILE)
+        is_resuming = bool(conversation_id is not None and str(conversation_id).strip())
+        if is_resuming and resolved != task_profile:
+            raise ValidationError(
+                f"Cannot resume conversation for task '{task_id}' with worker_profile "
+                f"'{resolved}': task stored worker_profile is '{task_profile}'."
+            )
+        return resolved
+
     def _read_events_unlocked(
         self,
         run_id: Optional[str] = None,
@@ -832,6 +1062,7 @@ class StateStore:
 
         task_commits: Dict[str, List[str]] = {}
         task_conversations: Dict[str, str] = {}
+        task_profiles: Dict[str, Dict[str, Optional[str]]] = {}
         for t in tasks:
             tid = t.get("id")
             conv = t.get("conversation_id")
@@ -839,6 +1070,23 @@ class StateStore:
                 clean_conv = redact_text(conv.strip(), max_len=120)
                 if clean_conv != REDACTED:
                     task_conversations[tid] = clean_conv
+            if tid:
+                prof = t.get("worker_profile") or DEFAULT_WORKER_PROFILE
+                backend_val = (
+                    redact_text(str(t["backend"]), max_len=64) if t.get("backend") else None
+                )
+                model_val = redact_text(str(t["model"]), max_len=120) if t.get("model") else None
+                if (
+                    t.get("agent") == "agy"
+                    or prof != DEFAULT_WORKER_PROFILE
+                    or backend_val
+                    or model_val
+                ):
+                    task_profiles[str(tid)] = {
+                        "worker_profile": str(prof),
+                        "backend": backend_val,
+                        "model": model_val,
+                    }
 
         latest_run_blocker_msg: Optional[str] = None
         for evt in all_events:
@@ -883,6 +1131,9 @@ class StateStore:
             tid = str(t.get("id"))
             st = str(t.get("status") or "queued")
             deps = list(t.get("depends_on") or [])
+            prof = t.get("worker_profile") or DEFAULT_WORKER_PROFILE
+            backend_val = redact_text(str(t["backend"]), max_len=64) if t.get("backend") else None
+            model_val = redact_text(str(t["model"]), max_len=120) if t.get("model") else None
             if st == "running":
                 current_tasks.append(
                     {
@@ -890,6 +1141,9 @@ class StateStore:
                         "title": redact_text(str(t.get("title") or tid), max_len=200),
                         "agent": t.get("agent"),
                         "is_writer": bool(t.get("is_writer")),
+                        "worker_profile": prof,
+                        "backend": backend_val,
+                        "model": model_val,
                         "current_step": t.get("current_step"),
                         "last_message": t.get("last_message"),
                         "conversation_id": task_conversations.get(tid),
@@ -897,16 +1151,21 @@ class StateStore:
                     }
                 )
             elif st in ("failed", "blocked"):
-                open_blockers.append(
-                    {
-                        "scope": "task",
-                        "task_id": tid,
-                        "title": redact_text(str(t.get("title") or tid), max_len=200),
-                        "status": st,
-                        "current_step": t.get("current_step"),
-                        "message": t.get("last_message") or f"Task {tid} is {st}",
-                    }
-                )
+                blocker_entry: Dict[str, Any] = {
+                    "scope": "task",
+                    "task_id": tid,
+                    "title": redact_text(str(t.get("title") or tid), max_len=200),
+                    "status": st,
+                    "current_step": t.get("current_step"),
+                    "message": t.get("last_message") or f"Task {tid} is {st}",
+                }
+                if t.get("agent") == "agy" or prof != DEFAULT_WORKER_PROFILE or backend_val or model_val:
+                    blocker_entry["worker_profile"] = prof
+                    if backend_val:
+                        blocker_entry["backend"] = backend_val
+                    if model_val:
+                        blocker_entry["model"] = model_val
+                open_blockers.append(blocker_entry)
             elif st == "queued":
                 dep_statuses = {
                     dep: (task_by_id[dep].get("status") if dep in task_by_id else "missing")
@@ -919,6 +1178,7 @@ class StateStore:
                             "title": redact_text(str(t.get("title") or tid), max_len=200),
                             "agent": t.get("agent"),
                             "is_writer": bool(t.get("is_writer")),
+                            "worker_profile": prof,
                             "depends_on": deps,
                         }
                     )
@@ -970,6 +1230,7 @@ class StateStore:
             "next_tasks": next_tasks,
             "task_commits": task_commits,
             "task_conversation_ids": task_conversations,
+            "task_profiles": task_profiles,
             "open_blockers": open_blockers,
             "recent_events": recent_events,
         }

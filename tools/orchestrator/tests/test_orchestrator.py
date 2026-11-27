@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import errno
 from html.parser import HTMLParser
 import io
@@ -25,8 +25,14 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools.orchestrator import orchestrator as cli
 from tools.orchestrator.agy_runner import (
+    DEFAULT_AGY_BIN,
+    DEFAULT_GEMINI_HIGH_MODEL,
+    DEFAULT_GEMINI_XHIGH_MODEL,
+    WORKBUDDY_EXPECTED_MODEL,
     build_agy_command,
     normalize_agy_line,
+    resolve_agy_binary,
+    resolve_worker_profile,
     run_agy_task,
     sanitize_ndjson_line_for_log,
     sanitize_stderr_line_for_log,
@@ -1636,6 +1642,430 @@ time.sleep(30)
         self.store.check_can_start_writer("run-int", "writer-2")
 
 
+class WorkerProfileOrchestrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.runtime_dir = Path(self.tmp.name) / ".orchestrator"
+        self.store = StateStore(runtime_dir=self.runtime_dir)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    @contextmanager
+    def _env_overrides(self, updates: Dict[str, str | None]) -> Any:
+        keys = (
+            "MOVIEPILOT_AGY",
+            "MOVIEPILOT_AGY_WORKBUDDY",
+            "MOVIEPILOT_AGY_GEMINI",
+            "MOVIEPILOT_GEMINI_HIGH_MODEL",
+            "MOVIEPILOT_GEMINI_XHIGH_MODEL",
+        )
+        saved = {k: os.environ.get(k) for k in set(keys) | set(updates.keys())}
+        try:
+            for k, v in updates.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            yield
+        finally:
+            for k, orig in saved.items():
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
+
+    def _make_mock_worker(self, name: str, capture_path: Path, init_model: str | None = None, conv_id: str = "conv-mock-1") -> Path:
+        script = Path(self.tmp.name) / name
+        init_payload: Dict[str, Any] = {"event": "init", "conversation_id": conv_id, "session_id": "sess-1"}
+        if init_model is not None:
+            init_payload["init"] = {"model": init_model}
+        script.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+Path({repr(str(capture_path))}).write_text(json.dumps({{"argv": sys.argv[1:]}}), encoding="utf-8")
+print(json.dumps({repr(init_payload)}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"status": "success", "duration_seconds": 0.1}}}}), flush=True)
+""",
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        return script
+
+    def test_command_construction_and_env_overrides_for_all_profiles(self) -> None:
+        with self._env_overrides(
+            {
+                "MOVIEPILOT_AGY": None,
+                "MOVIEPILOT_AGY_WORKBUDDY": None,
+                "MOVIEPILOT_AGY_GEMINI": None,
+                "MOVIEPILOT_GEMINI_HIGH_MODEL": None,
+                "MOVIEPILOT_GEMINI_XHIGH_MODEL": None,
+            }
+        ):
+            # 1. legacy: default binary, no --model, default effort medium, opt-in allow-all-tools
+            cmd_legacy = build_agy_command("Do legacy", worker_profile="legacy")
+            self.assertEqual(cmd_legacy[0], DEFAULT_AGY_BIN)
+            self.assertNotIn("--model", cmd_legacy)
+            self.assertEqual(cmd_legacy[cmd_legacy.index("--effort") + 1], "medium")
+            self.assertNotIn("--dangerously-skip-permissions", cmd_legacy)
+
+            # 2. workbuddy_flash: ~/.local/bin/agy-ds expanded, NO --model, default effort medium
+            cmd_wb = build_agy_command("Do wb", worker_profile="workbuddy_flash", model="should-not-pass")
+            self.assertEqual(cmd_wb[0], os.path.expanduser("~/.local/bin/agy-ds"))
+            self.assertNotIn("--model", cmd_wb)
+            self.assertEqual(cmd_wb[cmd_wb.index("--effort") + 1], "medium")
+            self.assertNotIn("--dangerously-skip-permissions", cmd_wb)
+            wb_cfg = resolve_worker_profile("workbuddy_flash")
+            self.assertEqual(wb_cfg["backend"], "workbuddy")
+            self.assertEqual(wb_cfg["expected_model"], WORKBUDDY_EXPECTED_MODEL)
+
+            # 3. gemini4_high: ~/.local/bin/agy-gemini expanded, explicit --model, default effort high
+            cmd_g_high = build_agy_command("Do high", worker_profile="gemini4_high")
+            self.assertEqual(cmd_g_high[0], os.path.expanduser("~/.local/bin/agy-gemini"))
+            self.assertEqual(cmd_g_high[cmd_g_high.index("--model") + 1], DEFAULT_GEMINI_HIGH_MODEL)
+            self.assertEqual(cmd_g_high[cmd_g_high.index("--effort") + 1], "high")
+            self.assertNotIn("--dangerously-skip-permissions", cmd_g_high)
+
+            # 4. gemini4_xhigh: ~/.local/bin/agy-gemini expanded, explicit --model, default effort xhigh
+            cmd_g_xhigh = build_agy_command("Do xhigh", worker_profile="gemini4_xhigh")
+            self.assertEqual(cmd_g_xhigh[0], os.path.expanduser("~/.local/bin/agy-gemini"))
+            self.assertEqual(cmd_g_xhigh[cmd_g_xhigh.index("--model") + 1], DEFAULT_GEMINI_XHIGH_MODEL)
+            self.assertEqual(cmd_g_xhigh[cmd_g_xhigh.index("--effort") + 1], "xhigh")
+            self.assertNotIn("--dangerously-skip-permissions", cmd_g_xhigh)
+
+        # Env overrides and explicit effort / allow-all-tools opt-in
+        with self._env_overrides(
+            {
+                "MOVIEPILOT_AGY": "/custom/bin/agy-legacy",
+                "MOVIEPILOT_AGY_WORKBUDDY": "/custom/bin/agy-ds-custom",
+                "MOVIEPILOT_AGY_GEMINI": "/custom/bin/agy-gemini-custom",
+                "MOVIEPILOT_GEMINI_HIGH_MODEL": "gemini-4-custom-high",
+                "MOVIEPILOT_GEMINI_XHIGH_MODEL": "gemini-4-custom-xhigh",
+            }
+        ):
+            self.assertEqual(resolve_agy_binary("legacy"), "/custom/bin/agy-legacy")
+            self.assertEqual(resolve_agy_binary("workbuddy_flash"), "/custom/bin/agy-ds-custom")
+            self.assertEqual(resolve_agy_binary("gemini4_high"), "/custom/bin/agy-gemini-custom")
+            self.assertEqual(resolve_agy_binary("gemini4_xhigh"), "/custom/bin/agy-gemini-custom")
+
+            cmd_wb_ovr = build_agy_command("wb", worker_profile="workbuddy_flash", effort="low")
+            self.assertEqual(cmd_wb_ovr[0], "/custom/bin/agy-ds-custom")
+            self.assertNotIn("--model", cmd_wb_ovr)
+            self.assertEqual(cmd_wb_ovr[cmd_wb_ovr.index("--effort") + 1], "low")
+
+            cmd_gh_ovr = build_agy_command("gh", worker_profile="gemini4_high", effort="medium", allow_all_tools=True)
+            self.assertEqual(cmd_gh_ovr[0], "/custom/bin/agy-gemini-custom")
+            self.assertEqual(cmd_gh_ovr[cmd_gh_ovr.index("--model") + 1], "gemini-4-custom-high")
+            self.assertEqual(cmd_gh_ovr[cmd_gh_ovr.index("--effort") + 1], "medium")
+            self.assertIn("--dangerously-skip-permissions", cmd_gh_ovr)
+
+            cmd_gx_ovr = build_agy_command("gx", worker_profile="gemini4_xhigh")
+            self.assertEqual(cmd_gx_ovr[0], "/custom/bin/agy-gemini-custom")
+            self.assertEqual(cmd_gx_ovr[cmd_gx_ovr.index("--model") + 1], "gemini-4-custom-xhigh")
+            self.assertEqual(cmd_gx_ovr[cmd_gx_ovr.index("--effort") + 1], "xhigh")
+
+        with self.assertRaises(ValidationError):
+            build_agy_command("bad", worker_profile="unknown_profile")
+
+    def test_plan_validation_defaults_preservation_and_rejections(self) -> None:
+        # Valid plan with optional fields + secret in route_reason
+        good_plan = Path(self.tmp.name) / "good_profile_plan.json"
+        long_reason = "Routed due to Authorization: Bearer secret_route_tok_999 " + ("x" * 300)
+        good_plan.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t-default",
+                            "title": "Legacy default task",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["ios/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                        {
+                            "id": "t-wb",
+                            "title": "WorkBuddy task",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["android/"],
+                            "gates": [],
+                            "status": "queued",
+                            "worker_profile": "workbuddy_flash",
+                            "fallback_profile": "gemini4_high",
+                            "risk_flags": ["multi-file", "ui-sync"],
+                            "route_reason": long_reason,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        run_obj = self.store.init_run("Profile Plan", plan_path=good_plan, run_id="run-prof-plan")
+        t_def = next(t for t in run_obj["tasks"] if t["id"] == "t-default")
+        self.assertEqual(t_def["worker_profile"], "legacy")
+        self.assertIsNone(t_def["fallback_profile"])
+        self.assertEqual(t_def["risk_flags"], [])
+        self.assertIsNone(t_def["route_reason"])
+        self.assertIsNone(t_def["backend"])
+        self.assertIsNone(t_def["model"])
+
+        t_wb = next(t for t in run_obj["tasks"] if t["id"] == "t-wb")
+        self.assertEqual(t_wb["worker_profile"], "workbuddy_flash")
+        self.assertEqual(t_wb["fallback_profile"], "gemini4_high")
+        self.assertEqual(t_wb["risk_flags"], ["multi-file", "ui-sync"])
+        self.assertIsNotNone(t_wb["route_reason"])
+        self.assertNotIn("secret_route_tok_999", t_wb["route_reason"])
+        self.assertLessEqual(len(t_wb["route_reason"]), 240)
+
+        # Rejection cases
+        invalid_task_variants = [
+            {"worker_profile": "gpt5_turbo"},
+            {"worker_profile": 123},
+            {"worker_profile": "gemini4_high", "fallback_profile": "unknown"},
+            {"worker_profile": "gemini4_high", "fallback_profile": "gemini4_high"},
+            {"fallback_profile": "legacy"},  # self-reference when worker_profile defaults to legacy
+            {"risk_flags": "not-a-list"},
+            {"risk_flags": [123]},
+            {"risk_flags": [""]},
+            {"risk_flags": ["a" * 100]},
+            {"route_reason": ["not-a-string"]},
+        ]
+        for idx, extra in enumerate(invalid_task_variants):
+            bad_plan = Path(self.tmp.name) / f"bad_plan_{idx}.json"
+            task_obj = {
+                "id": f"t-{idx}",
+                "title": "Bad",
+                "depends_on": [],
+                "agent": "agy",
+                "write_scope": [],
+                "gates": [],
+                "status": "queued",
+            }
+            task_obj.update(extra)
+            bad_plan.write_text(json.dumps({"tasks": [task_obj]}), encoding="utf-8")
+            with self.assertRaises(ValidationError, msg=f"Variant {idx} should fail: {extra}"):
+                self.store.init_run("Bad Plan", plan_path=bad_plan, run_id=f"run-bad-{idx}")
+
+    def test_cli_parse_precedence_conflict_and_cross_profile_resume_rejection(self) -> None:
+        parser = cli._build_parser()
+        parsed_default = parser.parse_args(
+            ["run-agy", "--run-id", "r1", "--task-id", "t1", "--prompt-file", "p.txt"]
+        )
+        self.assertIsNone(parsed_default.worker_profile)
+        self.assertIsNone(parsed_default.effort)
+
+        parsed_explicit = parser.parse_args(
+            [
+                "run-agy",
+                "--run-id",
+                "r1",
+                "--task-id",
+                "t1",
+                "--prompt-file",
+                "p.txt",
+                "--worker-profile",
+                "gemini4_high",
+                "--effort",
+                "xhigh",
+            ]
+        )
+        self.assertEqual(parsed_explicit.worker_profile, "gemini4_high")
+        self.assertEqual(parsed_explicit.effort, "xhigh")
+
+        # Help output documents env vars and profiles without exposing secrets
+        help_top = io.StringIO()
+        with redirect_stdout(help_top):
+            with self.assertRaises(SystemExit):
+                cli.main(["--help"])
+        help_agy = io.StringIO()
+        with redirect_stdout(help_agy):
+            with self.assertRaises(SystemExit):
+                cli.main(["run-agy", "--help"])
+        for text in (help_top.getvalue(), help_agy.getvalue()):
+            for expected in (
+                "MOVIEPILOT_AGY",
+                "MOVIEPILOT_AGY_WORKBUDDY",
+                "MOVIEPILOT_AGY_GEMINI",
+                "MOVIEPILOT_GEMINI_HIGH_MODEL",
+                "MOVIEPILOT_GEMINI_XHIGH_MODEL",
+                "workbuddy_flash",
+                "gemini4_high",
+                "gemini4_xhigh",
+            ):
+                self.assertIn(expected, text)
+
+        plan_file = Path(self.tmp.name) / "dispatch_plan.json"
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "t-wb",
+                            "title": "WorkBuddy Task",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["ios/"],
+                            "gates": [],
+                            "status": "queued",
+                            "worker_profile": "workbuddy_flash",
+                        },
+                        {
+                            "id": "t-gemini-hi",
+                            "title": "Gemini High Task",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["android/"],
+                            "gates": [],
+                            "status": "queued",
+                            "worker_profile": "gemini4_high",
+                        },
+                        {
+                            "id": "t-legacy",
+                            "title": "Legacy Task",
+                            "depends_on": [],
+                            "agent": "agy",
+                            "write_scope": ["harmony/"],
+                            "gates": [],
+                            "status": "queued",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.store.init_run("Dispatch Precedence", plan_path=plan_file, run_id="run-disp")
+        prompt_file = Path(self.tmp.name) / "prompt.txt"
+        prompt_file.write_text("Execute task", encoding="utf-8")
+
+        # Conflict: explicit CLI profile conflicts with non-legacy task profile
+        with self.assertRaises(ValidationError):
+            run_agy_task(self.store, "run-disp", "t-gemini-hi", prompt_file, worker_profile="workbuddy_flash")
+        with self.assertRaises(ValidationError):
+            run_agy_task(self.store, "run-disp", "t-gemini-hi", prompt_file, worker_profile="legacy")
+
+        # Cross-profile resume rejection before launch (even when stored task profile is legacy)
+        with self.assertRaises(ValidationError):
+            run_agy_task(
+                self.store,
+                "run-disp",
+                "t-legacy",
+                prompt_file,
+                conversation_id="conv-legacy-1",
+                worker_profile="gemini4_high",
+            )
+
+        # End-to-end WorkBuddy dispatch: no --model passed, wb-deepseek-v4.1-flash recorded in state & events, effort=medium
+        wb_capture = Path(self.tmp.name) / "wb_argv.json"
+        wb_mock = self._make_mock_worker("mock_wb.py", wb_capture, init_model=None, conv_id="conv-wb-42")
+        gh_capture = Path(self.tmp.name) / "gh_argv.json"
+        gh_mock = self._make_mock_worker("mock_gh.py", gh_capture, init_model="gemini-4-hydrogen-high", conv_id="conv-gh-99")
+
+        with self._env_overrides(
+            {
+                "MOVIEPILOT_AGY_WORKBUDDY": str(wb_mock),
+                "MOVIEPILOT_AGY_GEMINI": str(gh_mock),
+                "MOVIEPILOT_GEMINI_HIGH_MODEL": None,
+            }
+        ):
+            rc_wb, run_wb = run_agy_task(self.store, "run-disp", "t-wb", prompt_file)
+            self.assertEqual(rc_wb, 0)
+            wb_argv = json.loads(wb_capture.read_text(encoding="utf-8"))["argv"]
+            self.assertNotIn("--model", wb_argv)
+            self.assertEqual(wb_argv[wb_argv.index("--effort") + 1], "medium")
+            self.assertNotIn("--dangerously-skip-permissions", wb_argv)
+
+            t_wb_state = next(t for t in run_wb["tasks"] if t["id"] == "t-wb")
+            self.assertEqual(t_wb_state["worker_profile"], "workbuddy_flash")
+            self.assertEqual(t_wb_state["backend"], "workbuddy")
+            self.assertEqual(t_wb_state["model"], WORKBUDDY_EXPECTED_MODEL)
+            self.assertEqual(t_wb_state["conversation_id"], "conv-wb-42")
+
+            # Resuming t-wb without --worker-profile uses stored workbuddy_flash
+            rc_wb_res, _ = run_agy_task(
+                self.store,
+                "run-disp",
+                "t-wb",
+                prompt_file,
+                conversation_id="conv-wb-42",
+            )
+            self.assertEqual(rc_wb_res, 0)
+
+            # Resuming t-wb with mismatched profile rejects
+            with self.assertRaises(ValidationError):
+                run_agy_task(
+                    self.store,
+                    "run-disp",
+                    "t-wb",
+                    prompt_file,
+                    conversation_id="conv-wb-42",
+                    worker_profile="gemini4_high",
+                )
+
+            # End-to-end Gemini High dispatch: passes --model gemini-4-hydrogen-high, effort=high
+            rc_gh, run_gh = run_agy_task(self.store, "run-disp", "t-gemini-hi", prompt_file)
+            self.assertEqual(rc_gh, 0)
+            gh_argv = json.loads(gh_capture.read_text(encoding="utf-8"))["argv"]
+            self.assertEqual(gh_argv[gh_argv.index("--model") + 1], DEFAULT_GEMINI_HIGH_MODEL)
+            self.assertEqual(gh_argv[gh_argv.index("--effort") + 1], "high")
+            t_gh_state = next(t for t in run_gh["tasks"] if t["id"] == "t-gemini-hi")
+            self.assertEqual(t_gh_state["backend"], "gemini")
+            self.assertEqual(t_gh_state["model"], DEFAULT_GEMINI_HIGH_MODEL)
+
+            # CLI override on legacy task promotes stored profile to gemini4_xhigh, then rejects cross-profile resume
+            rc_ovr, run_ovr = run_agy_task(
+                self.store,
+                "run-disp",
+                "t-legacy",
+                prompt_file,
+                worker_profile="gemini4_xhigh",
+            )
+            self.assertEqual(rc_ovr, 0)
+            t_leg_state = next(t for t in run_ovr["tasks"] if t["id"] == "t-legacy")
+            self.assertEqual(t_leg_state["worker_profile"], "gemini4_xhigh")
+            self.assertEqual(t_leg_state["backend"], "gemini")
+            self.assertEqual(t_leg_state["model"], DEFAULT_GEMINI_XHIGH_MODEL)
+            with self.assertRaises(ValidationError):
+                run_agy_task(
+                    self.store,
+                    "run-disp",
+                    "t-legacy",
+                    prompt_file,
+                    conversation_id="conv-gh-99",
+                    worker_profile="legacy",
+                )
+
+        # Verify events, status text, and checkpoints expose profile/backend/model cleanly
+        events = self.store.read_events("run-disp")
+        wb_launch = next(e for e in events if e["task_id"] == "t-wb" and e["step"] == "Launch agy")
+        self.assertEqual(wb_launch["details"]["worker_profile"], "workbuddy_flash")
+        self.assertEqual(wb_launch["details"]["backend"], "workbuddy")
+        self.assertEqual(wb_launch["details"]["model"], WORKBUDDY_EXPECTED_MODEL)
+
+        status_out = io.StringIO()
+        with redirect_stdout(status_out):
+            rc_st = cli.main(["--runtime-dir", str(self.runtime_dir), "status", "--run-id", "run-disp"])
+        self.assertEqual(rc_st, 0)
+        status_txt = status_out.getvalue()
+        self.assertIn("profile:workbuddy_flash", status_txt)
+        self.assertIn("backend:workbuddy", status_txt)
+        self.assertIn(f"model:{WORKBUDDY_EXPECTED_MODEL}", status_txt)
+
+        # Mark t-wb running and check checkpoint JSON & Markdown include profile info safely
+        self.store.record_event("run-disp", "t-wb", "agy", "running", "Re-checking", update_task_status=True)
+        _, md_path, ckpt = self.store.write_checkpoint("run-disp")
+        self.assertEqual(ckpt["current_tasks"][0]["worker_profile"], "workbuddy_flash")
+        self.assertEqual(ckpt["current_tasks"][0]["backend"], "workbuddy")
+        self.assertEqual(ckpt["current_tasks"][0]["model"], WORKBUDDY_EXPECTED_MODEL)
+        self.assertEqual(ckpt["task_profiles"]["t-gemini-hi"]["model"], DEFAULT_GEMINI_HIGH_MODEL)
+        md_text = md_path.read_text(encoding="utf-8")
+        self.assertIn("profile=workbuddy_flash", md_text)
+        self.assertIn("backend=workbuddy", md_text)
+        self.assertIn(f"model={WORKBUDDY_EXPECTED_MODEL}", md_text)
+
+
 def _is_sandbox_socket_error(exc: BaseException) -> bool:
     if isinstance(exc, PermissionError):
         return True
@@ -1963,6 +2393,8 @@ class ServerAndDashboardTests(unittest.TestCase):
             ],
         )
         self.assertEqual(parser.selects.get("filterTask"), [("", "全部任务")])
+        self.assertIn("taskProfileBadges", html)
+        self.assertIn("esc(tag)", html)
 
     def test_http_endpoints_and_sse_smoke(self) -> None:
         self.store.init_run("Dashboard Smoke", run_id="run-srv")
