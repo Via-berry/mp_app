@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -52,6 +53,18 @@ from tools.orchestrator.server import (
     is_loopback_host,
 )
 from tools.orchestrator.state import ConcurrencyError, StateStore, ValidationError
+from tools.orchestrator.worker_health import (
+    DEFAULT_WORKBUDDY_HEALTH_TIMEOUT,
+    DEFAULT_WORKBUDDY_HEALTH_URL,
+    MAX_HEALTH_TIMEOUT_SECONDS,
+    MIN_HEALTH_TIMEOUT_SECONDS,
+    WorkerHealthResult,
+    check_workbuddy_health,
+    check_worker_health,
+    resolve_health_timeout,
+    resolve_health_url,
+    validate_health_url,
+)
 
 
 class RedactionTests(unittest.TestCase):
@@ -1985,82 +1998,99 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
                 "MOVIEPILOT_GEMINI_HIGH_MODEL": None,
             }
         ):
-            rc_wb, run_wb = run_agy_task(self.store, "run-disp", "t-wb", prompt_file)
-            self.assertEqual(rc_wb, 0)
-            wb_argv = json.loads(wb_capture.read_text(encoding="utf-8"))["argv"]
-            self.assertNotIn("--model", wb_argv)
-            self.assertNotIn("--effort", wb_argv)
-            self.assertNotIn("--dangerously-skip-permissions", wb_argv)
-
-            t_wb_state = next(t for t in run_wb["tasks"] if t["id"] == "t-wb")
-            self.assertEqual(t_wb_state["worker_profile"], "workbuddy_flash")
-            self.assertEqual(t_wb_state["backend"], "workbuddy")
-            self.assertEqual(t_wb_state["model"], WORKBUDDY_EXPECTED_MODEL)
-            self.assertEqual(t_wb_state["conversation_id"], "conv-wb-42")
-
-            # Resuming t-wb without --worker-profile uses stored workbuddy_flash; explicit --effort override still works
-            rc_wb_res, _ = run_agy_task(
-                self.store,
-                "run-disp",
-                "t-wb",
-                prompt_file,
-                conversation_id="conv-wb-42",
-                effort="low",
+            healthy_wb = WorkerHealthResult(
+                worker_profile="workbuddy_flash",
+                ok=True,
+                category="ok",
+                message="WorkBuddy bridge healthy",
+                status_code=200,
+                model="deepseek-v4.1-flash",
+                allowlist_count=1,
             )
-            self.assertEqual(rc_wb_res, 0)
-            wb_res_argv = json.loads(wb_capture.read_text(encoding="utf-8"))["argv"]
-            self.assertNotIn("--model", wb_res_argv)
-            self.assertEqual(wb_res_argv[wb_res_argv.index("--effort") + 1], "low")
+            with mock.patch(
+                "tools.orchestrator.worker_health.check_workbuddy_health",
+                return_value=healthy_wb,
+            ) as mock_health:
+                rc_wb, run_wb = run_agy_task(self.store, "run-disp", "t-wb", prompt_file)
+                self.assertEqual(rc_wb, 0)
+                self.assertEqual(mock_health.call_count, 1)
+                wb_argv = json.loads(wb_capture.read_text(encoding="utf-8"))["argv"]
+                self.assertNotIn("--model", wb_argv)
+                self.assertNotIn("--effort", wb_argv)
+                self.assertNotIn("--dangerously-skip-permissions", wb_argv)
 
-            # Invalid explicit effort override must still fail validation
-            with self.assertRaises(ValidationError):
-                run_agy_task(self.store, "run-disp", "t-wb", prompt_file, effort="bogus")
-            with self.assertRaises(ValidationError):
-                run_agy_task(self.store, "run-disp", "t-wb", prompt_file, effort="")
+                t_wb_state = next(t for t in run_wb["tasks"] if t["id"] == "t-wb")
+                self.assertEqual(t_wb_state["worker_profile"], "workbuddy_flash")
+                self.assertEqual(t_wb_state["backend"], "workbuddy")
+                self.assertEqual(t_wb_state["model"], WORKBUDDY_EXPECTED_MODEL)
+                self.assertEqual(t_wb_state["conversation_id"], "conv-wb-42")
 
-            # Resuming t-wb with mismatched profile rejects
-            with self.assertRaises(ValidationError):
-                run_agy_task(
+                # Resuming t-wb without --worker-profile uses stored workbuddy_flash; explicit --effort override still works
+                rc_wb_res, _ = run_agy_task(
                     self.store,
                     "run-disp",
                     "t-wb",
                     prompt_file,
                     conversation_id="conv-wb-42",
-                    worker_profile="gemini4_high",
+                    effort="low",
                 )
+                self.assertEqual(rc_wb_res, 0)
+                self.assertEqual(mock_health.call_count, 2)
+                wb_res_argv = json.loads(wb_capture.read_text(encoding="utf-8"))["argv"]
+                self.assertNotIn("--model", wb_res_argv)
+                self.assertEqual(wb_res_argv[wb_res_argv.index("--effort") + 1], "low")
 
-            # End-to-end Gemini High dispatch: passes --model gemini-4-hydrogen-high, effort=high
-            rc_gh, run_gh = run_agy_task(self.store, "run-disp", "t-gemini-hi", prompt_file)
-            self.assertEqual(rc_gh, 0)
-            gh_argv = json.loads(gh_capture.read_text(encoding="utf-8"))["argv"]
-            self.assertEqual(gh_argv[gh_argv.index("--model") + 1], DEFAULT_GEMINI_HIGH_MODEL)
-            self.assertEqual(gh_argv[gh_argv.index("--effort") + 1], "high")
-            t_gh_state = next(t for t in run_gh["tasks"] if t["id"] == "t-gemini-hi")
-            self.assertEqual(t_gh_state["backend"], "gemini")
-            self.assertEqual(t_gh_state["model"], DEFAULT_GEMINI_HIGH_MODEL)
+                # Invalid explicit effort override must still fail validation
+                with self.assertRaises(ValidationError):
+                    run_agy_task(self.store, "run-disp", "t-wb", prompt_file, effort="bogus")
+                with self.assertRaises(ValidationError):
+                    run_agy_task(self.store, "run-disp", "t-wb", prompt_file, effort="")
 
-            # CLI override on legacy task promotes stored profile to gemini4_xhigh, then rejects cross-profile resume
-            rc_ovr, run_ovr = run_agy_task(
-                self.store,
-                "run-disp",
-                "t-legacy",
-                prompt_file,
-                worker_profile="gemini4_xhigh",
-            )
-            self.assertEqual(rc_ovr, 0)
-            t_leg_state = next(t for t in run_ovr["tasks"] if t["id"] == "t-legacy")
-            self.assertEqual(t_leg_state["worker_profile"], "gemini4_xhigh")
-            self.assertEqual(t_leg_state["backend"], "gemini")
-            self.assertEqual(t_leg_state["model"], DEFAULT_GEMINI_XHIGH_MODEL)
-            with self.assertRaises(ValidationError):
-                run_agy_task(
+                # Resuming t-wb with mismatched profile rejects
+                with self.assertRaises(ValidationError):
+                    run_agy_task(
+                        self.store,
+                        "run-disp",
+                        "t-wb",
+                        prompt_file,
+                        conversation_id="conv-wb-42",
+                        worker_profile="gemini4_high",
+                    )
+
+                # End-to-end Gemini High dispatch: passes --model gemini-4-hydrogen-high, effort=high, never checks WorkBuddy health
+                rc_gh, run_gh = run_agy_task(self.store, "run-disp", "t-gemini-hi", prompt_file)
+                self.assertEqual(rc_gh, 0)
+                self.assertEqual(mock_health.call_count, 2)
+                gh_argv = json.loads(gh_capture.read_text(encoding="utf-8"))["argv"]
+                self.assertEqual(gh_argv[gh_argv.index("--model") + 1], DEFAULT_GEMINI_HIGH_MODEL)
+                self.assertEqual(gh_argv[gh_argv.index("--effort") + 1], "high")
+                t_gh_state = next(t for t in run_gh["tasks"] if t["id"] == "t-gemini-hi")
+                self.assertEqual(t_gh_state["backend"], "gemini")
+                self.assertEqual(t_gh_state["model"], DEFAULT_GEMINI_HIGH_MODEL)
+
+                # CLI override on legacy task promotes stored profile to gemini4_xhigh, then rejects cross-profile resume
+                rc_ovr, run_ovr = run_agy_task(
                     self.store,
                     "run-disp",
                     "t-legacy",
                     prompt_file,
-                    conversation_id="conv-gh-99",
-                    worker_profile="legacy",
+                    worker_profile="gemini4_xhigh",
                 )
+                self.assertEqual(rc_ovr, 0)
+                self.assertEqual(mock_health.call_count, 2)
+                t_leg_state = next(t for t in run_ovr["tasks"] if t["id"] == "t-legacy")
+                self.assertEqual(t_leg_state["worker_profile"], "gemini4_xhigh")
+                self.assertEqual(t_leg_state["backend"], "gemini")
+                self.assertEqual(t_leg_state["model"], DEFAULT_GEMINI_XHIGH_MODEL)
+                with self.assertRaises(ValidationError):
+                    run_agy_task(
+                        self.store,
+                        "run-disp",
+                        "t-legacy",
+                        prompt_file,
+                        conversation_id="conv-gh-99",
+                        worker_profile="legacy",
+                    )
 
         # Verify events, status text, and checkpoints expose profile/backend/model cleanly without stringifying None effort
         events = self.store.read_events("run-disp")
@@ -3041,6 +3071,727 @@ class RoutingPolicyAndAutoRouteTests(unittest.TestCase):
             4096,
         )
         self.assertNotIn("SUPER_SECRET_SIG_PASSWORD", json.dumps(task["routing_signals"]))
+
+
+class _FakeHttpResponse:
+    """In-memory mock HTTP response for urllib.request.urlopen tests."""
+
+    def __init__(self, status: int, body: bytes) -> None:
+        self.status = status
+        self._body = body
+
+    def getcode(self) -> int:
+        return self.status
+
+    def read(self, limit: int = -1) -> bytes:
+        if limit is not None and limit >= 0:
+            return self._body[:limit]
+        return self._body
+
+    def __enter__(self) -> "_FakeHttpResponse":
+        return self
+
+    def __exit__(self, *_args: Any) -> bool:
+        return False
+
+
+class WorkerHealthAndFallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.runtime_dir = Path(self.tmp.name) / ".orchestrator"
+        self.store = StateStore(runtime_dir=self.runtime_dir)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    @contextmanager
+    def _env_overrides(self, updates: Dict[str, str | None]) -> Any:
+        keys = (
+            "MOVIEPILOT_AGY",
+            "MOVIEPILOT_AGY_WORKBUDDY",
+            "MOVIEPILOT_AGY_GEMINI",
+            "MOVIEPILOT_GEMINI_HIGH_MODEL",
+            "MOVIEPILOT_GEMINI_XHIGH_MODEL",
+            "MOVIEPILOT_WORKBUDDY_HEALTH_URL",
+            "MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT",
+        )
+        saved = {k: os.environ.get(k) for k in set(keys) | set(updates.keys())}
+        try:
+            for k, v in updates.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            yield
+        finally:
+            for k, orig in saved.items():
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
+
+    def _make_mock_worker(
+        self,
+        name: str,
+        capture_path: Path,
+        init_model: str | None = None,
+        conv_id: str = "conv-mock-1",
+    ) -> Path:
+        script = Path(self.tmp.name) / name
+        init_payload: Dict[str, Any] = {
+            "event": "init",
+            "conversation_id": conv_id,
+            "session_id": "sess-1",
+        }
+        if init_model is not None:
+            init_payload["init"] = {"model": init_model}
+        script.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+Path({repr(str(capture_path))}).write_text(json.dumps({{"argv": sys.argv[1:]}}), encoding="utf-8")
+print(json.dumps({repr(init_payload)}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"status": "success", "duration_seconds": 0.1}}}}), flush=True)
+""",
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        return script
+
+    def _init_health_plan(self, tasks: List[Dict[str, Any]], run_id: str) -> Path:
+        plan_file = Path(self.tmp.name) / f"{run_id}_plan.json"
+        plan_file.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+        self.store.init_run("Health Preflight Test", plan_path=plan_file, run_id=run_id)
+        prompt_file = Path(self.tmp.name) / f"{run_id}_prompt.txt"
+        prompt_file.write_text("Perform bounded task", encoding="utf-8")
+        return prompt_file
+
+    def test_url_validation_and_timeout_validation(self) -> None:
+        with self._env_overrides(
+            {
+                "MOVIEPILOT_WORKBUDDY_HEALTH_URL": None,
+                "MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT": None,
+            }
+        ):
+            self.assertEqual(resolve_health_url(), DEFAULT_WORKBUDDY_HEALTH_URL)
+            self.assertEqual(resolve_health_timeout(), DEFAULT_WORKBUDDY_HEALTH_TIMEOUT)
+
+        self.assertEqual(
+            validate_health_url("https://bridge.internal:8443/health?view=compact"),
+            "https://bridge.internal:8443/health?view=compact",
+        )
+        for bad_url in (
+            "",
+            "   ",
+            "ftp://192.168.50.81:8799/health",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://user:pass@192.168.50.81:8799/health",
+            "http://bridge-key@192.168.50.81:8799/health",
+            "http://192.168.50.81:8799/health#frag",
+            "http:///health",
+            "/health",
+            "http://192.168.50.81:8799/health\nX-Injected: 1",
+        ):
+            with self.assertRaises(ValidationError, msg=f"URL should be rejected: {bad_url!r}"):
+                validate_health_url(bad_url)
+
+        # Clamping within 0.5..30 and rejecting invalid values
+        self.assertEqual(resolve_health_timeout(0.1), MIN_HEALTH_TIMEOUT_SECONDS)
+        self.assertEqual(resolve_health_timeout("0.25"), MIN_HEALTH_TIMEOUT_SECONDS)
+        self.assertEqual(resolve_health_timeout(5), 5.0)
+        self.assertEqual(resolve_health_timeout("12.5"), 12.5)
+        self.assertEqual(resolve_health_timeout(99), MAX_HEALTH_TIMEOUT_SECONDS)
+        self.assertEqual(resolve_health_timeout("120"), MAX_HEALTH_TIMEOUT_SECONDS)
+
+        with self._env_overrides({"MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT": "0.1"}):
+            self.assertEqual(resolve_health_timeout(), 0.5)
+        with self._env_overrides({"MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT": "45"}):
+            self.assertEqual(resolve_health_timeout(), 30.0)
+
+        for bad_timeout in ("abc", "", "nan", "inf", "-inf", 0, -2, True):
+            with self.assertRaises(
+                ValidationError, msg=f"Timeout should be rejected: {bad_timeout!r}"
+            ):
+                resolve_health_timeout(bad_timeout)  # type: ignore[arg-type]
+
+    def test_healthy_json_and_request_headers_safety(self) -> None:
+        captured: Dict[str, Any] = {}
+
+        def fake_urlopen(req: urllib.request.Request, timeout: float = 0) -> _FakeHttpResponse:
+            captured["method"] = req.get_method()
+            captured["url"] = req.full_url
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            captured["timeout"] = timeout
+            return _FakeHttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "model": "deepseek-v4.1-flash",
+                        "allowlist": ["deepseek-v4.1-flash"],
+                        "secret_body_field": "SHOULD_NOT_APPEAR_IN_RESULT",
+                    }
+                ).encode("utf-8"),
+            )
+
+        with self._env_overrides(
+            {
+                "MOVIEPILOT_WORKBUDDY_HEALTH_URL": "http://127.0.0.1:8799/health",
+                "MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT": "2.5",
+            }
+        ):
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                res = check_workbuddy_health()
+
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.category, "ok")
+        self.assertEqual(res.model, "deepseek-v4.1-flash")
+        self.assertEqual(res.allowlist_count, 1)
+        self.assertEqual(captured["method"], "GET")
+        self.assertEqual(captured["url"], "http://127.0.0.1:8799/health")
+        self.assertEqual(captured["headers"], {"accept": "application/json"})
+        self.assertEqual(captured["timeout"], 2.5)
+        self.assertNotIn("authorization", captured["headers"])
+        self.assertNotIn("cookie", captured["headers"])
+        self.assertNotIn("SHOULD_NOT_APPEAR_IN_RESULT", res.to_json())
+
+    def test_unhealthy_http_malformed_ok_false_and_timeout_network_errors(self) -> None:
+        secret_body = "RAW_RESPONSE_BODY_SECRET_TOKEN_XYZ"
+
+        # 1. HTTP error
+        http_err = urllib.error.HTTPError(
+            url="http://127.0.0.1:8799/health",
+            code=503,
+            msg="Service Unavailable",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(secret_body.encode("utf-8")),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=http_err):
+            res_http = check_workbuddy_health()
+        self.assertFalse(res_http.ok)
+        self.assertEqual(res_http.category, "http_error")
+        self.assertEqual(res_http.status_code, 503)
+        self.assertNotIn(secret_body, res_http.to_json())
+
+        # 2. Malformed JSON (invalid syntax & non-object)
+        for bad_bytes in (
+            f"{{not-json {secret_body}".encode("utf-8"),
+            b'["not", "an", "object"]',
+        ):
+            with mock.patch(
+                "urllib.request.urlopen",
+                return_value=_FakeHttpResponse(200, bad_bytes),
+            ):
+                res_bad = check_workbuddy_health()
+            self.assertFalse(res_bad.ok)
+            self.assertEqual(res_bad.category, "malformed_json")
+            self.assertEqual(res_bad.status_code, 200)
+            self.assertNotIn(secret_body, res_bad.to_json())
+
+        # 3. ok=false
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=_FakeHttpResponse(
+                200,
+                json.dumps(
+                    {
+                        "ok": False,
+                        "model": "deepseek-v4.1-flash",
+                        "allowlist_count": 0,
+                        "error_detail": secret_body,
+                    }
+                ).encode("utf-8"),
+            ),
+        ):
+            res_false = check_workbuddy_health()
+        self.assertFalse(res_false.ok)
+        self.assertEqual(res_false.category, "unhealthy_status")
+        self.assertEqual(res_false.status_code, 200)
+        self.assertEqual(res_false.model, "deepseek-v4.1-flash")
+        self.assertEqual(res_false.allowlist_count, 0)
+        self.assertNotIn(secret_body, res_false.to_json())
+
+        # 4. Timeout error (direct TimeoutError & URLError wrapping TimeoutError)
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            res_to = check_workbuddy_health()
+        self.assertFalse(res_to.ok)
+        self.assertEqual(res_to.category, "timeout")
+
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=urllib.error.URLError(TimeoutError("timed out")),
+        ):
+            res_url_to = check_workbuddy_health()
+        self.assertFalse(res_url_to.ok)
+        self.assertEqual(res_url_to.category, "timeout")
+
+        # 5. Network error
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")),
+        ):
+            res_net = check_workbuddy_health()
+        self.assertFalse(res_net.ok)
+        self.assertEqual(res_net.category, "network_error")
+
+        # Non-workbuddy profile rejected on check_worker_health
+        with self.assertRaises(ValidationError):
+            check_worker_health("gemini4_high")
+
+    def test_health_cli_command_success_failure_without_run_or_task(self) -> None:
+        # Must work even when runtime_dir does not exist and must not create state files
+        missing_runtime = Path(self.tmp.name) / "unused_runtime"
+
+        ok_res = WorkerHealthResult(
+            worker_profile="workbuddy_flash",
+            ok=True,
+            category="ok",
+            message="WorkBuddy bridge healthy",
+            status_code=200,
+            model="deepseek-v4.1-flash",
+            allowlist_count=1,
+        )
+        out_ok = io.StringIO()
+        with mock.patch("tools.orchestrator.orchestrator.check_worker_health", return_value=ok_res):
+            with redirect_stdout(out_ok):
+                rc_ok = cli.main(
+                    [
+                        "--runtime-dir",
+                        str(missing_runtime),
+                        "health",
+                        "--worker-profile",
+                        "workbuddy_flash",
+                    ]
+                )
+        self.assertEqual(rc_ok, 0)
+        parsed_ok = json.loads(out_ok.getvalue())
+        self.assertTrue(parsed_ok["ok"])
+        self.assertEqual(parsed_ok["status_code"], 200)
+        self.assertEqual(parsed_ok["model"], "deepseek-v4.1-flash")
+        self.assertEqual(parsed_ok["allowlist_count"], 1)
+        self.assertFalse(missing_runtime.exists())
+
+        fail_res = WorkerHealthResult(
+            worker_profile="workbuddy_flash",
+            ok=False,
+            category="network_error",
+            message="WorkBuddy health check network error: Connection refused",
+        )
+        out_fail = io.StringIO()
+        with mock.patch("tools.orchestrator.orchestrator.check_worker_health", return_value=fail_res):
+            with redirect_stdout(out_fail):
+                rc_fail = cli.main(["health"])
+        self.assertEqual(rc_fail, 1)
+        parsed_fail = json.loads(out_fail.getvalue())
+        self.assertFalse(parsed_fail["ok"])
+        self.assertEqual(parsed_fail["category"], "network_error")
+
+    def test_workbuddy_unhealthy_fails_closed_by_default_without_launching_binary(self) -> None:
+        wb_capture = Path(self.tmp.name) / "wb_should_not_run.json"
+        wb_mock = self._make_mock_worker("wb_fail_closed.py", wb_capture)
+        prompt_file = self._init_health_plan(
+            [
+                {
+                    "id": "t-wb",
+                    "title": "Bounded WorkBuddy task",
+                    "depends_on": [],
+                    "agent": "agy",
+                    "write_scope": ["docs/a.md"],
+                    "gates": [],
+                    "status": "queued",
+                    "worker_profile": "workbuddy_flash",
+                    "fallback_profile": "gemini4_high",
+                }
+            ],
+            run_id="run-wb-fail-closed",
+        )
+
+        unhealthy = WorkerHealthResult(
+            worker_profile="workbuddy_flash",
+            ok=False,
+            category="timeout",
+            message="WorkBuddy health check timed out after 3.0s",
+        )
+        with self._env_overrides({"MOVIEPILOT_AGY_WORKBUDDY": str(wb_mock)}):
+            with mock.patch(
+                "tools.orchestrator.worker_health.check_workbuddy_health",
+                return_value=unhealthy,
+            ) as mock_health:
+                rc, run_obj = run_agy_task(
+                    self.store,
+                    "run-wb-fail-closed",
+                    "t-wb",
+                    prompt_file,
+                )
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(mock_health.call_count, 1)
+        self.assertFalse(wb_capture.exists(), "Worker binary must not launch on failed health check")
+        self.assertEqual(run_obj["status"], "failed")
+        task = next(t for t in run_obj["tasks"] if t["id"] == "t-wb")
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["worker_profile"], "workbuddy_flash")
+
+        events = self.store.read_events("run-wb-fail-closed")
+        fail_ev = next(e for e in events if e["task_id"] == "t-wb" and e["status"] == "failed")
+        self.assertEqual(fail_ev["details"]["health_category"], "timeout")
+        self.assertIn("timeout", fail_ev["message"])
+
+    def test_workbuddy_fallback_launches_gemini_once_and_records_metadata(self) -> None:
+        for target_profile, expected_model, expected_effort in (
+            ("gemini4_high", DEFAULT_GEMINI_HIGH_MODEL, "high"),
+            ("gemini4_xhigh", DEFAULT_GEMINI_XHIGH_MODEL, "xhigh"),
+        ):
+            run_id = f"run-fb-{target_profile}"
+            wb_capture = Path(self.tmp.name) / f"wb_{target_profile}.json"
+            wb_mock = self._make_mock_worker(f"wb_{target_profile}.py", wb_capture)
+            gem_capture = Path(self.tmp.name) / f"gem_{target_profile}.json"
+            gem_mock = self._make_mock_worker(
+                f"gem_{target_profile}.py",
+                gem_capture,
+                init_model=expected_model,
+                conv_id=f"conv-{target_profile}",
+            )
+            prompt_file = self._init_health_plan(
+                [
+                    {
+                        "id": "t-wb",
+                        "title": "Fallback eligible task",
+                        "depends_on": [],
+                        "agent": "agy",
+                        "write_scope": ["docs/a.md"],
+                        "gates": [],
+                        "status": "queued",
+                        "worker_profile": "workbuddy_flash",
+                        "fallback_profile": target_profile,
+                    }
+                ],
+                run_id=run_id,
+            )
+            unhealthy = WorkerHealthResult(
+                worker_profile="workbuddy_flash",
+                ok=False,
+                category="http_error",
+                status_code=503,
+                message="WorkBuddy health endpoint returned HTTP 503",
+            )
+            with self._env_overrides(
+                {
+                    "MOVIEPILOT_AGY_WORKBUDDY": str(wb_mock),
+                    "MOVIEPILOT_AGY_GEMINI": str(gem_mock),
+                    "MOVIEPILOT_GEMINI_HIGH_MODEL": None,
+                    "MOVIEPILOT_GEMINI_XHIGH_MODEL": None,
+                }
+            ):
+                with mock.patch(
+                    "tools.orchestrator.worker_health.check_workbuddy_health",
+                    return_value=unhealthy,
+                ) as mock_health:
+                    with redirect_stdout(io.StringIO()):
+                        rc = cli.main(
+                            [
+                                "--runtime-dir",
+                                str(self.runtime_dir),
+                                "run-agy",
+                                "--run-id",
+                                run_id,
+                                "--task-id",
+                                "t-wb",
+                                "--prompt-file",
+                                str(prompt_file),
+                                "--fallback-on-health-failure",
+                            ]
+                        )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_health.call_count, 1)
+            self.assertFalse(wb_capture.exists())
+            self.assertTrue(gem_capture.exists())
+            gem_argv = json.loads(gem_capture.read_text(encoding="utf-8"))["argv"]
+            self.assertEqual(gem_argv[gem_argv.index("--model") + 1], expected_model)
+            self.assertEqual(gem_argv[gem_argv.index("--effort") + 1], expected_effort)
+
+            run_obj = self.store.get_run(run_id)
+            assert run_obj is not None
+            task = next(t for t in run_obj["tasks"] if t["id"] == "t-wb")
+            self.assertEqual(task["status"], "passed")
+            self.assertEqual(task["worker_profile"], target_profile)
+            self.assertEqual(task["fallback_from"], "workbuddy_flash")
+            self.assertEqual(task["health_failure_category"], "http_error")
+            self.assertEqual(task["backend"], "gemini")
+            self.assertEqual(task["model"], expected_model)
+
+            events = self.store.read_events(run_id)
+            fb_ev = next(e for e in events if e["step"] == "Health fallback")
+            self.assertEqual(fb_ev["details"]["fallback_from"], "workbuddy_flash")
+            self.assertEqual(fb_ev["details"]["health_category"], "http_error")
+            self.assertEqual(fb_ev["details"]["backend"], "gemini")
+            self.assertEqual(fb_ev["details"]["model"], expected_model)
+            self.assertEqual(fb_ev["details"]["worker_profile"], target_profile)
+
+            launch_ev = next(e for e in events if e["step"] == "Launch agy")
+            self.assertEqual(launch_ev["details"]["fallback_from"], "workbuddy_flash")
+            self.assertEqual(launch_ev["details"]["health_category"], "http_error")
+            self.assertEqual(launch_ev["details"]["worker_profile"], target_profile)
+            self.assertEqual(launch_ev["details"]["backend"], "gemini")
+            self.assertEqual(launch_ev["details"]["model"], expected_model)
+
+    def test_no_fallback_without_task_fallback_profile(self) -> None:
+        wb_capture = Path(self.tmp.name) / "wb_no_fb.json"
+        wb_mock = self._make_mock_worker("wb_no_fb.py", wb_capture)
+        prompt_file = self._init_health_plan(
+            [
+                {
+                    "id": "t-wb",
+                    "title": "No fallback configured",
+                    "depends_on": [],
+                    "agent": "agy",
+                    "write_scope": ["docs/a.md"],
+                    "gates": [],
+                    "status": "queued",
+                    "worker_profile": "workbuddy_flash",
+                }
+            ],
+            run_id="run-no-fb-profile",
+        )
+        unhealthy = WorkerHealthResult(
+            worker_profile="workbuddy_flash",
+            ok=False,
+            category="network_error",
+            message="Connection refused",
+        )
+        with self._env_overrides({"MOVIEPILOT_AGY_WORKBUDDY": str(wb_mock)}):
+            with mock.patch(
+                "tools.orchestrator.worker_health.check_workbuddy_health",
+                return_value=unhealthy,
+            ):
+                rc, run_obj = run_agy_task(
+                    self.store,
+                    "run-no-fb-profile",
+                    "t-wb",
+                    prompt_file,
+                    fallback_on_health_failure=True,
+                )
+
+        self.assertEqual(rc, 1)
+        self.assertFalse(wb_capture.exists())
+        task = next(t for t in run_obj["tasks"] if t["id"] == "t-wb")
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["worker_profile"], "workbuddy_flash")
+        events = self.store.read_events("run-no-fb-profile")
+        fail_ev = next(e for e in events if e["status"] == "failed")
+        self.assertEqual(fail_ev["details"]["fallback_blocked_reason"], "no_fallback_profile")
+
+    def test_forbidden_fallback_to_workbuddy_or_downgrade_rejected(self) -> None:
+        # Direct one-way safety validation checks
+        with self.assertRaises(ValidationError):
+            self.store.validate_health_fallback("workbuddy_flash", "workbuddy_flash")
+        with self.assertRaises(ValidationError):
+            self.store.validate_health_fallback("workbuddy_flash", "legacy")
+        with self.assertRaises(ValidationError):
+            self.store.validate_health_fallback("gemini4_high", "workbuddy_flash")
+        with self.assertRaises(ValidationError):
+            self.store.validate_health_fallback("gemini4_xhigh", "gemini4_high")
+        with self.assertRaises(ValidationError):
+            self.store.validate_health_fallback("gemini4_high", "legacy")
+        with self.assertRaises(ValidationError):
+            self.store.validate_health_fallback(
+                "workbuddy_flash", "gemini4_high", conversation_id="conv-1"
+            )
+
+        # Runtime check: workbuddy_flash with forbidden fallback_profile="legacy" must fail closed even with flag
+        wb_capture = Path(self.tmp.name) / "wb_forbid.json"
+        wb_mock = self._make_mock_worker("wb_forbid.py", wb_capture)
+        leg_capture = Path(self.tmp.name) / "leg_forbid.json"
+        leg_mock = self._make_mock_worker("leg_forbid.py", leg_capture)
+        prompt_file = self._init_health_plan(
+            [
+                {
+                    "id": "t-wb",
+                    "title": "Forbidden legacy fallback",
+                    "depends_on": [],
+                    "agent": "agy",
+                    "write_scope": ["docs/a.md"],
+                    "gates": [],
+                    "status": "queued",
+                    "worker_profile": "workbuddy_flash",
+                    "fallback_profile": "legacy",
+                }
+            ],
+            run_id="run-forbid-fb",
+        )
+        unhealthy = WorkerHealthResult(
+            worker_profile="workbuddy_flash",
+            ok=False,
+            category="unhealthy_status",
+            status_code=200,
+            message="WorkBuddy health endpoint did not report ok=true",
+        )
+        with self._env_overrides(
+            {
+                "MOVIEPILOT_AGY_WORKBUDDY": str(wb_mock),
+                "MOVIEPILOT_AGY": str(leg_mock),
+            }
+        ):
+            with mock.patch(
+                "tools.orchestrator.worker_health.check_workbuddy_health",
+                return_value=unhealthy,
+            ):
+                rc, run_obj = run_agy_task(
+                    self.store,
+                    "run-forbid-fb",
+                    "t-wb",
+                    prompt_file,
+                    fallback_on_health_failure=True,
+                )
+
+        self.assertEqual(rc, 1)
+        self.assertFalse(wb_capture.exists())
+        self.assertFalse(leg_capture.exists())
+        task = next(t for t in run_obj["tasks"] if t["id"] == "t-wb")
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["worker_profile"], "workbuddy_flash")
+
+    def test_no_fallback_during_conversation_resume(self) -> None:
+        wb_capture = Path(self.tmp.name) / "wb_resume.json"
+        wb_mock = self._make_mock_worker("wb_resume.py", wb_capture)
+        gem_capture = Path(self.tmp.name) / "gem_resume.json"
+        gem_mock = self._make_mock_worker("gem_resume.py", gem_capture)
+        prompt_file = self._init_health_plan(
+            [
+                {
+                    "id": "t-wb",
+                    "title": "WorkBuddy resume task",
+                    "depends_on": [],
+                    "agent": "agy",
+                    "write_scope": ["docs/a.md"],
+                    "gates": [],
+                    "status": "queued",
+                    "worker_profile": "workbuddy_flash",
+                    "fallback_profile": "gemini4_high",
+                }
+            ],
+            run_id="run-no-fb-resume",
+        )
+        unhealthy = WorkerHealthResult(
+            worker_profile="workbuddy_flash",
+            ok=False,
+            category="timeout",
+            message="Timed out",
+        )
+        with self._env_overrides(
+            {
+                "MOVIEPILOT_AGY_WORKBUDDY": str(wb_mock),
+                "MOVIEPILOT_AGY_GEMINI": str(gem_mock),
+            }
+        ):
+            with mock.patch(
+                "tools.orchestrator.worker_health.check_workbuddy_health",
+                return_value=unhealthy,
+            ):
+                rc, run_obj = run_agy_task(
+                    self.store,
+                    "run-no-fb-resume",
+                    "t-wb",
+                    prompt_file,
+                    conversation_id="conv-wb-existing",
+                    fallback_on_health_failure=True,
+                )
+
+        self.assertEqual(rc, 1)
+        self.assertFalse(wb_capture.exists())
+        self.assertFalse(gem_capture.exists())
+        task = next(t for t in run_obj["tasks"] if t["id"] == "t-wb")
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["worker_profile"], "workbuddy_flash")
+        events = self.store.read_events("run-no-fb-resume")
+        fail_ev = next(e for e in events if e["status"] == "failed")
+        self.assertEqual(fail_ev["details"]["fallback_blocked_reason"], "conversation_resume_forbidden")
+
+    def test_healthy_workbuddy_proceeds_and_gemini_never_checks_workbuddy_health(self) -> None:
+        wb_capture = Path(self.tmp.name) / "wb_ok.json"
+        wb_mock = self._make_mock_worker("wb_ok.py", wb_capture, conv_id="conv-wb-ok")
+        gem_capture = Path(self.tmp.name) / "gem_ok.json"
+        gem_mock = self._make_mock_worker(
+            "gem_ok.py",
+            gem_capture,
+            init_model=DEFAULT_GEMINI_HIGH_MODEL,
+            conv_id="conv-gem-ok",
+        )
+        prompt_file = self._init_health_plan(
+            [
+                {
+                    "id": "t-wb",
+                    "title": "Healthy WorkBuddy task",
+                    "depends_on": [],
+                    "agent": "agy",
+                    "write_scope": ["docs/a.md"],
+                    "gates": [],
+                    "status": "queued",
+                    "worker_profile": "workbuddy_flash",
+                    "fallback_profile": "gemini4_high",
+                },
+                {
+                    "id": "t-gem",
+                    "title": "Gemini High task",
+                    "depends_on": [],
+                    "agent": "agy",
+                    "write_scope": ["ios/App.swift"],
+                    "gates": [],
+                    "status": "queued",
+                    "worker_profile": "gemini4_high",
+                    "fallback_profile": "workbuddy_flash",
+                },
+            ],
+            run_id="run-healthy-and-gem",
+        )
+        healthy = WorkerHealthResult(
+            worker_profile="workbuddy_flash",
+            ok=True,
+            category="ok",
+            status_code=200,
+            model="deepseek-v4.1-flash",
+            allowlist_count=1,
+            message="WorkBuddy bridge healthy",
+        )
+        with self._env_overrides(
+            {
+                "MOVIEPILOT_AGY_WORKBUDDY": str(wb_mock),
+                "MOVIEPILOT_AGY_GEMINI": str(gem_mock),
+                "MOVIEPILOT_GEMINI_HIGH_MODEL": None,
+            }
+        ):
+            with mock.patch(
+                "tools.orchestrator.worker_health.check_workbuddy_health",
+                return_value=healthy,
+            ) as mock_health:
+                rc_wb, run_wb = run_agy_task(self.store, "run-healthy-and-gem", "t-wb", prompt_file)
+                self.assertEqual(rc_wb, 0)
+                self.assertEqual(mock_health.call_count, 1)
+                self.assertTrue(wb_capture.exists())
+                wb_task = next(t for t in run_wb["tasks"] if t["id"] == "t-wb")
+                self.assertEqual(wb_task["worker_profile"], "workbuddy_flash")
+                self.assertEqual(wb_task["backend"], "workbuddy")
+
+            # Gemini must never call check_workbuddy_health (nor downgrade even if fallback_profile=workbuddy_flash)
+            with mock.patch(
+                "tools.orchestrator.worker_health.check_workbuddy_health",
+                side_effect=AssertionError("Gemini must never run WorkBuddy health check"),
+            ):
+                rc_gem, run_gem = run_agy_task(
+                    self.store,
+                    "run-healthy-and-gem",
+                    "t-gem",
+                    prompt_file,
+                    fallback_on_health_failure=True,
+                )
+            self.assertEqual(rc_gem, 0)
+            self.assertTrue(gem_capture.exists())
+            gem_task = next(t for t in run_gem["tasks"] if t["id"] == "t-gem")
+            self.assertEqual(gem_task["worker_profile"], "gemini4_high")
+            self.assertEqual(gem_task["backend"], "gemini")
 
 
 if __name__ == "__main__":

@@ -39,6 +39,8 @@ Notes:
 | `MOVIEPILOT_AGY_GEMINI` | `agy-gemini` binary used by both Gemini profiles | `~/.local/bin/agy-gemini` |
 | `MOVIEPILOT_GEMINI_HIGH_MODEL` | Model passed by `gemini4_high` | `gemini-4-hydrogen-high` |
 | `MOVIEPILOT_GEMINI_XHIGH_MODEL` | Model passed by `gemini4_xhigh` | `gemini-4-hydrogen-xhigh` |
+| `MOVIEPILOT_WORKBUDDY_HEALTH_URL` | WorkBuddy bridge health check URL (`http`/`https` only, no userinfo/fragments) | `http://192.168.50.81:8799/health` |
+| `MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT` | WorkBuddy health check timeout in seconds (validated and clamped to `0.5..30`) | `3` |
 
 Paths are `~`-expanded and read at dispatch time. `MOVIEPILOT_ORCHESTRATOR_DIR`
 separately relocates the `.orchestrator/` runtime directory. Keep all of these
@@ -64,8 +66,52 @@ Guard rails enforced before launch:
   profile is rejected with a `ValidationError`. An explicit flag may still
   override a task that left `worker_profile` at the `legacy` default.
 - `fallback_profile` is plan metadata and must name a valid profile different
-  from the task's own `worker_profile`; it is not applied automatically, it
-  tells the supervisor where to re-route after a failure.
+  from the task's own `worker_profile`; health failures are **not** silently
+  downgraded or rerouted by default.
+
+## WorkBuddy health preflight and controlled one-way fallback
+
+### Read-only `health` command
+
+Use the `health` subcommand to check the WorkBuddy bridge without requiring an
+initialized run or task:
+
+```bash
+python3 tools/orchestrator/orchestrator.py health --worker-profile workbuddy_flash
+```
+
+- Sends a bounded HTTP `GET` request with `Accept: application/json` to
+  `MOVIEPILOT_WORKBUDDY_HEALTH_URL` using `MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT`
+  (default `3` seconds, clamped to `0.5..30`).
+- Rejects non-`http`/`https` URLs, embedded userinfo credentials, fragments, and
+  missing hosts; never attaches credentials, cookies, or bridge keys.
+- Requires an HTTP `2xx` JSON object with `"ok": true`. Prints compact JSON
+  with safe metadata (`ok`, `status_code`, `category`, `model` if present,
+  `allowlist_count` if present) and never logs arbitrary response bodies. Exits
+  nonzero when unhealthy or invalid.
+
+### Preflight and `--fallback-on-health-failure`
+
+- `run-agy` runs the WorkBuddy health preflight **only** when the resolved
+  profile is `workbuddy_flash` (`gemini4_high`, `gemini4_xhigh`, and `legacy`
+  never perform a WorkBuddy health check).
+- **Default behavior (fail closed)**: without `--fallback-on-health-failure`, an
+  unhealthy WorkBuddy bridge aborts before launching any worker binary and
+  records a failed task event with a safe failure category and message. Health
+  failures are never silently downgraded.
+- **Opt-in fallback (`--fallback-on-health-failure`)**:
+  - Allowed **only** when `task.fallback_profile` is configured on the task.
+  - **One-way safety rule**: fallback is strictly one-way from
+    `workbuddy_flash` to `gemini4_high` or `gemini4_xhigh`. Never falls back to
+    `workbuddy_flash`, never falls back to `legacy`, and never downgrades a
+    Gemini profile.
+  - **Forbidden on resume**: never falls back when `--conversation` is
+    present; cross-profile conversation resume remains forbidden.
+  - **Single pre-launch attempt**: fallback occurs at most once before launch
+    (no retry loops), safely updates the task's active `worker_profile`,
+    `backend`, `model`, `fallback_from=workbuddy_flash`, and
+    `health_failure_category`, and records both the fallback warning and launch
+    events.
 
 ## Conversation resume is profile-bound
 

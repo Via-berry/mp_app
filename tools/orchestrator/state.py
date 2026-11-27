@@ -23,6 +23,8 @@ MAX_EVENT_DETAILS_BYTES = 8192
 
 DEFAULT_WORKER_PROFILE = "legacy"
 VALID_WORKER_PROFILES = ("legacy", "workbuddy_flash", "gemini4_high", "gemini4_xhigh")
+WORKBUDDY_WORKER_PROFILE = "workbuddy_flash"
+ALLOWED_HEALTH_FALLBACK_PROFILES = ("gemini4_high", "gemini4_xhigh")
 MAX_RISK_FLAG_LEN = 64
 MAX_RISK_FLAGS_COUNT = 32
 MAX_ROUTE_REASON_LEN = 240
@@ -1043,6 +1045,145 @@ class StateStore:
             )
         return resolved
 
+    @staticmethod
+    def validate_health_fallback(
+        from_profile: str,
+        to_profile: Optional[str],
+        conversation_id: Optional[str] = None,
+    ) -> str:
+        """Enforce one-way health fallback: only workbuddy_flash -> gemini4_high|gemini4_xhigh, never on resume."""
+        if conversation_id is not None and str(conversation_id).strip():
+            raise ValidationError(
+                "Cannot fall back across worker profiles while resuming a conversation."
+            )
+        if from_profile != WORKBUDDY_WORKER_PROFILE:
+            raise ValidationError(
+                f"Health fallback is only allowed from '{WORKBUDDY_WORKER_PROFILE}', not '{from_profile}'."
+            )
+        if not isinstance(to_profile, str) or to_profile.strip() not in ALLOWED_HEALTH_FALLBACK_PROFILES:
+            raise ValidationError(
+                f"Forbidden health fallback target '{to_profile}'. "
+                f"Allowed targets from '{WORKBUDDY_WORKER_PROFILE}': {', '.join(ALLOWED_HEALTH_FALLBACK_PROFILES)}."
+            )
+        return to_profile.strip()
+
+    def get_task_fallback_profile(self, run_id: str, task_id: str) -> Optional[str]:
+        """Return the configured fallback_profile for a planned task (or None)."""
+        with self._locked(exclusive=False):
+            state = self._read_state_unlocked()
+            runs = state.get("runs", {})
+            if run_id not in runs:
+                raise ValidationError(f"Unknown run_id '{run_id}'. Run 'init' first.")
+            tasks = runs[run_id].get("tasks", [])
+            target = next((t for t in tasks if t.get("id") == task_id), None)
+            if target is None:
+                raise ValidationError(
+                    f"Unknown task_id '{task_id}' in run '{run_id}'. Target task must exist in the plan."
+                )
+            raw_fallback = target.get("fallback_profile")
+            if isinstance(raw_fallback, str) and raw_fallback.strip():
+                return raw_fallback.strip()
+            return None
+
+    def apply_health_fallback(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        from_profile: str,
+        to_profile: str,
+        health_category: str,
+        health_message: str,
+        backend: str,
+        model: Optional[str] = None,
+        health_status_code: Optional[int] = None,
+        conversation_id: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Safely transition a task's active profile on WorkBuddy health failure and record a warning event."""
+        resolved_target = self.validate_health_fallback(
+            from_profile=from_profile,
+            to_profile=to_profile,
+            conversation_id=conversation_id,
+        )
+        safe_category = redact_text(str(health_category or "unknown").strip(), max_len=64) or "unknown"
+        safe_msg = redact_text(str(health_message or "").strip(), max_len=240)
+        safe_backend = redact_text(str(backend).strip(), max_len=64)
+        safe_model = redact_text(str(model).strip(), max_len=120) if model else None
+        if safe_model == REDACTED:
+            safe_model = None
+
+        with self._locked(exclusive=True):
+            state = self._read_state_unlocked()
+            runs = state.get("runs", {})
+            if run_id not in runs:
+                raise ValidationError(f"Unknown run_id '{run_id}'. Run 'init' first.")
+            run_obj = runs[run_id]
+            tasks: List[Dict[str, Any]] = run_obj.get("tasks", [])
+            target_task = next((t for t in tasks if t.get("id") == task_id), None)
+            if target_task is None:
+                raise ValidationError(
+                    f"Unknown task_id '{task_id}' in run '{run_id}'. Target task must exist in the plan."
+                )
+            if target_task.get("agent") != "agy":
+                raise ValidationError(
+                    f"Task '{task_id}' has agent '{target_task.get('agent')}', expected 'agy'."
+                )
+            if target_task.get("is_writer"):
+                if target_task.get("status") == "running":
+                    raise ConcurrencyError(
+                        f"Cannot start writer task '{task_id}': writer task '{task_id}' is already running."
+                    )
+                active_writers = [
+                    t["id"]
+                    for t in tasks
+                    if t.get("id") != task_id
+                    and t.get("status") == "running"
+                    and t.get("is_writer")
+                ]
+                if active_writers:
+                    raise ConcurrencyError(
+                        f"Cannot start writer task '{task_id}': writer task '{active_writers[0]}' is already running."
+                    )
+
+            now = utc_now_iso()
+            target_task["worker_profile"] = resolved_target
+            target_task["fallback_from"] = from_profile
+            target_task["health_failure_category"] = safe_category
+            target_task["backend"] = safe_backend
+            target_task["model"] = safe_model
+            target_task["updated_at"] = now
+
+            event_details: Dict[str, Any] = {
+                "worker_profile": resolved_target,
+                "resolved_profile": resolved_target,
+                "fallback_from": from_profile,
+                "health_category": safe_category,
+                "backend": safe_backend,
+            }
+            if safe_model:
+                event_details["model"] = safe_model
+            if safe_msg:
+                event_details["health_message"] = safe_msg
+            if health_status_code is not None:
+                event_details["health_status_code"] = health_status_code
+
+            event = self._append_event_unlocked(
+                state=state,
+                run_id=run_id,
+                task_id=task_id,
+                source="agy",
+                status=str(target_task.get("status") or "queued"),
+                kind="warning",
+                step="Health fallback",
+                message=(
+                    f"⚠ WorkBuddy health preflight failed ({safe_category}); "
+                    f"falling back {from_profile} -> {resolved_target}"
+                ),
+                details=event_details,
+            )
+            self._write_state_atomic_unlocked(state)
+            return run_obj, event
+
     def _read_events_unlocked(
         self,
         run_id: Optional[str] = None,
@@ -1185,12 +1326,22 @@ class StateStore:
                     or prof != DEFAULT_WORKER_PROFILE
                     or backend_val
                     or model_val
+                    or t.get("fallback_from")
                 ):
-                    task_profiles[str(tid)] = {
+                    profile_entry: Dict[str, Optional[str]] = {
                         "worker_profile": str(prof),
                         "backend": backend_val,
                         "model": model_val,
                     }
+                    if t.get("fallback_from"):
+                        profile_entry["fallback_from"] = redact_text(
+                            str(t["fallback_from"]), max_len=40
+                        )
+                    if t.get("health_failure_category"):
+                        profile_entry["health_failure_category"] = redact_text(
+                            str(t["health_failure_category"]), max_len=64
+                        )
+                    task_profiles[str(tid)] = profile_entry
 
         latest_run_blocker_msg: Optional[str] = None
         for evt in all_events:

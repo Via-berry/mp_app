@@ -28,6 +28,7 @@ from .state import (
     ValidationError,
     find_repo_root,
 )
+from .worker_health import check_worker_health
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -45,6 +46,8 @@ Environment Overrides:
   MOVIEPILOT_AGY_GEMINI        Path to agy-gemini binary for gemini4_high/gemini4_xhigh (default: ~/.local/bin/agy-gemini)
   MOVIEPILOT_GEMINI_HIGH_MODEL Model passed for gemini4_high (default: gemini-4-hydrogen-high)
   MOVIEPILOT_GEMINI_XHIGH_MODEL Model passed for gemini4_xhigh (default: gemini-4-hydrogen-xhigh)
+  MOVIEPILOT_WORKBUDDY_HEALTH_URL WorkBuddy bridge health URL (default: http://192.168.50.81:8799/health)
+  MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT WorkBuddy health timeout in seconds, clamped to 0.5..30 (default: 3)
   MOVIEPILOT_ORCHESTRATOR_DIR  Override .orchestrator runtime directory
 
 Worker Profiles (run-agy --worker-profile):
@@ -54,12 +57,14 @@ Worker Profiles (run-agy --worker-profile):
   gemini4_xhigh    MOVIEPILOT_AGY_GEMINI, --model MOVIEPILOT_GEMINI_XHIGH_MODEL, default effort: xhigh
   Resolution order: explicit CLI --worker-profile -> task.worker_profile -> legacy.
   Rejects conflicts with non-legacy task profiles and cross-profile --conversation resumes.
+  workbuddy_flash runs a health preflight before launch (fails closed unless --fallback-on-health-failure is set).
   --allow-all-tools remains opt-in across all profiles.
 
 Quick Examples:
   python3 tools/orchestrator/orchestrator.py init --title "Feature Sync" --plan tools/orchestrator/examples/plan.json
   python3 tools/orchestrator/orchestrator.py init --title "Auto-Routed Run" --plan tools/orchestrator/examples/plan.json --auto-route
   python3 tools/orchestrator/orchestrator.py route --signals-json '{"expected_files": 1, "expected_net_lines": 40, "deterministic_gate": true, "change_kind": "ui", "cross_module": false, "write_scope_count": 1}'
+  python3 tools/orchestrator/orchestrator.py health --worker-profile workbuddy_flash
   python3 tools/orchestrator/orchestrator.py serve --host 127.0.0.1 --port 8765
   python3 tools/orchestrator/orchestrator.py event --run-id RUN --task-id t1 --source codex --status running --message "Starting review"
   python3 tools/orchestrator/orchestrator.py run-agy --run-id RUN --task-id t2 --prompt-file prompt.txt --schema tools/orchestrator/examples/agy-result.schema.json --mode auto --effort medium
@@ -127,6 +132,23 @@ Quick Examples:
         type=Path,
         default=None,
         help="Path to a JSON file containing a routing signals object.",
+    )
+
+    # health
+    p_health = subparsers.add_parser(
+        "health",
+        help="Check WorkBuddy worker bridge health (read-only, no run or task required).",
+        description=(
+            "Perform a bounded read-only HTTP GET health check for workbuddy_flash "
+            "using MOVIEPILOT_WORKBUDDY_HEALTH_URL and MOVIEPILOT_WORKBUDDY_HEALTH_TIMEOUT. "
+            "Prints compact JSON and exits nonzero on failure."
+        ),
+    )
+    p_health.add_argument(
+        "--worker-profile",
+        default="workbuddy_flash",
+        choices=VALID_WORKER_PROFILES,
+        help="Worker profile to check (default: workbuddy_flash).",
     )
 
     # serve
@@ -255,6 +277,15 @@ Quick Examples:
         default="0",
         help="Timeout passed to agy --print-timeout (default: 0; e.g. 0, 30, 5m).",
     )
+    p_agy.add_argument(
+        "--fallback-on-health-failure",
+        action="store_true",
+        help=(
+            "Allow a single one-way pre-launch fallback from workbuddy_flash to the task's "
+            "configured fallback_profile (gemini4_high or gemini4_xhigh only) when WorkBuddy health preflight fails; "
+            "disallowed when --conversation is provided."
+        ),
+    )
 
     # status
     p_status = subparsers.add_parser(
@@ -323,21 +354,12 @@ def _format_human_status(run_obj: Optional[Dict[str, Any]], all_runs: Dict[str, 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    store = StateStore(runtime_dir=args.runtime_dir)
 
     try:
-        if args.command == "init":
-            run_obj = store.init_run(
-                title=args.title,
-                plan_path=args.plan,
-                run_id=args.run_id,
-                auto_route=args.auto_route,
-            )
-            sys.stdout.write(
-                f"Initialized run {run_obj['run_id']} ({run_obj['status']}) "
-                f"with {len(run_obj.get('tasks', []))} task(s).\n"
-            )
-            return 0
+        if args.command == "health":
+            result = check_worker_health(worker_profile=args.worker_profile)
+            sys.stdout.write(result.to_json() + "\n")
+            return 0 if result.ok else 1
 
         if args.command == "route":
             if args.signals_json is not None:
@@ -361,6 +383,21 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             decision = route_worker(raw_signals)
             sys.stdout.write(json.dumps(decision.to_dict(), indent=2, ensure_ascii=False) + "\n")
+            return 0
+
+        store = StateStore(runtime_dir=args.runtime_dir)
+
+        if args.command == "init":
+            run_obj = store.init_run(
+                title=args.title,
+                plan_path=args.plan,
+                run_id=args.run_id,
+                auto_route=args.auto_route,
+            )
+            sys.stdout.write(
+                f"Initialized run {run_obj['run_id']} ({run_obj['status']}) "
+                f"with {len(run_obj.get('tasks', []))} task(s).\n"
+            )
             return 0
 
         if args.command == "serve":
@@ -413,6 +450,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cwd=find_repo_root(),
                 conversation_id=args.conversation,
                 worker_profile=args.worker_profile,
+                fallback_on_health_failure=args.fallback_on_health_failure,
             )
             sys.stdout.write(
                 f"agy finished for {args.run_id}/{args.task_id} with code {exit_code} "

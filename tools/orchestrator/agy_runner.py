@@ -7,10 +7,17 @@ import os
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import worker_health
 from .redaction import REDACTED, _TOKEN_COUNT_ALLOWLIST, _normalize_key, redact_text, redact_value
-from .state import DEFAULT_WORKER_PROFILE, VALID_WORKER_PROFILES, StateStore, ValidationError
+from .state import (
+    DEFAULT_WORKER_PROFILE,
+    VALID_WORKER_PROFILES,
+    WORKBUDDY_WORKER_PROFILE,
+    StateStore,
+    ValidationError,
+)
 
 DEFAULT_AGY_BIN = "/opt/homebrew/bin/agy"
 DEFAULT_WORKBUDDY_BIN = "~/.local/bin/agy-ds"
@@ -936,6 +943,8 @@ def run_agy_task(
     cwd: Optional[Path] = None,
     conversation_id: Optional[str] = None,
     worker_profile: Optional[str] = None,
+    fallback_on_health_failure: bool = False,
+    health_checker: Optional[Callable[[], worker_health.WorkerHealthResult]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute agy for a task, persist redacted NDJSON/stderr logs, and stream live normalized events.
 
@@ -975,6 +984,105 @@ def run_agy_task(
         requested_profile=worker_profile,
         conversation_id=clean_conv_arg,
     )
+
+    fallback_from: Optional[str] = None
+    fallback_health_category: Optional[str] = None
+    if resolved_profile == WORKBUDDY_WORKER_PROFILE:
+        try:
+            health_res = (
+                health_checker()
+                if health_checker is not None
+                else worker_health.check_workbuddy_health()
+            )
+        except ValidationError as exc:
+            health_res = worker_health.WorkerHealthResult(
+                worker_profile=resolved_profile,
+                ok=False,
+                category="invalid_config",
+                message=redact_text(str(exc), max_len=240),
+            )
+
+        if not health_res.ok:
+            configured_fallback = store.get_task_fallback_profile(run_id, task_id)
+            fail_reason: Optional[str] = None
+            target_profile: Optional[str] = None
+
+            if not fallback_on_health_failure:
+                fail_reason = "health_preflight_failed"
+            elif clean_conv_arg is not None:
+                fail_reason = "conversation_resume_forbidden"
+            elif configured_fallback is None:
+                fail_reason = "no_fallback_profile"
+            else:
+                try:
+                    target_profile = store.validate_health_fallback(
+                        from_profile=resolved_profile,
+                        to_profile=configured_fallback,
+                        conversation_id=clean_conv_arg,
+                    )
+                except ValidationError:
+                    fail_reason = "forbidden_fallback_target"
+
+            if fail_reason is not None or target_profile is None:
+                wb_cfg = resolve_worker_profile(worker_profile=resolved_profile, effort=effort)
+                fail_details: Dict[str, Any] = {
+                    "worker_profile": resolved_profile,
+                    "backend": str(wb_cfg["backend"]),
+                    "health_ok": False,
+                    "health_category": health_res.category,
+                    "health_message": redact_text(health_res.message, max_len=240),
+                }
+                if wb_cfg["expected_model"]:
+                    fail_details["model"] = wb_cfg["expected_model"]
+                if health_res.status_code is not None:
+                    fail_details["health_status_code"] = health_res.status_code
+                if fallback_on_health_failure and fail_reason:
+                    fail_details["fallback_blocked_reason"] = fail_reason
+                    if configured_fallback:
+                        fail_details["configured_fallback_profile"] = configured_fallback
+                if clean_conv_arg:
+                    fail_details["conversation_id"] = clean_conv_arg
+
+                fail_msg = (
+                    f"✗ WorkBuddy health preflight failed ({health_res.category}): "
+                    f"{redact_text(health_res.message, max_len=200)}"
+                )
+                if fallback_on_health_failure and fail_reason:
+                    fail_msg += f" [fallback blocked: {fail_reason}]"
+
+                run_obj, _ = store.record_event(
+                    run_id=run_id,
+                    task_id=task_id,
+                    source="agy",
+                    status="failed",
+                    kind="error",
+                    step="Health preflight",
+                    message=fail_msg,
+                    details=fail_details,
+                    require_planned_agy=True,
+                    worker_profile=resolved_profile,
+                    backend=str(wb_cfg["backend"]),
+                    model=wb_cfg["expected_model"],
+                )
+                return 1, run_obj
+
+            target_cfg = resolve_worker_profile(worker_profile=target_profile, effort=effort)
+            store.apply_health_fallback(
+                run_id=run_id,
+                task_id=task_id,
+                from_profile=resolved_profile,
+                to_profile=target_profile,
+                health_category=health_res.category,
+                health_message=health_res.message,
+                backend=str(target_cfg["backend"]),
+                model=target_cfg["expected_model"],
+                health_status_code=health_res.status_code,
+                conversation_id=clean_conv_arg,
+            )
+            fallback_from = resolved_profile
+            fallback_health_category = health_res.category
+            resolved_profile = target_profile
+
     profile_cfg = resolve_worker_profile(
         worker_profile=resolved_profile,
         effort=effort,
@@ -1010,10 +1118,16 @@ def run_agy_task(
         launch_details["model"] = expected_model
     if clean_conv_arg:
         launch_details["conversation_id"] = clean_conv_arg
+    if fallback_from:
+        launch_details["fallback_from"] = fallback_from
+    if fallback_health_category:
+        launch_details["health_category"] = fallback_health_category
 
     launch_meta_parts = [f"profile={resolved_profile}", f"backend={backend}"]
     if expected_model:
         launch_meta_parts.append(f"model={expected_model}")
+    if fallback_from:
+        launch_meta_parts.append(f"fallback_from={fallback_from}")
     launch_meta_parts.append(f"mode={mode}")
     if resolved_effort:
         launch_meta_parts.append(f"effort={resolved_effort}")
@@ -1062,6 +1176,10 @@ def run_agy_task(
         target_details.setdefault("backend", backend)
         if expected_model:
             target_details.setdefault("model", expected_model)
+        if fallback_from:
+            target_details.setdefault("fallback_from", fallback_from)
+        if fallback_health_category:
+            target_details.setdefault("health_category", fallback_health_category)
         return target_details
 
     try:
