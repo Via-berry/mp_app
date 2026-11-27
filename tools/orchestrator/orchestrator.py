@@ -48,7 +48,7 @@ Environment Overrides:
 
 Worker Profiles (run-agy --worker-profile):
   legacy           MOVIEPILOT_AGY, no forced --model, default effort: medium
-  workbuddy_flash  MOVIEPILOT_AGY_WORKBUDDY, no --model (session-pinned; records wb-deepseek-v4.1-flash), default effort: medium
+  workbuddy_flash  MOVIEPILOT_AGY_WORKBUDDY, no --model (session-pinned; records wb-deepseek-v4.1-flash), default effort: none (no effort override)
   gemini4_high     MOVIEPILOT_AGY_GEMINI, --model MOVIEPILOT_GEMINI_HIGH_MODEL, default effort: high
   gemini4_xhigh    MOVIEPILOT_AGY_GEMINI, --model MOVIEPILOT_GEMINI_XHIGH_MODEL, default effort: xhigh
   Resolution order: explicit CLI --worker-profile -> task.worker_profile -> legacy.
@@ -171,7 +171,7 @@ Quick Examples:
         epilog=(
             "Worker Profiles & Environment Overrides:\n"
             "  legacy           MOVIEPILOT_AGY (default /opt/homebrew/bin/agy), no --model, effort=medium\n"
-            "  workbuddy_flash  MOVIEPILOT_AGY_WORKBUDDY (default ~/.local/bin/agy-ds), no --model, effort=medium\n"
+            "  workbuddy_flash  MOVIEPILOT_AGY_WORKBUDDY (default ~/.local/bin/agy-ds), no --model, no effort override by default\n"
             "  gemini4_high     MOVIEPILOT_AGY_GEMINI (default ~/.local/bin/agy-gemini), --model MOVIEPILOT_GEMINI_HIGH_MODEL, effort=high\n"
             "  gemini4_xhigh    MOVIEPILOT_AGY_GEMINI (default ~/.local/bin/agy-gemini), --model MOVIEPILOT_GEMINI_XHIGH_MODEL, effort=xhigh\n"
             "Resolution precedence: explicit --worker-profile -> task.worker_profile -> legacy."
@@ -208,7 +208,7 @@ Quick Examples:
         choices=VALID_EFFORTS,
         help=(
             "agy reasoning effort override (default: None; uses profile default: "
-            "medium for legacy/workbuddy_flash, high for gemini4_high, xhigh for gemini4_xhigh; "
+            "medium for legacy, no effort override for workbuddy_flash, high for gemini4_high, xhigh for gemini4_xhigh; "
             f"choices: {', '.join(VALID_EFFORTS)})."
         ),
     )

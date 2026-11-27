@@ -36,7 +36,7 @@ WORKER_PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
         "model_env": None,
         "default_model": WORKBUDDY_EXPECTED_MODEL,
         "pass_model_flag": False,
-        "default_effort": "medium",
+        "default_effort": None,
     },
     "gemini4_high": {
         "backend": "gemini",
@@ -207,8 +207,8 @@ def resolve_worker_profile(
             f"Invalid worker_profile '{worker_profile}'. Expected one of: {', '.join(VALID_WORKER_PROFILES)}"
         )
     spec = WORKER_PROFILE_SPECS[worker_profile]
-    resolved_effort = spec["default_effort"] if effort is None else effort
-    if resolved_effort and resolved_effort not in VALID_EFFORTS:
+    resolved_effort: Optional[str] = spec["default_effort"] if effort is None else effort
+    if resolved_effort is not None and resolved_effort not in VALID_EFFORTS:
         raise ValidationError(
             f"Invalid agy effort '{resolved_effort}'. Expected one of: {', '.join(VALID_EFFORTS)}"
         )
@@ -963,7 +963,7 @@ def run_agy_task(
         raise ValidationError(
             f"Invalid agy mode '{mode}'. Expected one of: {', '.join(VALID_MODES)}"
         )
-    if effort is not None and effort and effort not in VALID_EFFORTS:
+    if effort is not None and effort not in VALID_EFFORTS:
         raise ValidationError(
             f"Invalid agy effort '{effort}'. Expected one of: {', '.join(VALID_EFFORTS)}"
         )
@@ -981,7 +981,7 @@ def run_agy_task(
     )
     backend = str(profile_cfg["backend"])
     expected_model: Optional[str] = profile_cfg["expected_model"]
-    resolved_effort = str(profile_cfg["effort"])
+    resolved_effort: Optional[str] = profile_cfg["effort"]
 
     cmd = build_agy_command(
         prompt_text=prompt_text,
@@ -1001,10 +1001,11 @@ def run_agy_task(
         "worker_profile": resolved_profile,
         "backend": backend,
         "mode": mode,
-        "effort": resolved_effort,
         "allow_all_tools": bool(allow_all_tools),
         "has_schema": resolved_schema is not None,
     }
+    if resolved_effort:
+        launch_details["effort"] = resolved_effort
     if expected_model:
         launch_details["model"] = expected_model
     if clean_conv_arg:
@@ -1013,7 +1014,9 @@ def run_agy_task(
     launch_meta_parts = [f"profile={resolved_profile}", f"backend={backend}"]
     if expected_model:
         launch_meta_parts.append(f"model={expected_model}")
-    launch_meta_parts.extend([f"mode={mode}", f"effort={resolved_effort}"])
+    launch_meta_parts.append(f"mode={mode}")
+    if resolved_effort:
+        launch_meta_parts.append(f"effort={resolved_effort}")
     if clean_conv_arg:
         launch_meta_parts.append(f"conversation={clean_conv_arg}")
 

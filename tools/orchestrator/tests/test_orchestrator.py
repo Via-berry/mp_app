@@ -1710,14 +1710,16 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
             self.assertEqual(cmd_legacy[cmd_legacy.index("--effort") + 1], "medium")
             self.assertNotIn("--dangerously-skip-permissions", cmd_legacy)
 
-            # 2. workbuddy_flash: ~/.local/bin/agy-ds expanded, NO --model, default effort medium
+            # 2. workbuddy_flash: ~/.local/bin/agy-ds expanded, NO --model, NO --effort by default
             cmd_wb = build_agy_command("Do wb", worker_profile="workbuddy_flash", model="should-not-pass")
             self.assertEqual(cmd_wb[0], os.path.expanduser("~/.local/bin/agy-ds"))
             self.assertNotIn("--model", cmd_wb)
-            self.assertEqual(cmd_wb[cmd_wb.index("--effort") + 1], "medium")
+            self.assertNotIn("--effort", cmd_wb)
             self.assertNotIn("--dangerously-skip-permissions", cmd_wb)
             wb_cfg = resolve_worker_profile("workbuddy_flash")
             self.assertEqual(wb_cfg["backend"], "workbuddy")
+            self.assertIsNone(wb_cfg["effort"])
+            self.assertIsNone(wb_cfg["cli_model"])
             self.assertEqual(wb_cfg["expected_model"], WORKBUDDY_EXPECTED_MODEL)
 
             # 3. gemini4_high: ~/.local/bin/agy-gemini expanded, explicit --model, default effort high
@@ -1767,6 +1769,10 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
 
         with self.assertRaises(ValidationError):
             build_agy_command("bad", worker_profile="unknown_profile")
+        with self.assertRaises(ValidationError):
+            build_agy_command("bad-effort", worker_profile="workbuddy_flash", effort="invalid")
+        with self.assertRaises(ValidationError):
+            build_agy_command("empty-effort", worker_profile="workbuddy_flash", effort="")
 
     def test_plan_validation_defaults_preservation_and_rejections(self) -> None:
         # Valid plan with optional fields + secret in route_reason
@@ -1894,8 +1900,10 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
                 "workbuddy_flash",
                 "gemini4_high",
                 "gemini4_xhigh",
+                "no effort override",
             ):
                 self.assertIn(expected, text)
+            self.assertNotIn("legacy/workbuddy_flash", text)
 
         plan_file = Path(self.tmp.name) / "dispatch_plan.json"
         plan_file.write_text(
@@ -1957,7 +1965,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
                 worker_profile="gemini4_high",
             )
 
-        # End-to-end WorkBuddy dispatch: no --model passed, wb-deepseek-v4.1-flash recorded in state & events, effort=medium
+        # End-to-end WorkBuddy dispatch: no --model and no --effort passed by default, wb-deepseek-v4.1-flash recorded in state & events
         wb_capture = Path(self.tmp.name) / "wb_argv.json"
         wb_mock = self._make_mock_worker("mock_wb.py", wb_capture, init_model=None, conv_id="conv-wb-42")
         gh_capture = Path(self.tmp.name) / "gh_argv.json"
@@ -1974,7 +1982,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
             self.assertEqual(rc_wb, 0)
             wb_argv = json.loads(wb_capture.read_text(encoding="utf-8"))["argv"]
             self.assertNotIn("--model", wb_argv)
-            self.assertEqual(wb_argv[wb_argv.index("--effort") + 1], "medium")
+            self.assertNotIn("--effort", wb_argv)
             self.assertNotIn("--dangerously-skip-permissions", wb_argv)
 
             t_wb_state = next(t for t in run_wb["tasks"] if t["id"] == "t-wb")
@@ -1983,15 +1991,25 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
             self.assertEqual(t_wb_state["model"], WORKBUDDY_EXPECTED_MODEL)
             self.assertEqual(t_wb_state["conversation_id"], "conv-wb-42")
 
-            # Resuming t-wb without --worker-profile uses stored workbuddy_flash
+            # Resuming t-wb without --worker-profile uses stored workbuddy_flash; explicit --effort override still works
             rc_wb_res, _ = run_agy_task(
                 self.store,
                 "run-disp",
                 "t-wb",
                 prompt_file,
                 conversation_id="conv-wb-42",
+                effort="low",
             )
             self.assertEqual(rc_wb_res, 0)
+            wb_res_argv = json.loads(wb_capture.read_text(encoding="utf-8"))["argv"]
+            self.assertNotIn("--model", wb_res_argv)
+            self.assertEqual(wb_res_argv[wb_res_argv.index("--effort") + 1], "low")
+
+            # Invalid explicit effort override must still fail validation
+            with self.assertRaises(ValidationError):
+                run_agy_task(self.store, "run-disp", "t-wb", prompt_file, effort="bogus")
+            with self.assertRaises(ValidationError):
+                run_agy_task(self.store, "run-disp", "t-wb", prompt_file, effort="")
 
             # Resuming t-wb with mismatched profile rejects
             with self.assertRaises(ValidationError):
@@ -2037,12 +2055,25 @@ print(json.dumps({{"event": "result", "result": {{"status": "success", "duration
                     worker_profile="legacy",
                 )
 
-        # Verify events, status text, and checkpoints expose profile/backend/model cleanly
+        # Verify events, status text, and checkpoints expose profile/backend/model cleanly without stringifying None effort
         events = self.store.read_events("run-disp")
-        wb_launch = next(e for e in events if e["task_id"] == "t-wb" and e["step"] == "Launch agy")
+        wb_launches = [e for e in events if e["task_id"] == "t-wb" and e["step"] == "Launch agy"]
+        self.assertEqual(len(wb_launches), 2)
+        wb_launch = wb_launches[0]
         self.assertEqual(wb_launch["details"]["worker_profile"], "workbuddy_flash")
         self.assertEqual(wb_launch["details"]["backend"], "workbuddy")
         self.assertEqual(wb_launch["details"]["model"], WORKBUDDY_EXPECTED_MODEL)
+        self.assertNotIn("effort", wb_launch["details"])
+        self.assertNotIn("effort=", wb_launch["message"])
+        self.assertNotIn("None", wb_launch["message"])
+
+        wb_res_launch = wb_launches[1]
+        self.assertEqual(wb_res_launch["details"]["effort"], "low")
+        self.assertIn("effort=low", wb_res_launch["message"])
+
+        gh_launch = next(e for e in events if e["task_id"] == "t-gemini-hi" and e["step"] == "Launch agy")
+        self.assertEqual(gh_launch["details"]["effort"], "high")
+        self.assertIn("effort=high", gh_launch["message"])
 
         status_out = io.StringIO()
         with redirect_stdout(status_out):
