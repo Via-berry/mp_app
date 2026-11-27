@@ -1104,7 +1104,10 @@ mod tests {
         assert_eq!(action.action_id, "ohact_01demo_action_01");
         assert_eq!(action.state, OmniHubAgentActionState::Proposed);
         assert_eq!(action.media.media_type, OmniHubAgentMediaType::Movie);
-        assert_eq!(action.candidate.source, OmniHubAgentCandidateSource::Dian115);
+        assert_eq!(
+            action.candidate.source,
+            OmniHubAgentCandidateSource::Dian115
+        );
         assert_eq!(
             action.operation.kind,
             OmniHubAgentOperationKind::UnlockAndTransfer
@@ -1328,9 +1331,6 @@ mod tests {
             strip_action_markers("已准备好转存方案。\n\n[omnihub-action:ohact_end_01]"),
             "已准备好转存方案。"
         );
-        assert_eq!(
-            strip_action_markers("[omnihub-action:ohact_only_01]"),
-            ""
-        );
+        assert_eq!(strip_action_markers("[omnihub-action:ohact_only_01]"), "");
     }
 }
