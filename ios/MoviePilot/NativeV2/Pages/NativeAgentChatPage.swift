@@ -3,6 +3,7 @@ import Foundation
 import MoviePilotAPI
 import MoviePilotCore
 import MoviePilotSession
+import OmniHubKit
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -991,13 +992,22 @@ struct NativeAgentChatPage: View {
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
+            let hasOmniHubActionChoice = message.choices.contains {
+              Self.extractOmniHubActionID(from: $0) != nil
+            }
             let segments = Self.renderableSegments(for: message)
             if !segments.isEmpty {
               VStack(alignment: .leading, spacing: 8) {
                 ForEach(segments) { segment in
                   switch segment {
                   case .text(_, let content):
-                    NativeAgentMarkdownView(markdown: content)
+                    let rendered =
+                      hasOmniHubActionChoice
+                      ? OmniHubAgentActionMarker.strip(from: content)
+                      : content
+                    if !rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                      NativeAgentMarkdownView(markdown: rendered)
+                    }
                   case .tool(_, let tool):
                     HStack(spacing: 7) {
                       if tool.status == "running" {
@@ -1024,7 +1034,13 @@ struct NativeAgentChatPage: View {
                 }
               }
             } else if !message.content.isEmpty {
-              NativeAgentMarkdownView(markdown: message.content)
+              let rendered =
+                hasOmniHubActionChoice
+                ? OmniHubAgentActionMarker.strip(from: message.content)
+                : message.content
+              if !rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                NativeAgentMarkdownView(markdown: rendered)
+              }
             }
 
             if !message.attachments.isEmpty {
@@ -1033,7 +1049,18 @@ struct NativeAgentChatPage: View {
 
             if !message.choices.isEmpty {
               ForEach(message.choices) { card in
-                choiceCardView(card, messageID: message.id)
+                if let actionID = Self.extractOmniHubActionID(from: card) {
+                  OmniHubAgentActionCard(
+                    actionID: actionID,
+                    client: OmniHubAgentActionClient(session: session),
+                    fallbackTitle: card.title.map(OmniHubAgentActionMarker.strip(from:)),
+                    fallbackPrompt: OmniHubAgentActionMarker.strip(from: card.prompt)
+                  ) {
+                    choiceButtonsSection(card, messageID: message.id)
+                  }
+                } else {
+                  choiceCardView(card, messageID: message.id)
+                }
               }
             }
           }
@@ -1136,55 +1163,72 @@ struct NativeAgentChatPage: View {
       if !card.prompt.isEmpty {
         Text(card.prompt).font(.caption).foregroundStyle(.secondary)
       }
-      if let selected = card.selectedLabel, !selected.isEmpty {
-        HStack(spacing: 6) {
-          Image(systemName: "checkmark.circle.fill").foregroundStyle(NativeTheme.success)
-          Text("已选择：\(selected)").font(.caption.weight(.semibold)).foregroundStyle(
-            NativeTheme.success)
-        }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(NativeTheme.success.opacity(0.12), in: Capsule())
-      } else {
-        let rows: [[NativeAgentChoiceButton]] =
-          card.buttonRows.isEmpty ? card.buttons.map { [$0] } : card.buttonRows
-        VStack(alignment: .leading, spacing: 6) {
-          ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-            HStack(spacing: 7) {
-              ForEach(row, id: \.callbackData) { btn in
-                Button {
-                  Task {
-                    await triggerChoiceCallback(card: card, button: btn, messageID: messageID)
-                  }
-                } label: {
-                  VStack(alignment: .leading, spacing: 2) {
-                    Text(btn.label)
-                      .font(.caption.weight(.semibold))
-                      .foregroundStyle(appearance.accentColor)
-                    if let desc = btn.description, !desc.isEmpty {
-                      Text(desc).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                  }
-                  .frame(maxWidth: .infinity, alignment: .leading)
-                  .padding(.horizontal, 11).padding(.vertical, 8)
-                  .background(
-                    appearance.accentColor.opacity(0.11),
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                  )
-                  .overlay {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                      .strokeBorder(appearance.accentColor.opacity(0.32), lineWidth: 0.7)
+      choiceButtonsSection(card, messageID: messageID)
+    }
+    .padding(10)
+    .background(NativeTheme.chipFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+  }
+
+  /// 交互选择卡片通用按钮与已选状态区（供普通选择卡与 OmniHub 富交互卡片复用）。
+  @ViewBuilder
+  private func choiceButtonsSection(_ card: NativeAgentChoiceCard, messageID: String) -> some View {
+    if let selected = card.selectedLabel, !selected.isEmpty {
+      HStack(spacing: 6) {
+        Image(systemName: "checkmark.circle.fill").foregroundStyle(NativeTheme.success)
+        Text("已选择：\(selected)").font(.caption.weight(.semibold)).foregroundStyle(
+          NativeTheme.success)
+      }
+      .padding(.horizontal, 10).padding(.vertical, 6)
+      .background(NativeTheme.success.opacity(0.12), in: Capsule())
+    } else {
+      let rows: [[NativeAgentChoiceButton]] =
+        card.buttonRows.isEmpty ? card.buttons.map { [$0] } : card.buttonRows
+      VStack(alignment: .leading, spacing: 6) {
+        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+          HStack(spacing: 7) {
+            ForEach(row, id: \.callbackData) { btn in
+              Button {
+                Task {
+                  await triggerChoiceCallback(card: card, button: btn, messageID: messageID)
+                }
+              } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(btn.label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appearance.accentColor)
+                  if let desc = btn.description, !desc.isEmpty {
+                    Text(desc).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                   }
                 }
-                .buttonStyle(.plain)
-                .disabled(isSending)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 11).padding(.vertical, 8)
+                .background(
+                  appearance.accentColor.opacity(0.11),
+                  in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
+                .overlay {
+                  RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(appearance.accentColor.opacity(0.32), lineWidth: 0.7)
+                }
               }
+              .buttonStyle(.plain)
+              .disabled(isSending)
             }
           }
         }
       }
     }
-    .padding(10)
-    .background(NativeTheme.chipFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+  }
+
+  /// 通过 `OmniHubKit` 共享解析器从选择卡片文案或标题提取合法的 `ohact_` 动作 ID。
+  private static func extractOmniHubActionID(from card: NativeAgentChoiceCard) -> String? {
+    if let id = OmniHubAgentActionMarker.extractFirstID(from: card.prompt) {
+      return id
+    }
+    if let title = card.title, let id = OmniHubAgentActionMarker.extractFirstID(from: title) {
+      return id
+    }
+    return nil
   }
 
   // MARK: - 底部多模态输入栏
