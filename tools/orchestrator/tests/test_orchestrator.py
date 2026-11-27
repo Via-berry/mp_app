@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 import errno
+from html.parser import HTMLParser
 import io
 import json
 import os
@@ -1837,6 +1838,131 @@ class ServerAndDashboardTests(unittest.TestCase):
             ):
                 continue
             self.fail(f"Unexpected unescaped template interpolation in dashboard.html: ${{{stripped}}}")
+
+    def test_dashboard_html_localized_to_simplified_chinese_and_preserves_internal_values(self) -> None:
+        html = DASHBOARD_HTML_PATH.read_text(encoding="utf-8")
+
+        self.assertIn('<html lang="zh-CN">', html)
+        self.assertIn("<title>MoviePilot Orchestrator 控制台</title>", html)
+
+        # Key Simplified Chinese dashboard chrome strings
+        for zh_text in (
+            "Codex 主控 · agy 实时流控制台",
+            "运行：",
+            "连接中…",
+            "SSE 已连接",
+            "重新连接中…",
+            "尚无编排运行记录",
+            "任务与依赖顺序",
+            "已启用单写锁 · 只读审查任务可并行执行",
+            "前置依赖",
+            "代理与写入范围",
+            "当前步骤与最新进展",
+            "实时事件时间线",
+            "筛选事件消息…",
+            "自动滚动",
+            "暂无匹配的事件记录。",
+            "<summary>详情</summary>",
+            "无依赖",
+            "门禁：",
+            "写入者",
+            "只读",
+        ):
+            self.assertIn(zh_text, html)
+
+        # statusLabel & sourceLabel helpers and mappings
+        self.assertIn("function statusLabel(status)", html)
+        for key, label in (
+            ("queued", "排队中"),
+            ("running", "运行中"),
+            ("passed", "已通过"),
+            ("failed", "失败"),
+            ("blocked", "已阻止"),
+            ("skipped", "已跳过"),
+        ):
+            self.assertRegex(html, rf'{key}\s*:\s*"{label}"')
+
+        self.assertIn("function sourceLabel(source)", html)
+        for key_pattern, label in (
+            (r"codex", "Codex"),
+            (r'"codex-subagent"', "Codex 子任务"),
+            (r"agy", "agy 执行"),
+            (r"reviewer", "审查器"),
+            (r"system", "系统"),
+        ):
+            self.assertRegex(html, rf'{key_pattern}\s*:\s*"{label}"')
+
+        # Helpers are wired into visible badges, counts, run selector, and timeline source tags
+        self.assertIn("statusLabel(status ||", html)
+        self.assertIn("statusLabel(run.status ||", html)
+        self.assertIn("statusLabel(r.status)", html)
+        self.assertIn("statusLabel(k)", html)
+        self.assertIn("sourceLabel(ev.source)", html)
+
+        # Technical identifiers & API routes remain unchanged
+        self.assertIn("/api/state", html)
+        self.assertIn("/api/events", html)
+        self.assertIn('value="__run__"', html)
+
+        # Internal filter option values remain English while visible labels are Chinese
+        class _SelectOptionParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.selects: Dict[str, List[tuple[str, str]]] = {}
+                self._current_select: str | None = None
+                self._current_value: str | None = None
+                self._buf: List[str] = []
+
+            def handle_starttag(self, tag: str, attrs: List[tuple[str, str | None]]) -> None:
+                attr_map = dict(attrs)
+                if tag == "select":
+                    sid = attr_map.get("id")
+                    if sid:
+                        self._current_select = sid
+                        self.selects[sid] = []
+                elif tag == "option" and self._current_select is not None:
+                    self._current_value = attr_map.get("value") or ""
+                    self._buf = []
+
+            def handle_data(self, data: str) -> None:
+                if self._current_select is not None and self._current_value is not None:
+                    self._buf.append(data)
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag == "option" and self._current_select is not None and self._current_value is not None:
+                    self.selects[self._current_select].append((self._current_value, "".join(self._buf).strip()))
+                    self._current_value = None
+                    self._buf = []
+                elif tag == "select":
+                    self._current_select = None
+
+        parser = _SelectOptionParser()
+        parser.feed(html)
+
+        self.assertEqual(
+            parser.selects.get("filterSource"),
+            [
+                ("", "全部来源"),
+                ("codex", "Codex"),
+                ("codex-subagent", "Codex 子任务"),
+                ("agy", "agy 执行"),
+                ("reviewer", "审查器"),
+                ("system", "系统"),
+            ],
+        )
+        self.assertEqual(
+            parser.selects.get("filterStatus"),
+            [
+                ("", "全部状态"),
+                ("queued", "排队中"),
+                ("running", "运行中"),
+                ("passed", "已通过"),
+                ("failed", "失败"),
+                ("blocked", "已阻止"),
+                ("skipped", "已跳过"),
+            ],
+        )
+        self.assertEqual(parser.selects.get("filterTask"), [("", "全部任务")])
 
     def test_http_endpoints_and_sse_smoke(self) -> None:
         self.store.init_run("Dashboard Smoke", run_id="run-srv")

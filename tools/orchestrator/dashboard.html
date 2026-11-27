@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MoviePilot Orchestrator Console</title>
+  <title>MoviePilot Orchestrator 控制台</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -32,7 +32,7 @@
       --skipped-fg: #8b949e;
       --skipped-bd: rgba(139, 148, 158, 0.3);
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     }
 
     * { box-sizing: border-box; }
@@ -434,23 +434,23 @@
       <span class="brand-dot" aria-hidden="true"></span>
       <div>
         <div class="brand-title">MoviePilot Orchestrator</div>
-        <div class="brand-sub">Codex supervisor · agy stream console</div>
+        <div class="brand-sub">Codex 主控 · agy 实时流控制台</div>
       </div>
     </div>
     <div class="topbar-controls">
-      <label class="muted mono" for="runSelect" style="font-size:12px;">Run:</label>
-      <select id="runSelect" aria-label="Select orchestration run"></select>
+      <label class="muted mono" for="runSelect" style="font-size:12px;">运行：</label>
+      <select id="runSelect" aria-label="选择编排运行"></select>
       <span id="connPill" class="conn-pill">
         <span class="conn-dot" aria-hidden="true"></span>
-        <span id="connLabel">Connecting…</span>
+        <span id="connLabel">连接中…</span>
       </span>
     </div>
   </header>
 
   <main class="container" id="appRoot">
     <section class="card empty-state" id="emptyState" style="display:none;">
-      <h2>No orchestration runs recorded yet</h2>
-      <div>Waiting for runtime state in <span class="mono">.orchestrator/state.json</span>.</div>
+      <h2>尚无编排运行记录</h2>
+      <div>正在等待 <span class="mono">.orchestrator/state.json</span> 中的运行状态。</div>
       <div class="empty-cmd">python3 tools/orchestrator/orchestrator.py init --title "Task Run" --plan tools/orchestrator/examples/plan.json</div>
     </section>
 
@@ -463,16 +463,16 @@
               <span id="runStatusBadge" class="badge"></span>
             </div>
             <div class="meta-row">
-              <span>run_id: <strong id="runIdText" style="color:var(--text)"></strong></span>
-              <span>elapsed: <strong id="runElapsedText" style="color:var(--text)">—</strong></span>
-              <span>created: <span id="runCreatedText">—</span></span>
-              <span>updated: <span id="runUpdatedText">—</span></span>
+              <span>run_id：<strong id="runIdText" style="color:var(--text)"></strong></span>
+              <span>已用时：<strong id="runElapsedText" style="color:var(--text)">—</strong></span>
+              <span>创建时间：<span id="runCreatedText">—</span></span>
+              <span>更新时间：<span id="runUpdatedText">—</span></span>
             </div>
           </div>
           <div class="mono muted" id="progressSummaryText" style="font-size:13px;"></div>
         </div>
         <div class="progress-wrap">
-          <div class="progress-bar" id="progressBar" aria-label="Task progress"></div>
+          <div class="progress-bar" id="progressBar" aria-label="任务进度"></div>
           <div class="counts-row" id="countsRow"></div>
         </div>
       </div>
@@ -480,20 +480,20 @@
 
     <section class="card" id="tasksCard" style="display:none;">
       <div class="card-header">
-        <div class="card-title">Tasks &amp; Dependency Order <span class="muted mono" id="taskCountLabel"></span></div>
-        <div class="muted mono" style="font-size:12px;">Single-writer lock enforced · Read-only reviewers may run in parallel</div>
+        <div class="card-title">任务与依赖顺序 <span class="muted mono" id="taskCountLabel"></span></div>
+        <div class="muted mono" style="font-size:12px;">已启用单写锁 · 只读审查任务可并行执行</div>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>#</th>
-              <th>Task</th>
-              <th>Depends On</th>
-              <th>Agent &amp; Scope</th>
-              <th>Status</th>
-              <th>Current Step &amp; Latest Milestone</th>
-              <th>Elapsed</th>
+              <th>任务</th>
+              <th>前置依赖</th>
+              <th>代理与写入范围</th>
+              <th>状态</th>
+              <th>当前步骤与最新进展</th>
+              <th>耗时</th>
             </tr>
           </thead>
           <tbody id="tasksBody"></tbody>
@@ -503,32 +503,32 @@
 
     <section class="card" id="eventsCard">
       <div class="card-header">
-        <div class="card-title">Live Event Timeline <span class="muted mono" id="eventCountLabel"></span></div>
+        <div class="card-title">实时事件时间线 <span class="muted mono" id="eventCountLabel"></span></div>
         <div class="filters">
-          <select id="filterSource" aria-label="Filter by source">
-            <option value="">All sources</option>
-            <option value="codex">codex</option>
-            <option value="codex-subagent">codex-subagent</option>
-            <option value="agy">agy</option>
-            <option value="reviewer">reviewer</option>
-            <option value="system">system</option>
+          <select id="filterSource" aria-label="按来源筛选">
+            <option value="">全部来源</option>
+            <option value="codex">Codex</option>
+            <option value="codex-subagent">Codex 子任务</option>
+            <option value="agy">agy 执行</option>
+            <option value="reviewer">审查器</option>
+            <option value="system">系统</option>
           </select>
-          <select id="filterStatus" aria-label="Filter by status">
-            <option value="">All statuses</option>
-            <option value="queued">queued</option>
-            <option value="running">running</option>
-            <option value="passed">passed</option>
-            <option value="failed">failed</option>
-            <option value="blocked">blocked</option>
-            <option value="skipped">skipped</option>
+          <select id="filterStatus" aria-label="按状态筛选">
+            <option value="">全部状态</option>
+            <option value="queued">排队中</option>
+            <option value="running">运行中</option>
+            <option value="passed">已通过</option>
+            <option value="failed">失败</option>
+            <option value="blocked">已阻止</option>
+            <option value="skipped">已跳过</option>
           </select>
-          <select id="filterTask" aria-label="Filter by task">
-            <option value="">All tasks</option>
+          <select id="filterTask" aria-label="按任务筛选">
+            <option value="">全部任务</option>
           </select>
-          <input id="filterQuery" type="search" placeholder="Filter message…" aria-label="Filter event messages">
+          <input id="filterQuery" type="search" placeholder="筛选事件消息…" aria-label="筛选事件消息">
           <label class="checkbox-label">
             <input type="checkbox" id="autoScroll" checked>
-            Auto-scroll
+            自动滚动
           </label>
         </div>
       </div>
@@ -584,6 +584,35 @@
           .replace(/'/g, "&#39;");
       }
 
+      const STATUS_LABELS = {
+        queued: "排队中",
+        running: "运行中",
+        passed: "已通过",
+        failed: "失败",
+        blocked: "已阻止",
+        skipped: "已跳过"
+      };
+      function statusLabel(status) {
+        if (status == null || status === "") return "";
+        const raw = String(status);
+        const key = raw.toLowerCase();
+        return Object.prototype.hasOwnProperty.call(STATUS_LABELS, key) ? STATUS_LABELS[key] : raw;
+      }
+
+      const SOURCE_LABELS = {
+        codex: "Codex",
+        "codex-subagent": "Codex 子任务",
+        agy: "agy 执行",
+        reviewer: "审查器",
+        system: "系统"
+      };
+      function sourceLabel(source) {
+        if (source == null || source === "") return "";
+        const raw = String(source);
+        const key = raw.toLowerCase();
+        return Object.prototype.hasOwnProperty.call(SOURCE_LABELS, key) ? SOURCE_LABELS[key] : raw;
+      }
+
       const VALID_STATUS_CLASSES = new Set(["queued", "running", "passed", "failed", "blocked", "skipped"]);
       function safeStatusClass(status) {
         const s = String(status || "queued").toLowerCase();
@@ -593,7 +622,7 @@
       function statusBadgeHtml(status) {
         const s = safeStatusClass(status);
         const pulse = s === "running" ? '<span class="pulse" aria-hidden="true"></span>' : "";
-        return `<span class="badge status-${s}">${pulse}${esc(status || "queued")}</span>`;
+        return `<span class="badge status-${s}">${pulse}${esc(statusLabel(status || "queued"))}</span>`;
       }
 
       function formatDuration(startIso, endIso, fallbackSeconds) {
@@ -628,14 +657,14 @@
       function renderRunSelector() {
         const runs = state.runs || [];
         if (!runs.length) {
-          el.runSelect.innerHTML = '<option value="">No runs</option>';
+          el.runSelect.innerHTML = '<option value="">暂无运行</option>';
           el.runSelect.disabled = true;
           return;
         }
         el.runSelect.disabled = false;
         el.runSelect.innerHTML = runs.map((r) => {
           const selected = r.run_id === state.selectedRunId ? " selected" : "";
-          return `<option value="${esc(r.run_id)}"${selected}>${esc(r.title)} (${esc(r.run_id)}) [${esc(r.status)}]</option>`;
+          return `<option value="${esc(r.run_id)}"${selected}>${esc(r.title)} (${esc(r.run_id)}) [${esc(statusLabel(r.status))}]</option>`;
         }).join("");
       }
 
@@ -654,7 +683,7 @@
         el.runTitle.textContent = run.title || run.run_id;
         const safeRunStatus = safeStatusClass(run.status);
         el.runStatusBadge.className = `badge status-${safeRunStatus}`;
-        el.runStatusBadge.innerHTML = (safeRunStatus === "running" ? '<span class="pulse" aria-hidden="true"></span>' : "") + esc(run.status || "queued");
+        el.runStatusBadge.innerHTML = (safeRunStatus === "running" ? '<span class="pulse" aria-hidden="true"></span>' : "") + esc(statusLabel(run.status || "queued"));
         el.runIdText.textContent = run.run_id;
         el.runElapsedText.textContent = formatDuration(run.started_at || run.created_at, run.finished_at);
         el.runCreatedText.textContent = formatShortTime(run.created_at);
@@ -669,8 +698,8 @@
         const total = tasks.length;
         const doneCount = counts.passed + counts.skipped;
         el.progressSummaryText.textContent = total
-          ? `${doneCount}/${total} complete`
-          : "No planned tasks (event-driven run)";
+          ? `已完成 ${doneCount}/${total}`
+          : "暂无预设任务（事件驱动运行）";
 
         const order = ["passed", "running", "failed", "blocked", "skipped"];
         el.progressBar.innerHTML = total
@@ -681,7 +710,7 @@
           : "";
 
         el.countsRow.innerHTML = ["passed", "running", "queued", "failed", "blocked", "skipped"]
-          .map((k) => `<span class="muted">${esc(k)}: <strong style="color:var(--text)">${counts[k] || 0}</strong></span>`)
+          .map((k) => `<span class="muted">${esc(statusLabel(k))}：<strong style="color:var(--text)">${counts[k] || 0}</strong></span>`)
           .join("");
       }
 
@@ -693,27 +722,27 @@
 
         const currentTaskFilter = el.filterTask.value;
         const taskIds = tasks.map((t) => t.id);
-        el.filterTask.innerHTML = '<option value="">All tasks</option>' +
+        el.filterTask.innerHTML = '<option value="">全部任务</option>' +
           taskIds.map((id) => `<option value="${esc(id)}"${id === currentTaskFilter ? " selected" : ""}>${esc(id)}</option>`).join("") +
           '<option value="__run__"' + (currentTaskFilter === "__run__" ? " selected" : "") + '>__run__</option>';
 
         if (!tasks.length) {
-          el.tasksBody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:20px;">No tasks defined in plan. Events emitted with task IDs will appear here automatically.</td></tr>';
+          el.tasksBody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:20px;">计划中尚未定义任务，附带 task_id 的事件将自动显示在此处。</td></tr>';
           return;
         }
 
         el.tasksBody.innerHTML = tasks.map((t, idx) => {
           const deps = (t.depends_on || []).length
             ? t.depends_on.map((d) => `<span class="chip">${esc(d)}</span>`).join("")
-            : '<span class="muted mono" style="font-size:12px;">root</span>';
+            : '<span class="muted mono" style="font-size:12px;">无依赖</span>';
 
           const gatesChips = (t.gates || []).map((g) => `<span class="chip">${esc(g)}</span>`).join("");
-          const gates = gatesChips ? `<div class="task-sub">gates: ${gatesChips}</div>` : "";
+          const gates = gatesChips ? `<div class="task-sub">门禁：${gatesChips}</div>` : "";
 
-          const scopeText = (t.write_scope || []).length ? t.write_scope.join(", ") : "read-only";
+          const scopeText = (t.write_scope || []).length ? t.write_scope.join(", ") : "只读";
           const roleChip = t.is_writer
-            ? `<span class="chip chip-writer" title="${esc(scopeText)}">writer</span>`
-            : `<span class="chip chip-ro">read-only</span>`;
+            ? `<span class="chip chip-writer" title="${esc(scopeText)}">写入者</span>`
+            : `<span class="chip chip-ro">只读</span>`;
           const scopeSub = (t.write_scope || []).length
             ? `<div class="task-sub mono">${esc(scopeText)}</div>`
             : "";
@@ -766,7 +795,7 @@
         el.eventCountLabel.textContent = `(${filtered.length}/${(state.events || []).length})`;
 
         if (!filtered.length) {
-          el.timeline.innerHTML = '<div class="empty-state" style="padding:28px;">No matching events recorded yet.</div>';
+          el.timeline.innerHTML = '<div class="empty-state" style="padding:28px;">暂无匹配的事件记录。</div>';
           return;
         }
 
@@ -774,12 +803,12 @@
           const detailsObj = ev.details && typeof ev.details === "object" ? ev.details : {};
           const hasDetails = Object.keys(detailsObj).length > 0;
           const detailsHtml = hasDetails
-            ? `<details><summary>details</summary><pre class="json-details">${esc(JSON.stringify(detailsObj, null, 2))}</pre></details>`
+            ? `<details><summary>详情</summary><pre class="json-details">${esc(JSON.stringify(detailsObj, null, 2))}</pre></details>`
             : "";
           const stepHtml = ev.step ? `<div class="event-step">${esc(ev.step)}</div>` : "";
           return `<div class="event-row">
             <div class="mono muted" title="${esc(ev.timestamp)}">${esc(formatShortTime(ev.timestamp))}</div>
-            <div class="source-tag">${esc(ev.source)}</div>
+            <div class="source-tag" title="${esc(ev.source)}">${esc(sourceLabel(ev.source))}</div>
             <div class="mono" style="overflow:hidden;text-overflow:ellipsis;" title="${esc(ev.task_id)}">${esc(ev.task_id)}</div>
             <div>${statusBadgeHtml(ev.status)}</div>
             <div class="event-msg">
@@ -831,7 +860,7 @@
           state.reconnectTimer = null;
         }
 
-        setConnection("", "Connecting…");
+        setConnection("", "连接中…");
         const params = new URLSearchParams();
         if (state.selectedRunId) params.set("run_id", state.selectedRunId);
         if (state.lastSeq > 0) params.set("after_seq", String(state.lastSeq));
@@ -840,11 +869,11 @@
         state.eventSource = es;
 
         es.onopen = () => {
-          setConnection("live", "Live SSE");
+          setConnection("live", "SSE 已连接");
         };
 
         es.addEventListener("state", (msg) => {
-          setConnection("live", "Live SSE");
+          setConnection("live", "SSE 已连接");
           try {
             const snap = JSON.parse(msg.data);
             applyStateSnapshot(snap);
@@ -852,7 +881,7 @@
         });
 
         es.addEventListener("event", (msg) => {
-          setConnection("live", "Live SSE");
+          setConnection("live", "SSE 已连接");
           try {
             const ev = JSON.parse(msg.data);
             const seq = Number(ev.seq || 0);
@@ -868,7 +897,7 @@
         });
 
         es.onerror = () => {
-          setConnection("reconnecting", "Reconnecting…");
+          setConnection("reconnecting", "重新连接中…");
           es.close();
           state.eventSource = null;
           state.reconnectTimer = setTimeout(() => {
