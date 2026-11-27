@@ -1,8 +1,8 @@
-# MoviePilot-App（iOS · Android · HarmonyOS NEXT 全原生客户端）
+# MoviePilot Monorepo（全原生三端客户端 + Server 源码）
 
-MoviePilot 官方单仓三端全原生移动与大屏客户端，基于单一事实源（`shared/`）与 Rust 共享业务内核（`shared/core-rust/`），同时驱动 **iOS / iPadOS（SwiftUI + Liquid Glass）**、**Android（Jetpack Compose + Material 3 Expressive）** 与 **HarmonyOS NEXT（ArkTS / ArkUI + 动态光感材质）**，直接对接 MoviePilot V3 后端 REST/SSE API，拒绝跨端套壳与主流程 WebView。
+本仓库现为包含 **MoviePilot 全原生三端客户端**（`ios/`、`android/`、`harmony/`、`shared/`）与 **MoviePilot 服务端生态源码**（`server/`）的单一 Monorepo。客户端基于单一事实源（`shared/`）与 Rust 共享业务内核（`shared/core-rust/`），同时驱动 **iOS / iPadOS（SwiftUI + Liquid Glass）**、**Android（Jetpack Compose + Material 3 Expressive）** 与 **HarmonyOS NEXT（ArkTS / ArkUI + 动态光感材质）**，直接对接 MoviePilot V3 后端 REST/SSE API，拒绝跨端套壳与主流程 WebView；服务端侧通过全历史 `git subtree` 统一纳管后端、Web 前端与官方插件仓库源码。
 
-👉 **[查看三端实测界面图册（iOS 61 张 · Android 28 张 · HarmonyOS 41 张）](screenshots/README.md)**
+👉 **[查看三端实测界面图册（iOS 61 张 · Android 28 张 · HarmonyOS 41 张）](screenshots/README.md)** · **[查看 Server Monorepo 说明](server/README.md)**
 
 ## 仓库目录结构
 
@@ -19,9 +19,24 @@ MoviePilot-App/
 ├── ios/                               # iOS 16+ / iPadOS / iOS 26+ 全原生 SwiftUI 客户端与 WidgetKit
 ├── android/                           # Android 10+（API 29~35）17 模块 Jetpack Compose 客户端与 Glance 微件
 ├── harmony/                           # HarmonyOS NEXT（API 12~26）16 模块纯血 ArkTS/ArkUI 客户端与服务卡片
+├── server/                            # 通过全历史 git subtree 集成的 MoviePilot 服务端生态源码
+│   ├── README.md                      # Server 目录结构、subtree 同步命令、自定义插件位置与许可证边界
+│   ├── MoviePilot/                    # MoviePilot V3 后端源码（upstream-server v3）
+│   ├── MoviePilot-Frontend/           # MoviePilot V3 前端源码（upstream-frontend v3）
+│   └── MoviePilot-Plugins/            # MoviePilot 官方插件仓库源码（upstream-plugins main）
 ├── tools/                             # SSOT 同步器、Rust 跨端交叉编译、IPA/APK/HAP 打包校验工具链
 └── screenshots/                       # iOS / Android / HarmonyOS 真机与模拟器实测截图图册
 ```
+
+## Server 源码工作区（`server/`）
+
+`server/` 目录通过不带 `--squash` 的全历史 `git subtree` 方式导入并维护以下三个上游仓库，保留完整提交历史与各自的 `LICENSE` 文件，不引入嵌套 `.git` 仓库或 submodule：
+
+- `server/MoviePilot`：对接 `upstream-server`（`v3` 分支）的后端主仓库；
+- `server/MoviePilot-Frontend`：对接 `upstream-frontend`（`v3` 分支）的 Web 前端仓库；
+- `server/MoviePilot-Plugins`：对接 `upstream-plugins`（`main` 分支）的插件仓库（自定义插件 `OmniHubAgentBridge` 位于 `server/MoviePilot-Plugins/plugins.v3/omnihubagentbridge/`）。
+
+后续上游同步方式、目录约定、许可证边界与安全隔离要求（禁止在 `server/` 下存放凭据或运行期数据）详见 [server/README.md](server/README.md)。
 
 ## 核心特性与三端原生设计
 
@@ -99,6 +114,7 @@ hdc shell aa start -a EntryAbility -b com.moviepilot.app
 
 ## 许可证
 
-MoviePilot-App 采用 [GNU General Public License v3.0（GPL-3.0-only）](LICENSE)。
+- 客户端主体采用 [GNU General Public License v3.0（GPL-3.0-only）](LICENSE)。
+- `server/` 下通过 `git subtree` 引入的上游组件各自保留其原始许可证（`server/MoviePilot` 为 GPL-3.0，`server/MoviePilot-Frontend` 为 MIT，`server/MoviePilot-Plugins` 为 GPL-3.0），详见 [server/README.md](server/README.md)。
 
 特别说明：UI 设计风格参考了 [Rex iOS App](https://rexnow.tv)。
