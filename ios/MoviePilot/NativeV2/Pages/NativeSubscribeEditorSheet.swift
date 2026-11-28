@@ -441,6 +441,7 @@ struct NativeSubscribeEditorSheet: View {
 
   // MARK: - 网络加载与保存
 
+  /// 顺序加载订阅详情与可选配置，避免并发子任务退出阶段触发运行时冲突。
   private func load() async {
     isLoading = true
     loadFailed = false
@@ -448,34 +449,30 @@ struct NativeSubscribeEditorSheet: View {
     defer { isLoading = false }
     do {
       let detailEndpoint = try APIEndpoint(path: ["subscribe", String(subscribeID)])
-      async let detailTask = session.request(
+      let detail = try await session.request(
         detailEndpoint, as: NativeSubscribeDetailRaw.self, requiring: .init(category: .subscribe)
       ).value
-      async let clientsTask: [NativeSubscribeClientSummary]? = {
-        guard let ep = try? APIEndpoint(path: ["download", "clients"]) else { return nil }
-        return try? await session.request(ep, as: [NativeSubscribeClientSummary].self).value
-      }()
-      async let sitesTask: [NativeSubSiteOption]? = {
-        guard let ep = try? APIEndpoint(path: ["site"], trailingSlash: true) else { return nil }
-        return try? await session.request(ep, as: [NativeSubSiteOption].self).value
-      }()
-      async let groupsTask: [String]? = {
-        guard
-          let ep = try? APIEndpoint(
-            path: ["rule", "groups"], query: [URLQueryItem(name: "include_usage", value: "false")])
-        else { return nil }
-        return try? await session.request(ep, as: NativeSubRuleGroupsBox.self).value.names
-      }()
-      async let pathsTask: [String]? = {
-        guard let ep = try? APIEndpoint(path: ["download", "paths"]) else { return nil }
-        let list = try? await session.request(ep, as: [NativeSubPathBrief].self).value
-        return list?.compactMap { $0.downloadPath ?? $0.savePath }.filter { !$0.isEmpty }
-      }()
-
-      let (detail, clients, loadedSites, loadedGroups, loadedPaths) = await (
-        try detailTask, clientsTask, sitesTask, groupsTask, pathsTask
-      )
       try Task.checkCancellation()
+
+      let clients = try await loadOptional {
+        let ep = try APIEndpoint(path: ["download", "clients"])
+        return try await session.request(ep, as: [NativeSubscribeClientSummary].self).value
+      }
+      let loadedSites = try await loadOptional {
+        let ep = try APIEndpoint(path: ["site"], trailingSlash: true)
+        return try await session.request(ep, as: [NativeSubSiteOption].self).value
+      }
+      let loadedGroups = try await loadOptional {
+        let ep = try APIEndpoint(
+          path: ["rule", "groups"], query: [URLQueryItem(name: "include_usage", value: "false")])
+        return try await session.request(ep, as: NativeSubRuleGroupsBox.self).value.names
+      }
+      let loadedPaths = try await loadOptional {
+        let ep = try APIEndpoint(path: ["download", "paths"])
+        let list = try await session.request(ep, as: [NativeSubPathBrief].self).value
+        return list.compactMap { $0.downloadPath ?? $0.savePath }.filter { !$0.isEmpty }
+      }
+
       let snapshot = NativeSubscribeDetailDraft(raw: detail)
       loaded = snapshot
       draft = snapshot
@@ -487,6 +484,22 @@ struct NativeSubscribeEditorSheet: View {
       return
     } catch {
       loadFailed = true
+    }
+  }
+
+  /// 顺序加载单个可选配置端点；保留取消语义并将其他单端点错误降级为空结果。
+  private func loadOptional<Value: Sendable>(
+    _ operation: () async throws -> Value
+  ) async throws -> Value? {
+    do {
+      let value = try await operation()
+      try Task.checkCancellation()
+      return value
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      try Task.checkCancellation()
+      return nil
     }
   }
 

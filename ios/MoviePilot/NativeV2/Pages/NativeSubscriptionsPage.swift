@@ -18,6 +18,22 @@ struct NativeSubscriptionsPage: View {
     var id: String { rawValue }
   }
 
+  /// 订阅卡片单通道弹窗类型，确保同层级仅挂载一个 `.sheet(item:)` 避免并发触发冲突。
+  private enum ActiveSheet: Identifiable {
+    case files(NativeSubscribeItem)
+    case editor(NativeSubscribeItem)
+
+    /// 区分同一订阅记录的文件详情与规则编辑弹窗标识。
+    var id: String {
+      switch self {
+      case .files(let item):
+        "files-\(item.id)"
+      case .editor(let item):
+        "editor-\(item.id)"
+      }
+    }
+  }
+
   /// 订阅排序方式。
   private enum SortMode: String, CaseIterable, Identifiable {
     case defaultOrder = "默认顺序"
@@ -54,9 +70,8 @@ struct NativeSubscriptionsPage: View {
   @State private var loadFailed = false
   @State private var attempt = 0
   @State private var mutatingID: Int?
-  @State private var viewingFilesItem: NativeSubscribeItem?
+  @State private var activeSheet: ActiveSheet?
   @State private var detailDestination: NativeMediaIdentity?
-  @State private var editingItem: NativeSubscribeItem?
   @State private var pendingDelete: NativeSubscribeItem?
   @State private var feedback: NativeSubscribeFeedback?
 
@@ -157,19 +172,23 @@ struct NativeSubscriptionsPage: View {
         NativeMediaDetailPage(session: session, identity: identity)
       }
     }
-    .sheet(item: $viewingFilesItem) { item in
-      NativeSubscribeFilesSheet(
-        session: session, subscribeID: item.id, fallbackTitle: item.displayTitle
-      )
-      .nativeAdaptiveSheetSizing()
-    }
-    .sheet(item: $editingItem) { item in
-      NativeSubscribeEditorSheet(session: session, subscribeID: item.id, title: item.displayTitle) {
-        feedback = NativeSubscribeFeedback(isError: false, message: "订阅规则已更新。")
-        NativePageDataCache.shared.remove("subscriptions|list", session: session)
-        attempt += 1
+    .sheet(item: $activeSheet) { sheet in
+      switch sheet {
+      case .files(let item):
+        NativeSubscribeFilesSheet(
+          session: session, subscribeID: item.id, fallbackTitle: item.displayTitle
+        )
+        .nativeAdaptiveSheetSizing()
+      case .editor(let item):
+        NativeSubscribeEditorSheet(
+          session: session, subscribeID: item.id, title: item.displayTitle
+        ) {
+          feedback = NativeSubscribeFeedback(isError: false, message: "订阅规则已更新。")
+          NativePageDataCache.shared.remove("subscriptions|list", session: session)
+          attempt += 1
+        }
+        .nativeAdaptiveSheetSizing()
       }
-      .nativeAdaptiveSheetSizing()
     }
     .alert(
       "取消订阅",
@@ -575,7 +594,14 @@ struct NativeSubscriptionsPage: View {
     let isMutating = mutatingID == item.id
     return CinematicPanel(padding: 13) {
       HStack(alignment: .top, spacing: 13) {
-        posterView(poster, vote: item.vote)
+        Button {
+          activeSheet = .files(item)
+        } label: {
+          posterView(poster, vote: item.vote)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看 \(item.displayTitle) 文件详情")
+        .accessibilityIdentifier("native-subscribe-poster-\(item.id)")
 
         VStack(alignment: .leading, spacing: 7) {
           HStack(alignment: .top, spacing: 8) {
@@ -637,7 +663,7 @@ struct NativeSubscriptionsPage: View {
               accessibilityLabel: "编辑订阅规则",
               accessibilityID: "native-subscribe-edit-\(item.id)"
             ) {
-              editingItem = item
+              activeSheet = .editor(item)
             }
 
             cardActionButton(
@@ -646,7 +672,7 @@ struct NativeSubscriptionsPage: View {
               accessibilityLabel: "查看订阅文件详情",
               accessibilityID: "native-subscribe-files-\(item.id)"
             ) {
-              viewingFilesItem = item
+              activeSheet = .files(item)
             }
 
             Spacer(minLength: 0)
@@ -656,12 +682,9 @@ struct NativeSubscriptionsPage: View {
       }
     }
     .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-    .onTapGesture {
-      viewingFilesItem = item
-    }
     .contextMenu {
       Button {
-        viewingFilesItem = item
+        activeSheet = .files(item)
       } label: {
         Label("文件详情", systemImage: "doc.text.magnifyingglass")
       }
@@ -673,7 +696,7 @@ struct NativeSubscriptionsPage: View {
         }
       }
       Button {
-        editingItem = item
+        activeSheet = .editor(item)
       } label: {
         Label("编辑订阅规则", systemImage: "slider.horizontal.3")
       }

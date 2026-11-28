@@ -1331,6 +1331,11 @@ final class NativeV2EntryTests: XCTestCase {
     let app = try await signInToNativeBusiness()
     defer { app.terminate() }
 
+    let laterBtn = app.buttons["以后"].firstMatch
+    if laterBtn.waitForExistence(timeout: 3.0) {
+      laterBtn.tap()
+    }
+
     openOverflowItem("native-workspace-subscriptions", app: app)
     XCTAssertTrue(app.scrollViews["native-subscriptions-scroll"].waitForExistence(timeout: 10))
     XCTAssertTrue(
@@ -1339,10 +1344,11 @@ final class NativeV2EntryTests: XCTestCase {
 
     let editCard = app.descendants(matching: .any)["native-subscribe-card-702"].firstMatch
     XCTAssertTrue(editCard.waitForExistence(timeout: 10))
-    editCard.press(forDuration: 1.0)
-    let editMenu = app.buttons["编辑订阅规则"]
-    XCTAssertTrue(editMenu.waitForExistence(timeout: 8))
-    editMenu.tap()
+    let editRuleBtn = editCard.buttons.matching(
+      NSPredicate(format: "identifier BEGINSWITH 'native-subscribe-edit-'")
+    ).firstMatch
+    XCTAssertTrue(editRuleBtn.waitForExistence(timeout: 8))
+    tap(editRuleBtn, app: app)
     XCTAssertTrue(app.scrollViews["native-subscribe-editor-scroll"].waitForExistence(timeout: 10))
     let saveBtn = app.buttons["native-subscribe-editor-save"]
     XCTAssertTrue(saveBtn.waitForExistence(timeout: 8))
