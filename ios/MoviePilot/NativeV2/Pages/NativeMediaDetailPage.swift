@@ -4,6 +4,474 @@ import MoviePilotCore
 import MoviePilotSession
 import SwiftUI
 
+/// 免配置多来源评分聚合查询参数。
+struct NativeMediaRatingsQuery: Sendable {
+  let source: String?
+  let mediaID: String?
+  let type: String?
+  let title: String?
+  let year: String?
+  let tmdbID: String?
+  let imdbID: String?
+  let doubanID: String?
+  let bangumiID: String?
+  let anilistID: String?
+  let seedVote: Double?
+  let criticRating: Double?
+  let serverRatings: [MediaServerRatingDTO]
+  let serverItemID: String?
+  let serverName: String?
+  let genres: [String]
+  let originalLanguage: String?
+  let alreadyLoadedPrimarySource: Bool
+
+  init(
+    source: String? = nil,
+    mediaID: String? = nil,
+    type: String? = nil,
+    title: String? = nil,
+    year: String? = nil,
+    tmdbID: String? = nil,
+    imdbID: String? = nil,
+    doubanID: String? = nil,
+    bangumiID: String? = nil,
+    anilistID: String? = nil,
+    seedVote: Double? = nil,
+    criticRating: Double? = nil,
+    serverRatings: [MediaServerRatingDTO] = [],
+    serverItemID: String? = nil,
+    serverName: String? = nil,
+    genres: [String] = [],
+    originalLanguage: String? = nil,
+    alreadyLoadedPrimarySource: Bool = false
+  ) {
+    self.source = source
+    self.mediaID = mediaID
+    self.type = type
+    self.title = title
+    self.year = year
+    self.tmdbID = tmdbID
+    self.imdbID = imdbID
+    self.doubanID = doubanID
+    self.bangumiID = bangumiID
+    self.anilistID = anilistID
+    self.seedVote = seedVote
+    self.criticRating = criticRating
+    self.serverRatings = serverRatings
+    self.serverItemID = serverItemID
+    self.serverName = serverName
+    self.genres = genres
+    self.originalLanguage = originalLanguage
+    self.alreadyLoadedPrimarySource = alreadyLoadedPrimarySource
+  }
+}
+
+/// 会话级免配置多源评分聚合与缓存中心（自动并发聚合 IMDb / TMDB / 烂番茄 / 豆瓣 / Bangumi）。
+@MainActor
+final class NativeMediaRatingsStore {
+  static let shared = NativeMediaRatingsStore()
+
+  private var cache: [String: [NativeMediaRatingBadge]] = [:]
+  private var inFlight: [String: Task<[NativeMediaRatingBadge], Never>] = [:]
+
+  private struct ProbeMediaInfo: Decodable, Sendable {
+    let mediaSource: String?
+    let type: String?
+    let title: String?
+    let year: String?
+    let tmdbID: Int?
+    let imdbID: String?
+    let doubanID: String?
+    let bangumiID: Int?
+    let anilistID: Int?
+    let voteAverage: Double?
+    let originalLanguage: String?
+    let genres: [MediaNamedTag]?
+
+    private enum CodingKeys: String, CodingKey {
+      case type, title, overview, genres
+      case mediaSource = "media_source"
+      case year
+      case tmdbID = "tmdb_id"
+      case imdbID = "imdb_id"
+      case doubanID = "douban_id"
+      case bangumiID = "bangumi_id"
+      case anilistID = "anilist_id"
+      case voteAverage = "vote_average"
+      case originalLanguage = "original_language"
+    }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      mediaSource = try? c.decodeIfPresent(String.self, forKey: .mediaSource)
+      type = try? c.decodeIfPresent(String.self, forKey: .type)
+      title = try? c.decodeIfPresent(String.self, forKey: .title)
+      year = (try? c.decodeIfPresent(MediaServerFlexibleScalar.self, forKey: .year))?.value
+      tmdbID =
+        (try? c.decodeIfPresent(Int.self, forKey: .tmdbID))
+        ?? (try? c.decodeIfPresent(String.self, forKey: .tmdbID)).flatMap(Int.init)
+      imdbID = try? c.decodeIfPresent(String.self, forKey: .imdbID)
+      doubanID = (try? c.decodeIfPresent(MediaServerFlexibleScalar.self, forKey: .doubanID))?.value
+      bangumiID =
+        (try? c.decodeIfPresent(Int.self, forKey: .bangumiID))
+        ?? (try? c.decodeIfPresent(String.self, forKey: .bangumiID)).flatMap(Int.init)
+      anilistID =
+        (try? c.decodeIfPresent(Int.self, forKey: .anilistID))
+        ?? (try? c.decodeIfPresent(String.self, forKey: .anilistID)).flatMap(Int.init)
+      voteAverage = try? c.decodeIfPresent(Double.self, forKey: .voteAverage)
+      originalLanguage = try? c.decodeIfPresent(String.self, forKey: .originalLanguage)
+      genres = try? c.decodeIfPresent([MediaNamedTag].self, forKey: .genres)
+    }
+  }
+
+  private struct RecognizeEnvelope: Decodable, Sendable {
+    let mediaInfo: ProbeMediaInfo?
+
+    private enum CodingKeys: String, CodingKey {
+      case mediaInfo = "media_info"
+    }
+  }
+
+  /// 基于当前手头已有的单一或媒体库评分立即构造零延迟初始微标列表。
+  static func seedBadges(
+    source: String?,
+    voteAverage: Double?,
+    criticRating: Double? = nil,
+    serverRatings: [MediaServerRatingDTO] = []
+  ) -> [NativeMediaRatingBadge] {
+    var bySource: [NativeMediaRatingBadge.Source: String] = [:]
+    for item in serverRatings {
+      guard let mapped = NativeMediaRatingBadge.mapSource(item.source) else { continue }
+      let formatted =
+        item.scale == "percent"
+        ? NativeMediaRatingBadge.formatPercent(item.value)
+        : NativeMediaRatingBadge.formatTenScale(item.value)
+      if let formatted, bySource[mapped] == nil {
+        bySource[mapped] = formatted
+      }
+    }
+    if bySource[.rottenTomatoes] == nil,
+      let rtText = NativeMediaRatingBadge.formatPercent(criticRating)
+    {
+      bySource[.rottenTomatoes] = rtText
+    }
+    if let text = NativeMediaRatingBadge.formatTenScale(voteAverage) {
+      let mapped = NativeMediaRatingBadge.mapSource(source) ?? .community
+      if bySource[mapped] == nil {
+        bySource[mapped] = text
+      }
+    }
+    return orderedBadges(from: bySource)
+  }
+
+  private static func orderedBadges(
+    from map: [NativeMediaRatingBadge.Source: String]
+  ) -> [NativeMediaRatingBadge] {
+    let primaryOrder: [NativeMediaRatingBadge.Source] = [
+      .imdb, .tmdb, .rottenTomatoes, .douban, .bangumi, .anilist,
+    ]
+    var result: [NativeMediaRatingBadge] = []
+    for src in primaryOrder {
+      if let val = map[src] {
+        result.append(NativeMediaRatingBadge(source: src, displayText: val))
+      }
+    }
+    let hasTenPointNamedSource = result.contains { $0.source != .rottenTomatoes }
+    if !hasTenPointNamedSource, let comm = map[.community] {
+      result.insert(NativeMediaRatingBadge(source: .community, displayText: comm), at: 0)
+    }
+    return result
+  }
+
+  nonisolated private static func cleanID(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !trimmed.isEmpty, trimmed != "0",
+      trimmed.lowercased() != "null", trimmed.lowercased() != "none"
+    else { return nil }
+    if let colonIdx = trimmed.lastIndex(of: ":") {
+      let tail = String(trimmed[trimmed.index(after: colonIdx)...])
+      return tail.isEmpty ? nil : tail
+    }
+    return trimmed
+  }
+
+  private func cacheKey(session: NativeSession, query: NativeMediaRatingsQuery) -> String {
+    let typePart = MediaSummaryItem.normalizeMediaType(query.type) ?? "电影"
+    let identityPart: String
+    if let tmdb = Self.cleanID(query.tmdbID) {
+      identityPart = "tmdb:\(tmdb)"
+    } else if let imdb = Self.cleanID(query.imdbID) {
+      identityPart = "imdb:\(imdb)"
+    } else if let douban = Self.cleanID(query.doubanID) {
+      identityPart = "douban:\(douban)"
+    } else if let mediaID = Self.cleanID(query.mediaID) {
+      let srcPrefix = (query.source ?? "src").lowercased()
+      identityPart = "\(srcPrefix):\(mediaID)"
+    } else {
+      identityPart = "title:\(query.title ?? "")|\(query.year ?? "")"
+    }
+    return "\(session.scope.instanceID.uuidString)|\(typePart)|\(identityPart)"
+  }
+
+  /// 命中内存缓存时直接返回已聚合的多元评分。
+  func cachedRatings(
+    session: NativeSession, query: NativeMediaRatingsQuery
+  ) -> [NativeMediaRatingBadge]? {
+    cache[cacheKey(session: session, query: query)]
+  }
+
+  /// 异步并发补齐零配置多源评分（IMDb / TMDB / 豆瓣 / Bangumi / 媒体库烂番茄新鲜度）。
+  func resolveRatings(
+    session: NativeSession,
+    query: NativeMediaRatingsQuery,
+    forceRefresh: Bool = false
+  ) async -> [NativeMediaRatingBadge] {
+    let key = cacheKey(session: session, query: query)
+    if !forceRefresh, let hit = cache[key], !hit.isEmpty {
+      return hit
+    }
+    if !forceRefresh, let running = inFlight[key] {
+      return await running.value
+    }
+
+    let task = Task<[NativeMediaRatingBadge], Never> { @MainActor in
+      let badges = await self.performResolve(session: session, query: query)
+      if !badges.isEmpty {
+        self.cache[key] = badges
+      }
+      self.inFlight.removeValue(forKey: key)
+      return badges
+    }
+    inFlight[key] = task
+    return await task.value
+  }
+
+  private func performResolve(
+    session: NativeSession,
+    query: NativeMediaRatingsQuery
+  ) async -> [NativeMediaRatingBadge] {
+    let normalizedType = MediaSummaryItem.normalizeMediaType(query.type) ?? "电影"
+    var scores: [NativeMediaRatingBadge.Source: String] = [:]
+    for badge in Self.seedBadges(
+      source: query.source,
+      voteAverage: query.seedVote,
+      criticRating: query.criticRating,
+      serverRatings: query.serverRatings
+    ) {
+      scores[badge.source] = badge.displayText
+    }
+
+    let normalizedSource = (query.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    var tmdbID = Self.cleanID(query.tmdbID)
+    if tmdbID == nil, normalizedSource == "themoviedb" || normalizedSource == "tmdb" {
+      tmdbID = Self.cleanID(query.mediaID)
+    }
+    var imdbID = Self.cleanID(query.imdbID)
+    if imdbID == nil, normalizedSource == "imdb" {
+      imdbID = Self.cleanID(query.mediaID)
+    }
+    var doubanID = Self.cleanID(query.doubanID)
+    if doubanID == nil, normalizedSource == "douban" {
+      doubanID = Self.cleanID(query.mediaID)
+    }
+    var bangumiID = Self.cleanID(query.bangumiID)
+    if bangumiID == nil, normalizedSource == "bangumi" {
+      bangumiID = Self.cleanID(query.mediaID)
+    }
+    var title = query.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    var year = query.year?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    var genres = query.genres
+    var originalLanguage = query.originalLanguage
+
+    // 1. 若缺少 IMDb ID 或 TMDB 分数且已知 TMDB ID（且调用方尚未拉取过 TMDB 源详情），先拉一次 TMDB 详情同时拿 TMDB 分与 IMDb ID。
+    let primaryIsTmdb = normalizedSource == "themoviedb" || normalizedSource == "tmdb"
+    if let currentTmdbID = tmdbID,
+      !(query.alreadyLoadedPrimarySource && primaryIsTmdb),
+      scores[.tmdb] == nil || imdbID == nil
+    {
+      if let tmdbProbe = await Self.fetchMediaByID(
+        session: session, source: "themoviedb", mediaID: currentTmdbID, typeName: normalizedType
+      ) {
+        if scores[.tmdb] == nil,
+          let text = NativeMediaRatingBadge.formatTenScale(tmdbProbe.voteAverage)
+        {
+          scores[.tmdb] = text
+        }
+        if imdbID == nil, let foundImdb = Self.cleanID(tmdbProbe.imdbID) {
+          imdbID = foundImdb
+        }
+        if doubanID == nil, let foundDouban = Self.cleanID(tmdbProbe.doubanID) {
+          doubanID = foundDouban
+        }
+        if title.isEmpty, let t = tmdbProbe.title, !t.isEmpty { title = t }
+        if year.isEmpty, let y = tmdbProbe.year, !y.isEmpty { year = y }
+        if genres.isEmpty, let g = tmdbProbe.genres {
+          genres = g.compactMap(\.name).filter { !$0.isEmpty }
+        }
+        if originalLanguage == nil { originalLanguage = tmdbProbe.originalLanguage }
+      }
+    }
+
+    let isAnime =
+      normalizedSource == "bangumi" || normalizedSource == "anilist"
+      || ((originalLanguage?.lowercased() == "ja")
+        && genres.contains(where: { $0.contains("动画") || $0.lowercased().contains("animation") }))
+
+    let capturedImdbID = imdbID
+    let capturedDoubanID = doubanID
+    let capturedBangumiID = bangumiID
+    let capturedTitle = title
+    let capturedYear = year
+    let capturedServerItemID = Self.cleanID(query.serverItemID)
+    let capturedServerName = query.serverName
+    let needImdb = scores[.imdb] == nil
+    let needDouban = scores[.douban] == nil
+    let needBangumi = scores[.bangumi] == nil
+    let needServerCritic = scores[.rottenTomatoes] == nil && capturedServerItemID != nil
+
+    async let imdbScoreTask: String? = {
+      guard needImdb, let id = capturedImdbID, id.lowercased().hasPrefix("tt") else { return nil }
+      let info = await Self.fetchMediaByID(
+        session: session, source: "imdb", mediaID: id, typeName: normalizedType)
+      return NativeMediaRatingBadge.formatTenScale(info?.voteAverage)
+    }()
+
+    async let doubanScoreTask: String? = {
+      guard needDouban, !Task.isCancelled else { return nil }
+      if let id = capturedDoubanID {
+        let info = await Self.fetchMediaByID(
+          session: session, source: "douban", mediaID: id, typeName: normalizedType)
+        return NativeMediaRatingBadge.formatTenScale(info?.voteAverage)
+      }
+      guard !capturedTitle.isEmpty, !Task.isCancelled else { return nil }
+      return await Self.recognizeRatingByTitle(
+        session: session,
+        source: "douban",
+        title: capturedTitle,
+        year: capturedYear,
+        expectedType: normalizedType
+      )
+    }()
+
+    async let bangumiScoreTask: String? = {
+      guard needBangumi, !Task.isCancelled else { return nil }
+      if let id = capturedBangumiID {
+        let info = await Self.fetchMediaByID(
+          session: session, source: "bangumi", mediaID: id, typeName: normalizedType)
+        return NativeMediaRatingBadge.formatTenScale(info?.voteAverage)
+      }
+      guard isAnime, !capturedTitle.isEmpty, !Task.isCancelled else { return nil }
+      return await Self.recognizeRatingByTitle(
+        session: session,
+        source: "bangumi",
+        title: capturedTitle,
+        year: capturedYear,
+        expectedType: normalizedType
+      )
+    }()
+
+    async let serverDetailTask: MediaServerItemDetailDTO? = {
+      guard needServerCritic, let srvItemID = capturedServerItemID else { return nil }
+      var q = [URLQueryItem(name: "itemid", value: srvItemID)]
+      if let srv = capturedServerName, !srv.isEmpty {
+        q.append(URLQueryItem(name: "server", value: srv))
+      }
+      guard let ep = try? APIEndpoint(path: ["mediaserver", "detail"], query: q, timeout: 12) else {
+        return nil
+      }
+      return try? await session.request(
+        ep, as: MediaServerItemDetailDTO.self, requiring: .init(category: .discovery)
+      ).value
+    }()
+
+    let (imdbText, doubanText, bangumiText, serverDetail) = await (
+      imdbScoreTask, doubanScoreTask, bangumiScoreTask, serverDetailTask
+    )
+    if let imdbText, scores[.imdb] == nil { scores[.imdb] = imdbText }
+    if let doubanText, scores[.douban] == nil { scores[.douban] = doubanText }
+    if let bangumiText, scores[.bangumi] == nil { scores[.bangumi] = bangumiText }
+    if let serverDetail {
+      for r in serverDetail.ratings {
+        guard let mapped = NativeMediaRatingBadge.mapSource(r.source), scores[mapped] == nil else {
+          continue
+        }
+        let formatted =
+          r.scale == "percent"
+          ? NativeMediaRatingBadge.formatPercent(r.value)
+          : NativeMediaRatingBadge.formatTenScale(r.value)
+        if let formatted { scores[mapped] = formatted }
+      }
+      if scores[.rottenTomatoes] == nil,
+        let rt = NativeMediaRatingBadge.formatPercent(serverDetail.criticRating)
+      {
+        scores[.rottenTomatoes] = rt
+      }
+    }
+
+    return Self.orderedBadges(from: scores)
+  }
+
+  nonisolated private static func fetchMediaByID(
+    session: NativeSession,
+    source: String,
+    mediaID: String,
+    typeName: String
+  ) async -> ProbeMediaInfo? {
+    guard
+      let endpoint = try? APIEndpoint(
+        path: ["media", mediaID],
+        query: [
+          URLQueryItem(name: "media_source", value: source),
+          URLQueryItem(name: "type_name", value: typeName),
+        ],
+        timeout: 15
+      )
+    else { return nil }
+    return try? await session.request(
+      endpoint, as: ProbeMediaInfo.self, requiring: .init(category: .discovery)
+    ).value
+  }
+
+  nonisolated private static func recognizeRatingByTitle(
+    session: NativeSession,
+    source: String,
+    title: String,
+    year: String,
+    expectedType: String
+  ) async -> String? {
+    let queryTitle = year.count >= 4 ? "\(title) \(year.prefix(4))" : title
+    guard
+      let endpoint = try? APIEndpoint(
+        path: ["media", "recognize"],
+        query: [
+          URLQueryItem(name: "title", value: queryTitle),
+          URLQueryItem(name: "media_source", value: source),
+        ],
+        timeout: 15
+      ),
+      let envelope = try? await session.request(
+        endpoint, as: RecognizeEnvelope.self, requiring: .init(category: .discovery)
+      ).value,
+      let media = envelope.mediaInfo,
+      let scoreText = NativeMediaRatingBadge.formatTenScale(media.voteAverage)
+    else { return nil }
+
+    if let matchedType = MediaSummaryItem.normalizeMediaType(media.type),
+      matchedType != expectedType
+    {
+      return nil
+    }
+    if year.count >= 4, let reqYear = Int(year.prefix(4)),
+      let gotYearStr = media.year, gotYearStr.count >= 4, let gotYear = Int(gotYearStr.prefix(4)),
+      abs(reqYear - gotYear) > 1
+    {
+      return nil
+    }
+    return scoreText
+  }
+}
+
 /// 原生影视详情页：全宽背景头图、订阅与媒体库状态操作栏、分季列表、演职员横栏与相似推荐。
 @MainActor
 struct NativeMediaDetailPage: View {
@@ -11,6 +479,7 @@ struct NativeMediaDetailPage: View {
   let identity: NativeMediaIdentity
 
   @State private var detail: MediaDetailPayload?
+  @State private var multiRatings: [NativeMediaRatingBadge] = []
   @State private var status = NativeMediaStatusSnapshot()
   @State private var subscribedRecordIDs: [Int: Int] = [:]
   @State private var credits: [MediaPersonSummary] = []
@@ -37,10 +506,13 @@ struct NativeMediaDetailPage: View {
   @State private var activeOmniHubRoute: OmniHubSearchRoute?
   @State private var isOmniHubRoutePresented = false
   // MARK: - OmniHub Hook End
+  @State private var heroFadeColor: Color?
+  @Namespace private var detailZoomNamespace
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @ObservedObject private var appearance = NativeAppearanceStore.shared
 
   /// 按当前认证会话直接加载单部影视详情、入库/订阅状态、演职员与推荐；头图采用与发现页一致的沉浸式固定背景、下拉延展、轻视差、渐进柔焦与六段无痕溶解。
@@ -234,11 +706,23 @@ struct NativeMediaDetailPage: View {
     }
     .sheet(item: $activeEditorTarget) { target in
       NativeSubscribeEditorSheet(
-        session: session, subscribeID: target.subscribeID, title: target.title
-      ) {
-        NativePageDataCache.shared.remove("subscriptions|list", session: session)
-        actionFeedback = NativeDetailActionFeedback(isError: false, message: "订阅规则已更新。")
-      }
+        session: session,
+        subscribeID: target.subscribeID,
+        title: target.title,
+        onSaved: {
+          NativePageDataCache.shared.remove("subscriptions|list", session: session)
+          actionFeedback = NativeDetailActionFeedback(isError: false, message: "订阅规则已更新。")
+          Task { await refreshStatusAfterSubscribeEdit() }
+        },
+        onDeleted: {
+          NativePageDataCache.shared.remove("subscriptions|list", session: session)
+          applyLocalSubscribeDeletion(season: target.season, subscribeID: target.subscribeID)
+          actionFeedback = NativeDetailActionFeedback(
+            isError: false,
+            message: target.season.map { "已取消第 \($0) 季订阅。" } ?? "已取消订阅。")
+          Task { await refreshStatusAfterSubscribeEdit(removedSeason: target.season) }
+        }
+      )
       .nativeAdaptiveSheetSizing()
     }
     .alert(
@@ -381,9 +865,9 @@ struct NativeMediaDetailPage: View {
     session.user.allows(.init(category: .subscribe))
   }
 
-  /// 当前账号具备 PT 资源搜索权限时展示直达资源搜索入口。
+  /// 当前账号具备 PT 资源搜索权限且后端未关闭资源搜索开关时展示直达资源搜索入口。
   private var canSearchResources: Bool {
-    session.user.allows(.init(category: .search))
+    session.user.allows(.init(category: .search)) && policyStore.isResourceSearchEnabled
   }
 
   private func smoothstep(_ t: CGFloat) -> CGFloat {
@@ -399,9 +883,9 @@ struct NativeMediaDetailPage: View {
   private func ambientSurface(progress: CGFloat) -> some View {
     ZStack {
       CinematicBackground()
-      if colorScheme == .dark {
-        Color(red: 10 / 255, green: 10 / 255, blue: 22 / 255)
-          .opacity(max(0, 1 - Double(progress) * 1.15) * 0.55)
+      if colorScheme == .dark && !appearance.pureBlackDark {
+        (heroFadeColor ?? Color(red: 12 / 255, green: 14 / 255, blue: 22 / 255))
+          .opacity(max(0, 1 - Double(progress) * 1.15) * 0.58)
       }
     }
   }
@@ -424,30 +908,42 @@ struct NativeMediaDetailPage: View {
     if let seedRef {
       let scrollUp = max(-scrollOffset, 0)
       let parallax = reduceMotion ? 0 : -min(scrollUp, height) * 0.08
+      let heroScale = MediaDetailHeroMotion.scrollUpScale(
+        scrollOffset: scrollOffset, heroHeight: height, reduceMotion: reduceMotion)
       let visibility = max(0, 1 - Double(eased) * 0.96)
       let isLight = colorScheme == .light
       let fadeBase =
         isLight
         ? NativeTheme.topVeilColor(for: .light, appearance: appearance)
-        : Color(red: 10 / 255, green: 10 / 255, blue: 22 / 255)
+        : (appearance.pureBlackDark
+          ? Color.black
+          : (heroFadeColor ?? Color(red: 12 / 255, green: 14 / 255, blue: 22 / 255)))
       ZStack(alignment: .bottom) {
         NativeMediaArtwork(
-          session: session, reference: seedRef, role: .backdrop, maximumWidth: 1280
+          session: session,
+          reference: seedRef,
+          role: .backdrop,
+          maximumWidth: 1280,
+          onImageResolved: { img in
+            heroFadeColor = NativePosterToneExtractor.velvetFadeColor(
+              for: img, cacheKey: "detail-seed|\(seedRef)")
+          }
         )
         .frame(width: width, height: backdropHeight)
+        .scaleEffect(heroScale, anchor: UnitPoint(x: 0.5, y: 0.38))
         .clipped()
         LinearGradient(
           stops: isLight
             ? [
-              .init(color: .clear, location: 0.48),
-              .init(color: fadeBase.opacity(0.42), location: 0.68),
-              .init(color: fadeBase.opacity(0.88), location: 0.86),
+              .init(color: .clear, location: 0.42),
+              .init(color: fadeBase.opacity(0.56), location: 0.64),
+              .init(color: fadeBase.opacity(0.92), location: 0.82),
               .init(color: fadeBase, location: 1),
             ]
             : [
-              .init(color: .clear, location: 0.48),
-              .init(color: fadeBase.opacity(0.38), location: 0.68),
-              .init(color: fadeBase.opacity(0.86), location: 0.88),
+              .init(color: .clear, location: 0.38),
+              .init(color: fadeBase.opacity(0.58), location: 0.62),
+              .init(color: fadeBase.opacity(0.92), location: 0.80),
               .init(color: fadeBase, location: 1),
             ], startPoint: .top, endPoint: .bottom
         )
@@ -493,31 +989,45 @@ struct NativeMediaDetailPage: View {
     let pullDown = max(scrollOffset, 0)
     let backdropHeight = height * 1.06 + pullDown
     let parallax = reduceMotion ? 0 : -min(scrollUp, height) * 0.08
+    let heroScale = MediaDetailHeroMotion.scrollUpScale(
+      scrollOffset: scrollOffset, heroHeight: height, reduceMotion: reduceMotion)
     let visibility = max(0, 1 - Double(eased) * 0.96)
     let isLight = colorScheme == .light
     let fadeBase =
       isLight
       ? NativeTheme.topVeilColor(for: .light, appearance: appearance)
-      : Color(red: 10 / 255, green: 10 / 255, blue: 22 / 255)
+      : (appearance.pureBlackDark
+        ? Color.black
+        : (heroFadeColor ?? Color(red: 12 / 255, green: 14 / 255, blue: 22 / 255)))
     return ZStack(alignment: .bottom) {
       NativeMediaArtwork(
-        session: session, reference: heroReference, role: .backdrop, maximumWidth: 1280
+        session: session,
+        reference: heroReference,
+        role: .backdrop,
+        maximumWidth: 1280,
+        onImageResolved: { img in
+          if let ref = heroReference {
+            heroFadeColor = NativePosterToneExtractor.velvetFadeColor(
+              for: img, cacheKey: "detail-hero|\(ref)")
+          }
+        }
       )
       .frame(width: width, height: backdropHeight)
+      .scaleEffect(heroScale, anchor: UnitPoint(x: 0.5, y: 0.38))
       .clipped()
-      // 仅底部平滑融底托起 Logo 与信息区，顶部保持 100% 纯净无遮挡。
+      // 仅底部平滑丝绒融底托起 Logo 与信息区，提前中下段承托曲线以杜绝与海报印字重影，顶部保持 100% 纯净无遮挡。
       LinearGradient(
         stops: isLight
           ? [
-            .init(color: .clear, location: 0.48),
-            .init(color: fadeBase.opacity(0.42), location: 0.68),
-            .init(color: fadeBase.opacity(0.88), location: 0.86),
+            .init(color: .clear, location: 0.42),
+            .init(color: fadeBase.opacity(0.56), location: 0.64),
+            .init(color: fadeBase.opacity(0.92), location: 0.82),
             .init(color: fadeBase, location: 1),
           ]
           : [
-            .init(color: .clear, location: 0.48),
-            .init(color: fadeBase.opacity(0.38), location: 0.68),
-            .init(color: fadeBase.opacity(0.86), location: 0.88),
+            .init(color: .clear, location: 0.38),
+            .init(color: fadeBase.opacity(0.58), location: 0.62),
+            .init(color: fadeBase.opacity(0.92), location: 0.80),
             .init(color: fadeBase, location: 1),
           ], startPoint: .top, endPoint: .bottom
       )
@@ -597,26 +1107,30 @@ struct NativeMediaDetailPage: View {
           .multilineTextAlignment(.center)
           .lineLimit(isCompactLandscape ? 1 : 2)
       }
-      HStack(spacing: 10) {
-        if let rating = detail.voteAverage, rating > 0 {
-          Label(String(format: "%.1f", rating), systemImage: "star.fill")
-            .font(isCompactLandscape ? .footnote.weight(.semibold) : .subheadline.weight(.semibold))
-            .foregroundStyle(NativeTheme.warning)
-        }
-        if let server = status.server, !server.isEmpty, status.itemID != nil {
-          Label("已在 \(server) 入库", systemImage: "checkmark.seal.fill")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(NativeTheme.success)
-            .padding(.horizontal, 10)
-            .padding(.vertical, isCompactLandscape ? 3.5 : 5)
-            .background {
-              Capsule()
-                .fill(Color(red: 0.16, green: 0.36, blue: 0.28).opacity(0.55))
-                .overlay {
-                  Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
-                }
+      let badges = displayedRatings(detail)
+      let hasLibraryBadge = (status.server?.isEmpty == false) && status.itemID != nil
+      if !badges.isEmpty || hasLibraryBadge {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 11) {
+            NativeMediaRatingsRow(
+              badges: badges,
+              textColor: isLight ? Color.primary : Color.white,
+              compact: isCompactLandscape
+            )
+            if let server = status.server, !server.isEmpty, status.itemID != nil {
+              libraryInStockCapsule(server: server, isCompactLandscape: isCompactLandscape)
             }
-            .accessibilityIdentifier("native-media-detail-library-badge")
+          }
+          VStack(spacing: 6) {
+            NativeMediaRatingsRow(
+              badges: badges,
+              textColor: isLight ? Color.primary : Color.white,
+              compact: isCompactLandscape
+            )
+            if let server = status.server, !server.isEmpty, status.itemID != nil {
+              libraryInStockCapsule(server: server, isCompactLandscape: isCompactLandscape)
+            }
+          }
         }
       }
       let genres = detail.genreNames.prefix(isWide ? 4 : 3)
@@ -747,7 +1261,8 @@ struct NativeMediaDetailPage: View {
                       Button {
                         activeEditorTarget = NativeMediaSubscribeEditTarget(
                           subscribeID: subID,
-                          title: "\(detail.title ?? "剧集") S\(String(format: "%02d", targetSeason))"
+                          title: "\(detail.title ?? "剧集") S\(String(format: "%02d", targetSeason))",
+                          season: targetSeason
                         )
                       } label: {
                         Label("编辑订阅规则", systemImage: "slider.horizontal.3")
@@ -925,6 +1440,11 @@ struct NativeMediaDetailPage: View {
       } else {
         baseTitle
       }
+    let seasonPoster =
+      season.flatMap { num in
+        resolvedSeasons(detail).first(where: { $0.seasonNumber == num })?.posterPath
+      }
+      ?? detail.posterPath
     activeFilesTarget = NativeSubscribeFilesTarget(
       subscribeID: knownID,
       mediaLookup: NativeSubscribeMediaLookup(
@@ -935,7 +1455,9 @@ struct NativeMediaDetailPage: View {
         title: detail.title,
         year: detail.year
       ),
-      fallbackTitle: displayTitle
+      fallbackTitle: displayTitle,
+      seedPoster: seasonPoster,
+      seedBackdrop: detail.backdropPath
     )
   }
 
@@ -1018,32 +1540,36 @@ struct NativeMediaDetailPage: View {
     .accessibilityIdentifier("native-media-detail-feedback")
   }
 
-  /// 剧情简介默认保留优雅阅读行距，长文本提供原地展开/收起。
+  /// 剧情简介去繁冗玻璃外框，在大按钮下方以精致排版直接呼吸呈现，长文本支持原地展开/收起。
   @ViewBuilder
   private func synopsisSection(_ detail: MediaDetailPayload) -> some View {
     if let overview = detail.overview?.trimmingCharacters(in: .whitespacesAndNewlines),
       !overview.isEmpty
     {
-      CinematicPanel {
-        VStack(alignment: .leading, spacing: 10) {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(alignment: .firstTextBaseline) {
           Text("剧情简介")
-            .font(.headline)
+            .font(.headline.weight(.bold))
             .accessibilityAddTraits(.isHeader)
-          Text(overview)
-            .font(.body)
-            .lineSpacing(5)
-            .foregroundStyle(.primary.opacity(0.84))
-            .lineLimit(synopsisExpanded ? nil : 5)
+          Spacer(minLength: 8)
           if overview.count > 120 {
-            Button(synopsisExpanded ? "收起简介" : "展开全部") {
+            Button(synopsisExpanded ? "收起" : "展开全部") {
               withAnimation(.easeInOut(duration: 0.2)) { synopsisExpanded.toggle() }
             }
             .font(.caption.weight(.semibold))
-            .foregroundStyle(.primary.opacity(0.75))
+            .foregroundStyle(appearance.accentColor)
             .buttonStyle(.plain)
           }
         }
+        Text(overview)
+          .font(.subheadline)
+          .lineSpacing(5.5)
+          .foregroundStyle(.primary.opacity(0.82))
+          .lineLimit(synopsisExpanded ? nil : 4)
       }
+      .padding(.horizontal, 2)
+      .padding(.vertical, 2)
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 
@@ -1318,15 +1844,18 @@ struct NativeMediaDetailPage: View {
                 seedTitle: item.title,
                 seedPoster: item.posterPath
               )
+              let zoomSourceID = "detail-rec|\(nextIdentity.id)"
               NavigationLink {
                 NativeMediaDetailPage(session: session, identity: nextIdentity)
+                  .nativeMediaZoomDestination(sourceID: zoomSourceID, in: detailZoomNamespace)
               } label: {
-                recommendationCard(item, fallbackSource: fallbackSource)
+                recommendationCard(
+                  item, fallbackSource: fallbackSource, zoomSourceID: zoomSourceID)
               }
               .buttonStyle(.plain)
               .accessibilityIdentifier("native-media-detail-recommend-\(nextIdentity.id)")
             } else {
-              recommendationCard(item, fallbackSource: fallbackSource)
+              recommendationCard(item, fallbackSource: fallbackSource, zoomSourceID: nil)
             }
           }
         }
@@ -1337,7 +1866,9 @@ struct NativeMediaDetailPage: View {
   }
 
   /// 与发现页一致的 2:3 居中海报推荐卡片。
-  private func recommendationCard(_ item: MediaSummaryItem, fallbackSource: String) -> some View {
+  private func recommendationCard(
+    _ item: MediaSummaryItem, fallbackSource: String, zoomSourceID: String?
+  ) -> some View {
     let resolved = item.resolvedIdentity(fallbackSource: fallbackSource)
     let poster = Self.resolveArtwork(
       item.posterPath, source: resolved?.source ?? item.mediaSource ?? fallbackSource)
@@ -1357,6 +1888,7 @@ struct NativeMediaDetailPage: View {
           year: item.year,
           type: resolved?.type ?? item.type
         )
+        .nativeMediaZoomSource(id: zoomSourceID, in: detailZoomNamespace, cornerRadius: 13)
       Text(item.title ?? "未命名作品")
         .font(.footnote.weight(.medium))
         .foregroundStyle(.primary)
@@ -1438,6 +1970,56 @@ struct NativeMediaDetailPage: View {
     )
   }
 
+  private func displayedRatings(_ detail: MediaDetailPayload) -> [NativeMediaRatingBadge] {
+    if !multiRatings.isEmpty {
+      return multiRatings
+    }
+    return NativeMediaRatingsStore.seedBadges(
+      source: detail.mediaSource ?? identity.source,
+      voteAverage: detail.voteAverage
+    )
+  }
+
+  private func makeRatingsQuery(
+    _ detail: MediaDetailPayload,
+    statusSnapshot: NativeMediaStatusSnapshot
+  ) -> NativeMediaRatingsQuery {
+    NativeMediaRatingsQuery(
+      source: detail.mediaSource ?? identity.source,
+      mediaID: detail.mediaID ?? identity.mediaID,
+      type: detail.type ?? identity.type,
+      title: detail.title,
+      year: detail.year,
+      tmdbID: detail.tmdbID.map(String.init),
+      imdbID: detail.imdbID,
+      doubanID: detail.doubanID,
+      bangumiID: detail.bangumiID.map(String.init),
+      anilistID: detail.anilistID.map(String.init),
+      seedVote: detail.voteAverage,
+      serverItemID: statusSnapshot.itemID,
+      serverName: statusSnapshot.server,
+      genres: detail.genreNames,
+      originalLanguage: detail.originalLanguage,
+      alreadyLoadedPrimarySource: true
+    )
+  }
+
+  private func libraryInStockCapsule(server: String, isCompactLandscape: Bool) -> some View {
+    Label("已在 \(server) 入库", systemImage: "checkmark.seal.fill")
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(NativeTheme.success)
+      .padding(.horizontal, 10)
+      .padding(.vertical, isCompactLandscape ? 3.5 : 5)
+      .background {
+        Capsule()
+          .fill(Color(red: 0.16, green: 0.36, blue: 0.28).opacity(0.55))
+          .overlay {
+            Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
+          }
+      }
+      .accessibilityIdentifier("native-media-detail-library-badge")
+  }
+
   /// 并行读取核心详情与状态/演职员/推荐；命中作品缓存时首帧直出且静默复用，下拉刷新强制重拉。
   private func loadAll(forceRefresh: Bool = false) async {
     let normalizedType = MediaSummaryItem.normalizeMediaType(identity.type) ?? "电影"
@@ -1457,8 +2039,20 @@ struct NativeMediaDetailPage: View {
       subscribedRecordIDs = cached.subscribedRecordIDs
       credits = cached.credits
       recommendations = cached.recommendations
+      let ratingQuery = makeRatingsQuery(cached.detail, statusSnapshot: cached.status)
+      multiRatings =
+        NativeMediaRatingsStore.shared.cachedRatings(session: session, query: ratingQuery)
+        ?? NativeMediaRatingsStore.seedBadges(
+          source: cached.detail.mediaSource ?? identity.source,
+          voteAverage: cached.detail.voteAverage
+        )
       failed = false
       isLoading = false
+      let enriched = await NativeMediaRatingsStore.shared.resolveRatings(
+        session: session, query: ratingQuery)
+      if !Task.isCancelled, !enriched.isEmpty {
+        multiRatings = enriched
+      }
       return
     }
     failed = false
@@ -1481,6 +2075,10 @@ struct NativeMediaDetailPage: View {
         return
       }
       detail = loaded
+      multiRatings = NativeMediaRatingsStore.seedBadges(
+        source: loaded.mediaSource ?? identity.source,
+        voteAverage: loaded.voteAverage
+      )
 
       let mediaType = MediaSummaryItem.normalizeMediaType(loaded.type) ?? normalizedType
 
@@ -1496,12 +2094,21 @@ struct NativeMediaDetailPage: View {
       recommendations = loadedRecommendations
       syncDetailCache()
 
+      let ratingQuery = makeRatingsQuery(loaded, statusSnapshot: status)
+      let resolvedSeriesItemID = loadedStatus?.itemID ?? status.itemID
+      let resolvedSeriesServer = loadedStatus?.server ?? status.server
+      async let ratingsTask = NativeMediaRatingsStore.shared.resolveRatings(
+        session: session, query: ratingQuery, forceRefresh: forceRefresh)
       if mediaType == "电视剧" {
         await loadSeriesEpisodeAvailability(
           loaded,
-          seriesItemID: loadedStatus?.itemID ?? status.itemID,
-          server: loadedStatus?.server ?? status.server
+          seriesItemID: resolvedSeriesItemID,
+          server: resolvedSeriesServer
         )
+      }
+      let resolvedRatings = await ratingsTask
+      if !Task.isCancelled, !resolvedRatings.isEmpty {
+        multiRatings = resolvedRatings
       }
     } catch is CancellationError {
       return
@@ -1655,7 +2262,8 @@ struct NativeMediaDetailPage: View {
         endpoint, as: NativeSubscribeCreatedPayload?.self, requiring: .init(category: .subscribe)
       ).value
       try Task.checkCancellation()
-      if let createdID = created?.id, createdID > 0 {
+      let createdID = created?.id
+      if let createdID, createdID > 0 {
         subscribedRecordIDs[tv ? (season ?? -1) : -1] = createdID
       }
 
@@ -1668,7 +2276,17 @@ struct NativeMediaDetailPage: View {
       syncDetailCache()
       NativePageDataCache.shared.remove("subscriptions|list", session: session)
 
-      if let refreshed = await loadMediaStatus(detail) {
+      let mediaTypeForConfig = tv ? "电视剧" : (detail.type ?? identity.type)
+      async let refreshedStatusTask = loadMediaStatus(detail)
+      async let shouldOpenEditTask: Bool = {
+        guard let createdID, createdID > 0 else { return false }
+        return await NativeSubscribeEditorSheet.shouldPresentAfterSubscribe(
+          session: session, mediaType: mediaTypeForConfig)
+      }()
+      let (refreshed, shouldOpenEdit) = await (refreshedStatusTask, shouldOpenEditTask)
+      try Task.checkCancellation()
+
+      if let refreshed {
         if let itemID = refreshed.itemID, !itemID.isEmpty {
           next.itemID = itemID
         }
@@ -1688,6 +2306,17 @@ struct NativeMediaDetailPage: View {
       actionFeedback = NativeDetailActionFeedback(
         isError: false,
         message: (tv ? season : nil).map { "已添加第 \($0) 季订阅。" } ?? "已添加订阅。")
+      if shouldOpenEdit, let createdID, createdID > 0 {
+        let editorTitle =
+          tv
+          ? "\(detail.title ?? "剧集") S\(String(format: "%02d", season ?? 1))"
+          : (detail.title ?? "订阅")
+        activeEditorTarget = NativeMediaSubscribeEditTarget(
+          subscribeID: createdID,
+          title: editorTitle,
+          season: tv ? season : nil
+        )
+      }
     } catch is CancellationError {
       return
     } catch {
@@ -1764,6 +2393,48 @@ struct NativeMediaDetailPage: View {
       actionFeedback = NativeDetailActionFeedback(
         isError: true, message: "取消订阅失败，请稍后重试。")
     }
+  }
+
+  /// 在规则编辑弹层中删除订阅后，即时更新详情页本地订阅状态与记录映射。
+  private func applyLocalSubscribeDeletion(season: Int?, subscribeID: Int) {
+    var next = status
+    if let season {
+      next.seasons.removeValue(forKey: season)
+      subscribedRecordIDs.removeValue(forKey: season)
+      next.subscribed = !next.seasons.isEmpty
+    } else {
+      next.seasons.removeAll()
+      subscribedRecordIDs = subscribedRecordIDs.filter { $0.value != subscribeID }
+      next.subscribed = false
+    }
+    status = next
+    syncDetailCache()
+  }
+
+  /// 在规则编辑弹层保存或删除后刷新媒体库与订阅状态（对齐 Web 变更季号或删订后状态同步）。
+  private func refreshStatusAfterSubscribeEdit(removedSeason: Int? = nil) async {
+    guard let detail else { return }
+    guard let refreshed = await loadMediaStatus(detail), !Task.isCancelled else { return }
+    var next = status
+    if let itemID = refreshed.itemID, !itemID.isEmpty {
+      next.itemID = itemID
+    }
+    if let server = refreshed.server, !server.isEmpty {
+      next.server = server
+    }
+    if isTelevision(detail) {
+      var mergedSeasons = refreshed.seasons
+      if let removedSeason {
+        mergedSeasons.removeValue(forKey: removedSeason)
+      }
+      next.seasons = mergedSeasons
+      next.subscribed = !mergedSeasons.isEmpty
+    } else {
+      next.subscribed = refreshed.subscribed
+      next.seasons = refreshed.seasons
+    }
+    status = next
+    syncDetailCache()
   }
 
   /// 区分电视剧与电影布局分支。
@@ -1990,6 +2661,7 @@ struct NativeMediaSeasonDetailPage: View {
   let serverName: String?
   let onSubscriptionChanged: ((_ subscribed: Bool, _ subscribeID: Int?) -> Void)?
 
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @ObservedObject private var appearance = NativeAppearanceStore.shared
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -2050,7 +2722,7 @@ struct NativeMediaSeasonDetailPage: View {
   }
 
   private var canSearchResources: Bool {
-    session.user.allows(.init(category: .search))
+    session.user.allows(.init(category: .search)) && policyStore.isResourceSearchEnabled
   }
 
   private var seasonNumber: Int {
@@ -2111,11 +2783,22 @@ struct NativeMediaSeasonDetailPage: View {
     }
     .sheet(item: $activeEditorTarget) { target in
       NativeSubscribeEditorSheet(
-        session: session, subscribeID: target.subscribeID, title: target.title
-      ) {
-        NativePageDataCache.shared.remove("subscriptions|list", session: session)
-        feedback = NativeDetailActionFeedback(isError: false, message: "本季订阅规则已更新。")
-      }
+        session: session,
+        subscribeID: target.subscribeID,
+        title: target.title,
+        onSaved: {
+          NativePageDataCache.shared.remove("subscriptions|list", session: session)
+          feedback = NativeDetailActionFeedback(isError: false, message: "本季订阅规则已更新。")
+        },
+        onDeleted: {
+          isSubscribed = false
+          subscribeRecordID = nil
+          NativePageDataCache.shared.remove("subscriptions|list", session: session)
+          onSubscriptionChanged?(false, nil)
+          feedback = NativeDetailActionFeedback(
+            isError: false, message: "已取消\(seasonInfo.displayTitle)订阅。")
+        }
+      )
       .nativeAdaptiveSheetSizing()
     }
     .alert("取消订阅", isPresented: $showUnsubscribeConfirm) {
@@ -2288,7 +2971,9 @@ struct NativeMediaSeasonDetailPage: View {
           .accessibilityIdentifier("native-season-detail-play")
         }
 
-        if canSubscribe || canSearchResources {
+        // MARK: - OmniHub Hook Begin
+        if canSubscribe || canSearchResources || canOpenOmniHubSearch {
+          // MARK: - OmniHub Hook End
           HStack(spacing: 10) {
             if canSubscribe {
               Button {
@@ -2441,8 +3126,11 @@ struct NativeMediaSeasonDetailPage: View {
       }
 
       if isLoading && episodes.isEmpty {
-        NativeSubscriptionsHubSkeletonView(columns: columnCount)
-          .transition(.opacity)
+        NativeSubscriptionsHubSkeletonView(
+          columns: columnCount,
+          includesOverviewHeader: false
+        )
+        .transition(.opacity)
       } else if loadFailed && episodes.isEmpty {
         CinematicPanel {
           VStack(alignment: .leading, spacing: 10) {
@@ -2800,7 +3488,9 @@ struct NativeMediaSeasonDetailPage: View {
         title: seriesDetail.title,
         year: seriesDetail.year
       ),
-      fallbackTitle: "\(baseTitle) S\(String(format: "%02d", seasonNumber))"
+      fallbackTitle: "\(baseTitle) S\(String(format: "%02d", seasonNumber))",
+      seedPoster: seasonInfo.posterPath ?? seriesDetail.posterPath,
+      seedBackdrop: seriesDetail.backdropPath
     )
   }
 
@@ -3132,13 +3822,25 @@ struct NativeMediaSeasonDetailPage: View {
       ).value
       try Task.checkCancellation()
       isSubscribed = true
-      if let cid = created?.id, cid > 0 {
+      let createdID = created?.id
+      if let cid = createdID, cid > 0 {
         subscribeRecordID = cid
       }
       NativePageDataCache.shared.remove("subscriptions|list", session: session)
       onSubscriptionChanged?(true, subscribeRecordID)
       feedback = NativeDetailActionFeedback(
         isError: false, message: "已添加\(seasonInfo.displayTitle)订阅。")
+      if let cid = createdID, cid > 0,
+        await NativeSubscribeEditorSheet.shouldPresentAfterSubscribe(
+          session: session, mediaType: "电视剧"),
+        !Task.isCancelled
+      {
+        activeEditorTarget = NativeMediaSubscribeEditTarget(
+          subscribeID: cid,
+          title: "\(seriesDetail.title ?? "剧集") S\(String(format: "%02d", seasonNumber))",
+          season: seasonNumber
+        )
+      }
     } catch is CancellationError {
       return
     } catch {
@@ -3345,6 +4047,7 @@ struct NativePersonDetailPage: View {
   @State private var containerWidth: CGFloat = 0
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @ScaledMetric(relativeTo: .body) private var tileWidth = 104.0
+  @Namespace private var detailZoomNamespace
 
   init(
     session: NativeSession,
@@ -3425,7 +4128,8 @@ struct NativePersonDetailPage: View {
                   .font(.title3.weight(.bold))
                   .accessibilityAddTraits(.isHeader)
                 LazyVGrid(
-                  columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 11)], spacing: 18
+                  columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 11, alignment: .top)],
+                  spacing: 18
                 ) {
                   ForEach(works) { item in
                     if let resolved = item.resolvedIdentity(fallbackSource: source) {
@@ -3436,15 +4140,18 @@ struct NativePersonDetailPage: View {
                         seedTitle: item.title,
                         seedPoster: item.posterPath
                       )
+                      let zoomSourceID = "person-work|\(nextIdentity.id)"
                       NavigationLink {
                         NativeMediaDetailPage(session: session, identity: nextIdentity)
+                          .nativeMediaZoomDestination(
+                            sourceID: zoomSourceID, in: detailZoomNamespace)
                       } label: {
-                        workTile(item)
+                        workTile(item, zoomSourceID: zoomSourceID)
                       }
                       .buttonStyle(.plain)
                       .accessibilityIdentifier("native-person-work-\(nextIdentity.id)")
                     } else {
-                      workTile(item)
+                      workTile(item, zoomSourceID: nil)
                     }
                   }
                 }
@@ -3528,7 +4235,7 @@ struct NativePersonDetailPage: View {
   }
 
   /// 人物参演作品的 2:3 居中海报单元格。
-  private func workTile(_ item: MediaSummaryItem) -> some View {
+  private func workTile(_ item: MediaSummaryItem, zoomSourceID: String?) -> some View {
     let poster = NativeMediaDetailPage.resolveArtwork(
       item.posterPath, source: item.mediaSource ?? source)
     return VStack(spacing: 6) {
@@ -3541,6 +4248,7 @@ struct NativePersonDetailPage: View {
           RoundedRectangle(cornerRadius: 13, style: .continuous)
             .strokeBorder(.white.opacity(0.10), lineWidth: 0.5)
         }
+        .nativeMediaZoomSource(id: zoomSourceID, in: detailZoomNamespace, cornerRadius: 13)
       Text(item.title ?? "未命名作品").font(.footnote.weight(.medium)).lineLimit(2)
       if let year = item.year, !year.isEmpty {
         Text(year).font(.caption).foregroundStyle(.primary.opacity(0.56))
@@ -3589,6 +4297,7 @@ private struct NativeSeasonCancelTarget: Identifiable {
 private struct NativeMediaSubscribeEditTarget: Identifiable {
   let subscribeID: Int
   let title: String
+  var season: Int? = nil
   var id: Int { subscribeID }
 }
 

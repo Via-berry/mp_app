@@ -72,12 +72,21 @@ final class PluginHostBridgeV2: NSObject, WKScriptMessageHandler {
   var onPluginMounted: ((_ mountId: String, _ title: String) -> Void)?
   var onPluginError: ((_ stage: String, _ message: String, _ recoverable: Bool) -> Void)?
   var onPluginClose: (() -> Void)?
+  var onPluginMinimize: ((_ requestId: String, _ payload: [String: Any]) -> Void)?
+  var onCapsuleUpdate: ((_ payload: [String: Any]) -> Void)?
+  var onPluginRestore: ((_ requestId: String) -> Void)?
   var onNavBackResult: ((_ handled: Bool) -> Void)?
   var onPluginAction: ((_ payload: [String: Any]) -> Void)?
   var onHeaderUpdate: ((_ title: String, _ actions: [NativeVueSheetAction]) -> Void)?
   var onToast: ((_ toast: PluginToastPayload) -> Void)?
   var onConfirm: ((_ confirmation: NativeVueSheetConfirmation) -> Void)?
   var onOpenRoute: ((_ path: String) -> Void)?
+  var onAgentOpen: ((_ draft: String?) -> Void)?
+  var onAgentClose: (() -> Void)?
+  var onAgentEmit: ((_ name: String, _ data: [String: Any]) -> Void)?
+  var onAgentPetAnchor: ((_ rect: CGRect?) -> Void)?
+  var onAgentPetInteracting: ((_ active: Bool) -> Void)?
+  var onAgentPetSay: ((_ text: String, _ durationMs: Int) -> Void)?
 
   override init() {
     let config = URLSessionConfiguration.ephemeral
@@ -98,12 +107,21 @@ final class PluginHostBridgeV2: NSObject, WKScriptMessageHandler {
     onPluginMounted = nil
     onPluginError = nil
     onPluginClose = nil
+    onPluginMinimize = nil
+    onCapsuleUpdate = nil
+    onPluginRestore = nil
     onNavBackResult = nil
     onPluginAction = nil
     onHeaderUpdate = nil
     onToast = nil
     onConfirm = nil
     onOpenRoute = nil
+    onAgentOpen = nil
+    onAgentClose = nil
+    onAgentEmit = nil
+    onAgentPetAnchor = nil
+    onAgentPetInteracting = nil
+    onAgentPetSay = nil
   }
 
   func abortAllInFlightRequests() {
@@ -146,6 +164,24 @@ final class PluginHostBridgeV2: NSObject, WKScriptMessageHandler {
     sendToWeb(type: "locale.update", payload: ["locale": locale])
   }
 
+    /// 将原生 Agent 状态快照发送到当前插件 WebView。
+  func sendAgentState(_ state: [String: Any]) {
+    sendToWeb(type: "agent.state", payload: state)
+  }
+
+    /// 向插件发送带有附加数据的 Agent 交互事件。
+  func sendAgentEvent(name: String, data: [String: Any] = [:]) {
+    sendToWeb(
+      type: "agent.event",
+      payload: [
+        "name": name,
+        "source": "host",
+        "data": data,
+        "at": Int(Date().timeIntervalSince1970 * 1000),
+      ]
+    )
+  }
+
   func sendSafeArea(top: CGFloat, bottom: CGFloat, left: CGFloat = 0, right: CGFloat = 0) {
     sendToWeb(
       type: "safeArea.update",
@@ -160,6 +196,22 @@ final class PluginHostBridgeV2: NSObject, WKScriptMessageHandler {
 
   func sendHostAction(id: String) {
     sendToWeb(type: "host.action", payload: ["actionId": id])
+  }
+
+  func sendCapsuleAction(id: String) {
+    sendToWeb(type: "capsule.action", payload: ["actionId": id])
+  }
+
+  func sendSimpleResponse(requestId: String, data: [String: Any]) {
+    guard !requestId.isEmpty else { return }
+    sendToWeb(
+      type: "bridge.response",
+      payload: [
+        "requestId": requestId,
+        "ok": true,
+        "data": data,
+      ]
+    )
   }
 
   func sendConfirmResult(id: String, confirmed: Bool) {
@@ -231,12 +283,68 @@ final class PluginHostBridgeV2: NSObject, WKScriptMessageHandler {
     case "plugin.close":
       onPluginClose?()
 
+    case "plugin.minimize":
+      let reqId = payload["requestId"] as? String ?? ""
+      if let onPluginMinimize {
+        onPluginMinimize(reqId, payload)
+      } else {
+        sendSimpleResponse(requestId: reqId, data: ["minimized": false])
+      }
+
+    case "plugin.capsule.update":
+      onCapsuleUpdate?(payload)
+
+    case "plugin.restore":
+      let reqId = payload["requestId"] as? String ?? ""
+      if let onPluginRestore {
+        onPluginRestore(reqId)
+      } else {
+        sendSimpleResponse(requestId: reqId, data: ["restored": true])
+      }
+
     case "nav.backResult":
       let handled = (payload["handled"] as? Bool) ?? false
       onNavBackResult?(handled)
 
     case "plugin.action":
       onPluginAction?(payload)
+
+    case "agent.open":
+      onAgentOpen?(payload["draft"] as? String)
+
+    case "agent.close":
+      onAgentClose?()
+
+    case "agent.emit":
+      let name = payload["name"] as? String ?? ""
+      let data = payload["data"] as? [String: Any] ?? [:]
+      if !name.isEmpty {
+        onAgentEmit?(name, data)
+      }
+
+    case "agent.pet.anchor":
+      if let dict = payload["rect"] as? [String: Any],
+        let x = (dict["x"] as? NSNumber)?.doubleValue,
+        let y = (dict["y"] as? NSNumber)?.doubleValue,
+        let w = (dict["width"] as? NSNumber)?.doubleValue,
+        let h = (dict["height"] as? NSNumber)?.doubleValue,
+        w > 0, h > 0
+      {
+        onAgentPetAnchor?(CGRect(x: x, y: y, width: w, height: h))
+      } else {
+        onAgentPetAnchor?(nil)
+      }
+
+    case "agent.pet.interacting":
+      let active = (payload["active"] as? Bool) ?? false
+      onAgentPetInteracting?(active)
+
+    case "agent.pet.say":
+      let text = (payload["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let duration = (payload["duration"] as? NSNumber)?.intValue ?? 3500
+      if !text.isEmpty {
+        onAgentPetSay?(text, min(6000, max(1500, duration)))
+      }
 
     case "api.request":
       guard let requestId = payload["requestId"] as? String, !requestId.isEmpty else { return }
@@ -326,6 +434,7 @@ final class PluginHostBridgeV2: NSObject, WKScriptMessageHandler {
 
   // MARK: - Authenticated Native API Proxy
 
+  /// 校验插件 API 路径后，经原生实例与网关鉴权代发请求。
   private func handleAPIRequest(requestId: String, payload: [String: Any]) {
     guard let rawPath = payload["path"] as? String else {
       sendAPIError(requestId: requestId, status: 400, code: "INVALID_PATH", message: "Missing request path")
@@ -379,6 +488,8 @@ final class PluginHostBridgeV2: NSObject, WKScriptMessageHandler {
     if let cookie = context.resourceCookie {
       request.setValue("\(cookie.name)=\(cookie.value)", forHTTPHeaderField: "Cookie")
     }
+    // 与原生 API 和插件资源通道保持相同网关鉴权，注册表会保留资源 Cookie。
+    CloudflareAccessCredentialRegistry.shared.applyHeaders(to: &request, for: context.address)
 
     let bodyEncoding = (payload["bodyEncoding"] as? String) ?? ""
     switch bodyEncoding {

@@ -32,6 +32,11 @@ struct NativeSystemModulesPage: View {
       case .nettest: "network"
       }
     }
+
+    /// 按资源搜索开关返回当前允许展示的系统设置分区列表。
+    static func availableDomains(resourceSearchEnabled: Bool) -> [Domain] {
+      resourceSearchEnabled ? allCases : allCases.filter { $0 != .siteScope }
+    }
   }
 
   /// 站点范围切换：搜索站点（`IndexerSites`）与订阅站点（`RssSites`）。
@@ -45,6 +50,7 @@ struct NativeSystemModulesPage: View {
   let session: NativeSession
   let initialDomain: Domain
 
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @State private var domain: Domain
   @State private var isLoading = true
   @State private var loadFailed = false
@@ -171,6 +177,14 @@ struct NativeSystemModulesPage: View {
       }
   }
 
+  /// 当前导航栏显示的分区标题（资源搜索关闭时服务页仅展示媒体服务器）。
+  private var displayedNavigationTitle: String {
+    if domain == .services && !policyStore.isResourceSearchEnabled {
+      return "媒体服务"
+    }
+    return domain.rawValue
+  }
+
   private var basePage: some View {
     ZStack {
       CinematicBackground()
@@ -202,13 +216,13 @@ struct NativeSystemModulesPage: View {
       .modifier(NativeSoftTopScrollEdge())
       .accessibilityIdentifier("native-sysmod-scroll")
     }
-    .navigationTitle(domain.rawValue)
+    .navigationTitle(displayedNavigationTitle)
     .navigationBarTitleDisplayMode(.inline)
     .nativeTopNavigationBar()
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
         Group {
-          if domain == .siteScope {
+          if domain == .siteScope && policyStore.isResourceSearchEnabled {
             Button {
               Task { await saveSiteScopes() }
             } label: {
@@ -265,19 +279,33 @@ struct NativeSystemModulesPage: View {
         .tint(.primary)
       }
     }
-    .task(id: "\(domain.rawValue)|\(reloadToken)") { await load() }
+    .task(id: "\(domain.rawValue)|\(reloadToken)|\(policyStore.isResourceSearchEnabled)") {
+      if domain == .siteScope && !policyStore.isResourceSearchEnabled {
+        domain = Self.Domain.availableDomains(resourceSearchEnabled: false).first ?? .directories
+        return
+      }
+      await load()
+    }
   }
 
   /// 当前分区的具体渲染内容。
   @ViewBuilder
   private var contentSection: some View {
-    if isLoading {
+    if domain == .siteScope && !policyStore.isResourceSearchEnabled {
+      CinematicPanel {
+        Label("当前服务器已关闭 APP 资源搜索功能。", systemImage: "lock.shield")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    } else if isLoading {
       domainSkeleton
         .transition(.opacity)
     } else if loadFailed {
       CinematicPanel {
         VStack(alignment: .leading, spacing: 10) {
-          Label("暂时无法读取\(domain.rawValue)", systemImage: "exclamationmark.triangle").font(.headline)
+          Label("暂时无法读取\(displayedNavigationTitle)", systemImage: "exclamationmark.triangle")
+            .font(.headline)
           Button("重试") { reloadToken += 1 }
             .frame(minHeight: 44)
             .accessibilityIdentifier("native-sysmod-retry")
@@ -387,8 +415,10 @@ struct NativeSystemModulesPage: View {
 
     case .services:
       VStack(alignment: .leading, spacing: 14) {
-        sectionHeader("下载器", count: 0)
-        NativeCardListSkeletonView(count: 2, style: .iconRow)
+        if policyStore.isResourceSearchEnabled {
+          sectionHeader("下载器", count: 0)
+          NativeCardListSkeletonView(count: 2, style: .iconRow)
+        }
         sectionHeader("媒体服务器", count: 0)
         NativeCardListSkeletonView(count: 2, style: .iconRow)
       }
@@ -688,7 +718,10 @@ struct NativeSystemModulesPage: View {
                   if let src = dir.downloadPath, !src.isEmpty {
                     HStack(spacing: 8) {
                       NativeBrandIcon(
-                        kind: .storage, type: dir.storage ?? "local", size: 22, cornerRadius: 6)
+                        kind: .storage,
+                        type: NativeStorageConfig.resolve(dir.storage ?? "local", in: storages)?
+                          .type
+                          ?? dir.storage ?? "local", size: 22, cornerRadius: 6)
                       Text(src)
                         .font(.caption.monospaced())
                         .foregroundStyle(.primary.opacity(0.82))
@@ -699,7 +732,10 @@ struct NativeSystemModulesPage: View {
                   if let dst = dir.libraryPath, !dst.isEmpty {
                     HStack(spacing: 8) {
                       NativeBrandIcon(
-                        kind: .storage, type: dir.libraryStorage ?? "local", size: 22,
+                        kind: .storage,
+                        type: NativeStorageConfig.resolve(
+                          dir.libraryStorage ?? "local", in: storages)?.type
+                          ?? dir.libraryStorage ?? "local", size: 22,
                         cornerRadius: 6)
                       Text(dst)
                         .font(.caption.monospaced())
@@ -795,12 +831,14 @@ struct NativeSystemModulesPage: View {
   /// 下载器与媒体服务器视图（严格脱敏，不展示密钥/密码）。
   private var servicesContent: some View {
     VStack(alignment: .leading, spacing: 14) {
-      sectionHeader("下载器", count: downloaders.count)
-      if downloaders.isEmpty {
-        emptyCard("暂无已配置下载器")
-      } else {
-        ForEach(downloaders) { item in
-          serviceRowCard(item, iconKind: .downloader)
+      if policyStore.isResourceSearchEnabled {
+        sectionHeader("下载器", count: downloaders.count)
+        if downloaders.isEmpty {
+          emptyCard("暂无已配置下载器")
+        } else {
+          ForEach(downloaders) { item in
+            serviceRowCard(item, iconKind: .downloader)
+          }
         }
       }
 
@@ -1102,6 +1140,7 @@ struct NativeSystemModulesPage: View {
     do {
       switch domain {
       case .siteScope:
+        guard policyStore.isResourceSearchEnabled else { return }
         let sitesEndpoint = try APIEndpoint(path: ["site"], trailingSlash: true)
         async let sitesTask = session.request(
           sitesEndpoint, as: [NativeSiteScopeOption].self,
@@ -1122,7 +1161,9 @@ struct NativeSystemModulesPage: View {
         directories = await dirsTask ?? []
         storages = await storTask ?? []
       case .services:
-        async let dlTask: [NativeServiceConfig]? = readSetting("Downloaders")
+        let allowDownloaderFetch = policyStore.isResourceSearchEnabled
+        async let dlTask: [NativeServiceConfig]? =
+          allowDownloaderFetch ? readSetting("Downloaders") : nil
         async let msTask: [NativeServiceConfig]? = readSetting("MediaServers")
         downloaders = await dlTask ?? []
         mediaservers = await msTask ?? []
@@ -1261,6 +1302,7 @@ struct NativeSystemModulesPage: View {
 
   // MARK: - 整理目录 CRUD 持久化
 
+  /// 仅替换明确编辑的目录项，其他配置和账号引用保持原样。
   private func saveDirectory(_ item: NativeDirectoryConfig, replaceAt index: Int?) async {
     var next = directories
     if let index, next.indices.contains(index) {
@@ -1274,6 +1316,7 @@ struct NativeSystemModulesPage: View {
         ? "已新增整理目录「\(item.displayName)」。" : "已保存整理目录「\(item.displayName)」。")
   }
 
+  /// 仅调整目录匹配优先级，不重新解析已保存的实例身份。
   private func moveDirectory(from source: Int, to destination: Int) async {
     guard directories.indices.contains(source), directories.indices.contains(destination) else {
       return
@@ -1379,6 +1422,7 @@ private struct NativeSettingValueWrapper<Value: Decodable & Sendable>: Decodable
   let value: Value?
 }
 
+/// 目录编辑 DTO 保留源、目标的独立存储引用和完整整理开关。
 private struct NativeDirectoryConfig: Codable, Sendable, Identifiable {
   var name: String?
   var priority: Int?
@@ -1401,7 +1445,9 @@ private struct NativeDirectoryConfig: Codable, Sendable, Identifiable {
   var libraryTypeFolder: Bool?
   var libraryCategoryFolder: Bool?
 
-  var id: String { "\(priority ?? 0)|\(name ?? "")|\(downloadPath ?? "")|\(libraryPath ?? "")" }
+  var id: String {
+    "\(priority ?? 0)|\(name ?? "")|\(storage ?? "local")|\(downloadPath ?? "")|\(libraryStorage ?? "local")|\(libraryPath ?? "")"
+  }
   var displayName: String { (name?.isEmpty == false ? name : nil) ?? storage ?? "媒体目录" }
 
   var transferLabel: String {
@@ -1444,18 +1490,30 @@ private struct NativeDirectoryConfig: Codable, Sendable, Identifiable {
   }
 }
 
+/// 原生设置只消费公开存储身份与展示字段，不保存连接凭据。
 private struct NativeStorageConfig: Decodable, Sendable, Identifiable {
   let name: String
   let type: String
-  var id: String { "\(type)-\(name)" }
+  let id: String
 
+  /// 新配置使用不可变 ID，旧配置保留类型引用。
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? "存储"
     type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? "local"
+    let instance = try? c.decodeIfPresent(String.self, forKey: .id)
+    id = instance?.isEmpty == false ? instance! : type
   }
 
-  private enum CodingKeys: String, CodingKey { case name, type }
+  /// 精确身份优先，旧类型选择首项；未知引用留给调用方保留。
+  static func resolve(_ reference: String, in storages: [NativeStorageConfig])
+    -> NativeStorageConfig?
+  {
+    storages.first(where: { $0.id == reference }) ?? storages.first(where: { $0.type == reference })
+  }
+
+  /// 只解码当前页面需要的身份信息。
+  private enum CodingKeys: String, CodingKey { case id, name, type }
 }
 
 private struct NativeServiceConfig: Decodable, Sendable, Identifiable {
@@ -2063,6 +2121,7 @@ private struct NativeNotificationEditorSheet: View {
 
 // MARK: - 整理目录新增/编辑弹窗
 
+/// 目录编辑保持实例身份与品牌分离，显式保存时才固定旧类型首项。
 @MainActor
 private struct NativeDirectoryEditorSheet: View {
   let initial: NativeDirectoryConfig?
@@ -2092,6 +2151,7 @@ private struct NativeDirectoryEditorSheet: View {
   @State private var scraping: Bool
   @State private var notify: Bool
 
+  /// 以配置首项解析旧目录，不在打开编辑器时发起任何保存。
   init(
     initial: NativeDirectoryConfig?,
     storages: [NativeStorageConfig],
@@ -2103,7 +2163,8 @@ private struct NativeDirectoryEditorSheet: View {
     self.onDelete = onDelete
     self.onSave = onSave
     _name = State(initialValue: initial?.name ?? "")
-    _storage = State(initialValue: initial?.storage ?? "local")
+    let source = initial?.storage ?? "local"
+    _storage = State(initialValue: NativeStorageConfig.resolve(source, in: storages)?.id ?? source)
     _downloadPath = State(initialValue: initial?.downloadPath ?? "")
     _mediaType = State(initialValue: initial?.mediaType ?? "")
     _mediaCategory = State(initialValue: initial?.mediaCategory ?? "")
@@ -2113,7 +2174,9 @@ private struct NativeDirectoryEditorSheet: View {
     _monitorMode = State(initialValue: initial?.monitorMode ?? "fast")
     _transferType = State(initialValue: initial?.transferType ?? "link")
     _overwriteMode = State(initialValue: initial?.overwriteMode ?? "size")
-    _libraryStorage = State(initialValue: initial?.libraryStorage ?? "local")
+    let target = initial?.libraryStorage ?? "local"
+    _libraryStorage = State(
+      initialValue: NativeStorageConfig.resolve(target, in: storages)?.id ?? target)
     _libraryPath = State(initialValue: initial?.libraryPath ?? "")
     _libraryTypeFolder = State(initialValue: initial?.libraryTypeFolder ?? false)
     _libraryCategoryFolder = State(initialValue: initial?.libraryCategoryFolder ?? false)
@@ -2123,19 +2186,42 @@ private struct NativeDirectoryEditorSheet: View {
   }
 
   private var storageChoices: [NativeBrandChoiceItem] {
-    if !storages.isEmpty {
-      return storages.map {
-        NativeBrandChoiceItem(id: $0.type, title: $0.name, iconType: $0.type)
+    var choices: [NativeBrandChoiceItem]
+    if storages.isEmpty {
+      choices = [
+        .init(id: "local", title: "本地存储"),
+        .init(id: "alipan", title: "阿里云盘"),
+        .init(id: "u115", title: "115 网盘"),
+        .init(id: "rclone", title: "Rclone"),
+        .init(id: "alist", title: "Alist"),
+        .init(id: "smb", title: "SMB"),
+      ]
+    } else {
+      choices = storages.map {
+        NativeBrandChoiceItem(id: $0.id, title: $0.name, iconType: $0.type)
       }
     }
-    return [
-      .init(id: "local", title: "本地存储"),
-      .init(id: "alipan", title: "阿里云盘"),
-      .init(id: "u115", title: "115 网盘"),
-      .init(id: "rclone", title: "Rclone"),
-      .init(id: "alist", title: "Alist"),
-      .init(id: "smb", title: "SMB"),
+    for reference in [storage, libraryStorage]
+    where !choices.contains(where: { $0.id == reference }) {
+      choices.append(.init(id: reference, title: reference))
+    }
+    return choices
+  }
+
+  /// 不同实例的目录映射不提供盘内链接选项。
+  private var directoryTransferOptions: [(String, String)] {
+    let options = [
+      ("", "不整理"), ("link", "硬链接"), ("softlink", "软链接"), ("move", "移动"),
+      ("copy", "复制"), ("reflink", "Reflink"),
     ]
+    return options.filter {
+      storage == libraryStorage || !["link", "softlink", "reflink"].contains($0.0)
+    }
+  }
+
+  /// 切换两端账号时及时移除失效链接方式，只修改编辑草稿。
+  private func reconcileTransferType() {
+    if !directoryTransferOptions.contains(where: { $0.0 == transferType }) { transferType = "copy" }
   }
 
   private var canSubmit: Bool {
@@ -2175,10 +2261,14 @@ private struct NativeDirectoryEditorSheet: View {
           .padding(.vertical, 16)
         }
         .scrollIndicators(.hidden)
+        .accessibilityIdentifier("native-directory-editor-scroll")
       }
       .navigationTitle(initial == nil ? "新增整理目录" : "编辑整理目录")
       .navigationBarTitleDisplayMode(.inline)
       .nativeTopNavigationBar()
+      .onAppear { reconcileTransferType() }
+      .onChange(of: storage) { _ in reconcileTransferType() }
+      .onChange(of: libraryStorage) { _ in reconcileTransferType() }
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("取消") { dismiss() }
@@ -2213,20 +2303,12 @@ private struct NativeDirectoryEditorSheet: View {
           .padding(.horizontal, 16)
           .frame(minHeight: 54)
           CinematicFormDivider()
-          HStack {
-            Text("媒体类型")
-              .font(.body)
-            Spacer()
-            Picker("媒体类型", selection: $mediaType) {
-              Text("全部").tag("")
-              Text("电影").tag("电影")
-              Text("电视剧").tag("电视剧")
-              Text("音乐").tag("音乐")
-            }
-            .tint(appearance.accentColor)
-          }
-          .padding(.horizontal, 16)
-          .frame(minHeight: 54)
+          dirMenuRow(
+            title: "媒体类型",
+            value: mediaType.isEmpty ? "全部" : mediaType,
+            options: [("", "全部"), ("电影", "电影"), ("电视剧", "电视剧"), ("音乐", "音乐")],
+            selection: $mediaType
+          )
           CinematicFormDivider()
           HStack(spacing: 12) {
             Text("媒体分类")
@@ -2252,7 +2334,9 @@ private struct NativeDirectoryEditorSheet: View {
         kind: .storage,
         items: storageChoices,
         selection: $storage,
-        columns: 3
+        columns: 3,
+        caseSensitive: true,
+        accessibilityPrefix: "native-directory-source"
       )
       CinematicPanel(padding: 0) {
         VStack(spacing: 0) {
@@ -2292,66 +2376,44 @@ private struct NativeDirectoryEditorSheet: View {
         .padding(.horizontal, 4)
       CinematicPanel(padding: 0) {
         VStack(spacing: 0) {
-          HStack {
-            Text("监控方式")
-              .font(.body)
-            Spacer()
-            Picker("监控方式", selection: $monitorType) {
-              Text("不监控").tag("")
-              Text("下载器监控").tag("downloader")
-              Text("目录监控").tag("monitor")
-            }
-            .tint(appearance.accentColor)
-          }
-          .padding(.horizontal, 16)
-          .frame(minHeight: 54)
+          dirMenuRow(
+            title: "监控方式",
+            value: monitorType == "monitor"
+              ? "目录监控" : (monitorType == "downloader" ? "下载器监控" : "不监控"),
+            options: [("", "不监控"), ("downloader", "下载器监控"), ("monitor", "目录监控")],
+            selection: $monitorType
+          )
           if monitorType == "monitor" {
             CinematicFormDivider()
-            HStack {
-              Text("监控模式")
-                .font(.body)
-              Spacer()
-              Picker("监控模式", selection: $monitorMode) {
-                Text("性能模式").tag("fast")
-                Text("兼容模式").tag("compatibility")
-              }
-              .tint(appearance.accentColor)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 54)
+            dirMenuRow(
+              title: "监控模式",
+              value: monitorMode == "compatibility" ? "兼容模式" : "性能模式",
+              options: [("fast", "性能模式"), ("compatibility", "兼容模式")],
+              selection: $monitorMode
+            )
           }
           CinematicFormDivider()
-          HStack {
-            Text("整理方式")
-              .font(.body)
-            Spacer()
-            Picker("整理方式", selection: $transferType) {
-              Text("不整理").tag("")
-              Text("硬链接").tag("link")
-              Text("软链接").tag("softlink")
-              Text("移动").tag("move")
-              Text("复制").tag("copy")
-              Text("Reflink").tag("reflink")
-            }
-            .tint(appearance.accentColor)
-          }
-          .padding(.horizontal, 16)
-          .frame(minHeight: 54)
+          dirMenuRow(
+            title: "整理方式",
+            value: directoryTransferOptions.first(where: { $0.0 == transferType })?.1
+              ?? transferType,
+            options: directoryTransferOptions,
+            selection: $transferType
+          )
           CinematicFormDivider()
-          HStack {
-            Text("覆盖模式")
-              .font(.body)
-            Spacer()
-            Picker("覆盖模式", selection: $overwriteMode) {
-              Text("从不覆盖").tag("never")
-              Text("总是覆盖").tag("always")
-              Text("按文件大小覆盖").tag("size")
-              Text("仅保留最新版本").tag("latest")
-            }
-            .tint(appearance.accentColor)
-          }
-          .padding(.horizontal, 16)
-          .frame(minHeight: 54)
+          dirMenuRow(
+            title: "覆盖模式",
+            value: [
+              ("never", "从不覆盖"), ("always", "总是覆盖"), ("size", "按文件大小覆盖"), ("latest", "仅保留最新版本"),
+            ].first(where: { $0.0 == overwriteMode })?.1 ?? overwriteMode,
+            options: [
+              ("never", "从不覆盖"),
+              ("always", "总是覆盖"),
+              ("size", "按文件大小覆盖"),
+              ("latest", "仅保留最新版本"),
+            ],
+            selection: $overwriteMode
+          )
         }
       }
     }
@@ -2367,7 +2429,9 @@ private struct NativeDirectoryEditorSheet: View {
         kind: .storage,
         items: storageChoices,
         selection: $libraryStorage,
-        columns: 3
+        columns: 3,
+        caseSensitive: true,
+        accessibilityPrefix: "native-directory-target"
       )
       CinematicPanel(padding: 0) {
         VStack(spacing: 0) {
@@ -2397,6 +2461,41 @@ private struct NativeDirectoryEditorSheet: View {
         }
       }
     }
+  }
+
+  /// 构建显示目录路径并提供自定义输入入口的菜单行。
+  private func dirMenuRow(
+    title: String,
+    value: String,
+    options: [(value: String, label: String)],
+    selection: Binding<String>
+  ) -> some View {
+    Menu {
+      ForEach(options, id: \.value) { item in
+        Button {
+          selection.wrappedValue = item.value
+        } label: {
+          if selection.wrappedValue == item.value {
+            Label(item.label, systemImage: "checkmark")
+          } else {
+            Text(item.label)
+          }
+        }
+      }
+    } label: {
+      HStack(spacing: 10) {
+        Text(title).font(.body).foregroundStyle(.primary)
+        Spacer()
+        Text(value).font(.subheadline).foregroundStyle(.secondary)
+        Image(systemName: "chevron.up.chevron.down")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(.secondary.opacity(0.65))
+      }
+      .padding(.horizontal, 16)
+      .frame(minHeight: 54)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
   }
 
   private var behaviorSwitchesSection: some View {
@@ -2429,6 +2528,7 @@ private struct NativeDirectoryEditorSheet: View {
     }
   }
 
+  /// 显式保存目录草稿，独立提交两端实例身份与可用整理方式。
   private func commitSave() {
     let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedDownload = downloadPath.trimmingCharacters(in: .whitespacesAndNewlines)

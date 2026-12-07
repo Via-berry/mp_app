@@ -40,8 +40,59 @@ public protocol NativeAuthenticating: Sendable {
   /// 通过服务器 current 验证原令牌并取得最新身份；不隐式换发另一个 credential。
   func restore(accessToken: String) async throws -> SessionIdentity
 
+  /// 匿名读取当前实例是否明确开启系统通行密钥登录。
+  func passkeyEnabled() async -> Bool
+
+  /// 匿名读取当前实例是否已配置指定平台的原生通行密钥登录。
+  func nativePasskeyEnabled(platform: String) async -> Bool
+
+  /// 校验安全上下文与前端静态协议后发起一次通行密钥挑战。
+  func beginPasskey(username: String?, state: Data) async throws -> PasskeyTransaction
+
+  /// 提交经校验的一次性通行密钥断言并换取已验证身份。
+  func finishPasskey(body: Data) async throws -> SessionIdentity
+
+  /// 通过固定 RP 和平台 Origin 获取原生认证选项，不创建浏览器 URL。
+  func beginNativePasskey(username: String?, platform: String) async throws -> NativePasskeyRequest
+
+  /// 提交系统认证器生成的原生 WebAuthn 断言。
+  func finishNativePasskey(request: NativePasskeyRequest, credential: Data) async throws
+    -> SessionIdentity
+
   /// 使本次认证网络失效，不能影响其它实例的客户端。
   func cancel()
+}
+
+extension NativeAuthenticating {
+  /// 兼容未实现网页认证能力的测试或旧客户端。
+  public func passkeyEnabled() async -> Bool { false }
+
+  /// 未实现固定 RP 能力的客户端默认关闭入口。
+  public func nativePasskeyEnabled(platform: String) async -> Bool { false }
+
+  /// 旧客户端未提供网页事务时明确拒绝，不能隐式启动认证。
+  public func beginPasskey(username: String?, state: Data) async throws -> PasskeyTransaction {
+    throw PasskeyFailure.unsupported
+  }
+
+  /// 兼容实现不能把未完成的网页断言当作已登录。
+  public func finishPasskey(body: Data) async throws -> SessionIdentity {
+    throw PasskeyFailure.unsupported
+  }
+
+  /// 原生能力必须显式实现，缺省不能回退网页。
+  public func beginNativePasskey(username: String?, platform: String) async throws
+    -> NativePasskeyRequest
+  {
+    throw PasskeyFailure.unsupported
+  }
+
+  /// 缺省拒绝原生完成请求，保留已有模拟客户端兼容性。
+  public func finishNativePasskey(request: NativePasskeyRequest, credential: Data) async throws
+    -> SessionIdentity
+  {
+    throw PasskeyFailure.unsupported
+  }
 }
 
 /// 只访问固定认证端点的临时会话，不探测前端文件，也不创建或注入任何网页状态。
@@ -147,6 +198,170 @@ public final class NativeAuthenticationClient: NativeAuthenticating {
     return result
   }
 
+  /// 探测实例认证提供方清单；旧实例缺少接口或网络不可达时静默隐藏入口。
+  public func passkeyEnabled() async -> Bool {
+    guard let (data, response) = try? await request(.authProviders),
+      response.statusCode == 200
+    else { return false }
+    return (try? PasskeyTransaction.providerEnabled(data)) == true
+  }
+
+  /// 读取原生固定 RP 的平台能力；旧实例、网关挑战和无效响应均只隐藏入口。
+  public func nativePasskeyEnabled(platform: String) async -> Bool {
+    guard ["ios", "android", "harmony"].contains(platform) else { return false }
+    guard
+      let (data, response) = try? await request(
+        .nativePasskeyStatus,
+        query: ["platform": platform, "instance_url": address.url.absoluteString]
+      ), response.statusCode == 200,
+      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let success = root["success"] as? Bool, success,
+      let payload = root["data"] as? [String: Any]
+    else { return false }
+    return payload["available"] as? Bool == true && payload["enabled"] as? Bool == true
+  }
+
+  /// 校验安全来源与前端 `native-passkey.json` 静态协议标记后申请一次性 WebAuthn 挑战。
+  public func beginPasskey(username: String?, state: Data) async throws -> PasskeyTransaction {
+    guard PasskeyTransaction.isSecure(address), state.count == 32 else {
+      throw PasskeyFailure.unsupported
+    }
+    try await verifyPasskeyFrontendMarker()
+    let trimmed = username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard trimmed.utf8.count <= 512 else { throw PasskeyFailure.invalid }
+    let body: Data
+    if trimmed.isEmpty {
+      body = Data("{}".utf8)
+    } else {
+      body = try JSONEncoder().encode(["username": trimmed])
+    }
+    do {
+      let (data, _) = try await request(.passkeyStart, body: body)
+      try Task.checkCancellation()
+      return try PasskeyTransaction(startData: data, address: address, state: state)
+    } catch let error as PasskeyFailure {
+      throw error
+    } catch let error as APIError {
+      switch error {
+      case .cloudflareAccessRequired, .timedOut, .unavailable, .redirectRefused, .rateLimited:
+        throw error
+      default:
+        throw PasskeyFailure.failed
+      }
+    }
+  }
+
+  /// 向既有 `authenticate/finish` 提交一次性断言并取得会话身份。
+  public func finishPasskey(body: Data) async throws -> SessionIdentity {
+    do {
+      let (data, _) = try await request(.passkeyFinish, body: body)
+      let result = try Self.decode(LoginPayload.self, data: data).identity(address: address)
+      try Task.checkCancellation()
+      return result
+    } catch let error as PasskeyFailure {
+      throw error
+    } catch let error as APIError {
+      switch error {
+      case .cloudflareAccessRequired, .timedOut, .unavailable, .redirectRefused, .rateLimited:
+        throw error
+      default:
+        throw PasskeyFailure.failed
+      }
+    }
+  }
+
+  /// 从当前实例获取固定 RP 的原生认证选项；服务端负责决定平台 Origin 是否已配置。
+  public func beginNativePasskey(username: String?, platform: String) async throws
+    -> NativePasskeyRequest
+  {
+    let trimmed = username?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard ["ios", "android", "harmony"].contains(platform), trimmed.utf8.count <= 512 else {
+      throw PasskeyFailure.invalid
+    }
+    var payload: [String: String] = [
+      "platform": platform, "instance_url": address.url.absoluteString,
+    ]
+    if !trimmed.isEmpty { payload["username"] = trimmed }
+    do {
+      let body = try JSONSerialization.data(withJSONObject: payload)
+      let (data, _) = try await request(.nativePasskeyStart, body: body)
+      return try NativePasskeyRequest(startData: data, address: address)
+    } catch let error as PasskeyFailure {
+      throw error
+    } catch let error as APIError {
+      throw error
+    } catch {
+      throw PasskeyFailure.failed
+    }
+  }
+
+  /// 将系统认证器的标准 WebAuthn JSON 断言提交到固定 RP finish 接口。
+  public func finishNativePasskey(
+    request nativeRequest: NativePasskeyRequest, credential: Data
+  ) async throws -> SessionIdentity {
+    do {
+      let (data, _) = try await request(
+        .nativePasskeyFinish, body: nativeRequest.finishBody(credential: credential))
+      let result = try Self.decode(LoginPayload.self, data: data).identity(address: address)
+      try Task.checkCancellation()
+      return try await restore(accessToken: result.accessToken)
+    } catch let error as APIError {
+      throw error
+    } catch let error as PasskeyFailure {
+      throw error
+    } catch {
+      throw PasskeyFailure.failed
+    }
+  }
+
+  /// 独立检查同源前端静态协议文件，区分旧版前端资源与网关拦截。
+  private func verifyPasskeyFrontendMarker() async throws {
+    try Task.checkCancellation()
+    let url = address.url.appendingPathComponent("native-passkey.json")
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+    req.timeoutInterval = 15
+    req.httpMethod = "GET"
+    req.httpShouldHandleCookies = false
+    req.setValue("application/json", forHTTPHeaderField: "Accept")
+    req.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+    CloudflareAccessCredentialRegistry.shared.applyHeaders(to: &req, for: address)
+    do {
+      let (bytes, raw) = try await session.bytes(for: req)
+      defer { bytes.task.cancel() }
+      guard let response = raw as? HTTPURLResponse, response.url == url else {
+        throw PasskeyFailure.frontendOutdated
+      }
+      if CloudflareAccessProtocol.detectChallenge(response: response, requestURL: url).isChallenge {
+        throw APIError.cloudflareAccessRequired
+      }
+      var data = Data()
+      for try await byte in bytes {
+        try Task.checkCancellation()
+        if data.count >= 4_096 { break }
+        data.append(byte)
+      }
+      if CloudflareAccessProtocol.detectChallenge(
+        response: response, bodyData: data, requestURL: url
+      ).isChallenge {
+        throw APIError.cloudflareAccessRequired
+      }
+      guard response.statusCode == 200, PasskeyTransaction.supportsFrontend(data) else {
+        throw PasskeyFailure.frontendOutdated
+      }
+    } catch let error as PasskeyFailure {
+      throw error
+    } catch let error as APIError {
+      throw error
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch let error as URLError {
+      if error.code == .cancelled { throw CancellationError() }
+      throw error.code == .timedOut ? APIError.timedOut : APIError.unavailable
+    } catch {
+      throw APIError.unavailable
+    }
+  }
+
   /// 认证原始响应与历史包装响应仅在封闭的认证端点兼容，不影响插件 payload 规则。
   private static func decode<Value: Decodable>(_ type: Value.Type, data: Data) throws -> Value {
     do {
@@ -164,10 +379,19 @@ public final class NativeAuthenticationClient: NativeAuthenticating {
 
   /// 路径由封闭枚举决定；认证请求不成为可携带凭据的通用 URL 代理。
   private func request(
-    _ endpoint: NativeAuthEndpoint, body: Data? = nil, accessToken: String? = nil
+    _ endpoint: NativeAuthEndpoint, body: Data? = nil, accessToken: String? = nil,
+    query: [String: String] = [:]
   ) async throws -> (Data, HTTPURLResponse) {
     try Task.checkCancellation()
-    let url = try APIEndpoint(path: endpoint.path).url(for: address)
+    var url = try APIEndpoint(path: endpoint.path).url(for: address)
+    if !query.isEmpty {
+      var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+      components?.queryItems = query.sorted(by: { $0.key < $1.key }).map {
+        URLQueryItem(name: $0.key, value: $0.value)
+      }
+      guard let queriedURL = components?.url else { throw APIError.invalidResponse }
+      url = queriedURL
+    }
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
     request.timeoutInterval = 20
     request.httpMethod = body == nil ? "GET" : "POST"
@@ -178,7 +402,7 @@ public final class NativeAuthenticationClient: NativeAuthenticating {
     request.setValue(language.rawValue, forHTTPHeaderField: "X-MoviePilot-Locale")
     if body != nil {
       request.setValue(
-        endpoint == .initialize
+        endpoint.usesJSONBody
           ? "application/json; charset=utf-8"
           : "application/x-www-form-urlencoded; charset=utf-8",
         forHTTPHeaderField: "Content-Type")
@@ -225,7 +449,8 @@ public final class NativeAuthenticationClient: NativeAuthenticating {
         throw APIError.forbidden
       case let status where endpoint == .initialize && [400, 422].contains(status):
         throw NativeAuthenticationError.invalidInput
-      case 404 where endpoint == .initialization: return (Data(), response)
+      case 404 where endpoint == .initialization || endpoint == .authProviders:
+        return (Data(), response)
       case 429:
         throw APIError.rateLimited(
           retryAfter: APIClient.retryAfter(response.value(forHTTPHeaderField: "Retry-After")))
@@ -286,7 +511,8 @@ public final class NativeAuthenticationClient: NativeAuthenticating {
 
 /// 认证白名单不包含前端探测、任意插件接口或 URL 重写。
 private enum NativeAuthEndpoint {
-  case initialization, initialize, login, current
+  case initialization, initialize, login, current, authProviders, passkeyStart, passkeyFinish
+  case nativePasskeyStatus, nativePasskeyStart, nativePasskeyFinish
 
   /// 所有路径均相对实例 api/v1，代理子路径由 APIEndpoint 保留。
   var path: [String] {
@@ -294,6 +520,19 @@ private enum NativeAuthEndpoint {
     case .initialization, .initialize: ["login", "initialization"]
     case .login: ["login", "access-token"]
     case .current: ["user", "current"]
+    case .authProviders: ["auth", "providers"]
+    case .nativePasskeyStatus: ["mfa", "passkey", "native", "status"]
+    case .passkeyStart: ["mfa", "passkey", "authenticate", "start"]
+    case .passkeyFinish: ["mfa", "passkey", "authenticate", "finish"]
+    case .nativePasskeyStart: ["mfa", "passkey", "native", "authenticate", "start"]
+    case .nativePasskeyFinish: ["mfa", "passkey", "native", "authenticate", "finish"]
+    }
+  }
+
+  var usesJSONBody: Bool {
+    switch self {
+    case .initialize, .passkeyStart, .passkeyFinish, .nativePasskeyStart, .nativePasskeyFinish: true
+    default: false
     }
   }
 }

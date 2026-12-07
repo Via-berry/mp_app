@@ -6,9 +6,12 @@ plugins {
 
 android {
     namespace = "com.moviepilot.feature.media"
-    compileSdk = 35
-    buildToolsVersion = "35.0.0"
-    defaultConfig { minSdk = 29 }
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
+    defaultConfig {
+        minSdk = 29
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -24,4 +27,8 @@ dependencies {
     implementation(project(":feature:subscribe"))
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     testImplementation(libs.junit)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

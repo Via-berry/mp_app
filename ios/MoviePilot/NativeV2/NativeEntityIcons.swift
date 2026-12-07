@@ -1,3 +1,4 @@
+import CoreImage
 import CryptoKit
 import Foundation
 import ImageIO
@@ -109,6 +110,8 @@ struct NativeBrandOptionGrid: View {
   @Binding var selection: String
   var columns: Int = 3
   var disabled: Bool = false
+  var caseSensitive: Bool = false
+  var accessibilityPrefix: String = ""
 
   @ObservedObject private var appearance = NativeAppearanceStore.shared
 
@@ -117,7 +120,8 @@ struct NativeBrandOptionGrid: View {
       repeating: GridItem(.flexible(), spacing: 10), count: max(columns, 1))
     LazyVGrid(columns: gridColumns, spacing: 10) {
       ForEach(items) { item in
-        let isSelected = selection.lowercased() == item.id.lowercased()
+        let isSelected =
+          caseSensitive ? selection == item.id : selection.lowercased() == item.id.lowercased()
         Button {
           guard !disabled else { return }
           withAnimation(.easeOut(duration: 0.16)) {
@@ -128,11 +132,14 @@ struct NativeBrandOptionGrid: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+        .accessibilityIdentifier(
+          accessibilityPrefix.isEmpty ? "" : "\(accessibilityPrefix)-\(item.id)")
       }
     }
     .opacity(disabled ? 0.72 : 1.0)
   }
 
+  /// 构建单个品牌选项；存储实例的选中判断由调用方采用大小写敏感身份。
   private func brandTile(item: NativeBrandChoiceItem, isSelected: Bool) -> some View {
     VStack(spacing: 8) {
       NativeBrandIcon(
@@ -259,7 +266,7 @@ struct NativeSiteIconView: View {
   let siteID: Int
   var size: CGFloat = 40
   var active: Bool = true
-  @State private var image: UIImage?
+  @State private var image: NativeImageAsset?
 
   private var cornerRadius: CGFloat {
     max(6, (size * 0.24).rounded())
@@ -271,13 +278,9 @@ struct NativeSiteIconView: View {
       if let resolved = image ?? NativeEntityIconCache.shared.image(for: cacheKey) {
         let ratio = resolved.size.height > 0 ? resolved.size.width / resolved.size.height : 1.0
         if abs(ratio - 1.0) <= 0.22 {
-          Image(uiImage: resolved)
-            .resizable()
-            .scaledToFill()
+          NativeImageView(asset: resolved)
         } else {
-          Image(uiImage: resolved)
-            .resizable()
-            .scaledToFit()
+          NativeImageView(asset: resolved, contentMode: .fit)
         }
       } else {
         Image("logo-site")
@@ -296,11 +299,14 @@ struct NativeSiteIconView: View {
     "site|\(session.scope.instanceID.uuidString)|\(session.scope.userID)|\(siteID)"
   }
 
+  /// 按会话加载并缓存原始图片，取消后不再更新复用组件。
   private func load() async {
     let key = cacheKey
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
     if let cached = NativeEntityIconCache.shared.image(for: key) {
       image = cached
+      NativeNotificationIconMirror.mirrorSiteIcon(
+        cached, session: session, siteID: siteID, overwrite: false)
       return
     }
     if let disk = await NativeEntityIconCache.shared.diskImage(
@@ -308,6 +314,8 @@ struct NativeSiteIconView: View {
     {
       guard !Task.isCancelled else { return }
       image = disk
+      NativeNotificationIconMirror.mirrorSiteIcon(
+        disk, session: session, siteID: siteID, overwrite: false)
       return
     }
     guard let endpoint = try? APIEndpoint(path: ["site", "icon", String(siteID)]) else { return }
@@ -323,11 +331,32 @@ struct NativeSiteIconView: View {
       guard !Task.isCancelled else { return }
       NativeEntityIconCache.shared.store(decoded, for: key, scopeDir: scopeDir)
       image = decoded
+      NativeNotificationIconMirror.mirrorSiteIcon(
+        decoded, session: session, siteID: siteID, overwrite: true)
     }
   }
 }
 
-/// 插件真实图标视图：兼容绝对 URL、同源 `/plugin_icon/<name>` 与官方仓库回退图标；统一裁剪为圆角方形轮廓。
+/// 把已加载的站点图标镜像到 App Group，供通知扩展在站点通知左侧显示；扩展不持有登录凭据，只能读这份副本。
+enum NativeNotificationIconMirror {
+  /// 后台写入首帧 PNG；缓存命中时只补缺失文件，重新从服务端取到图标时才覆盖旧副本。
+  @MainActor
+  static func mirrorSiteIcon(
+    _ asset: NativeImageAsset, session: NativeSession, siteID: Int, overwrite: Bool
+  ) {
+    let address = session.instance.address
+    Task.detached(priority: .utility) {
+      guard let container = NotificationIconStore.sharedContainerURL() else { return }
+      let url = NotificationIconStore.siteIconURL(in: container, address: address, siteID: siteID)
+      guard overwrite || !FileManager.default.fileExists(atPath: url.path),
+        let png = asset.firstFrame.pngData()
+      else { return }
+      try? NotificationIconStore.write(png, to: url)
+    }
+  }
+}
+
+/// 插件真实图标视图：兼容绝对 URL、同源 `/plugin_icon/<name>` 与官方仓库回退图标；统一裁剪为圆角方形轮廓，深色下自动叠加轻柔压光罩以驯服纯白底图标眩光。
 @MainActor
 struct NativePluginIconView: View {
   let session: NativeSession
@@ -335,7 +364,13 @@ struct NativePluginIconView: View {
   var size: CGFloat = 44
   var cornerRadius: CGFloat = 12
   var inactive: Bool = false
-  @State private var image: UIImage?
+  var onAccentResolved: ((PluginCardAccentRGB?) -> Void)? = nil
+  @State private var image: NativeImageAsset?
+
+  /// 生成与图标缓存、提色缓存共用的会话隔离键。
+  static func cacheKey(session: NativeSession, iconReference: String?) -> String {
+    "plugin|\(session.scope.instanceID.uuidString)|\(session.scope.userID)|\(iconReference ?? "")"
+  }
 
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -343,13 +378,9 @@ struct NativePluginIconView: View {
       if let resolved = image ?? NativeEntityIconCache.shared.image(for: cacheKey) {
         let ratio = resolved.size.height > 0 ? resolved.size.width / resolved.size.height : 1.0
         if abs(ratio - 1.0) <= 0.22 {
-          Image(uiImage: resolved)
-            .resizable()
-            .scaledToFill()
+          NativeImageView(asset: resolved)
         } else {
-          Image(uiImage: resolved)
-            .resizable()
-            .scaledToFit()
+          NativeImageView(asset: resolved, contentMode: .fit)
         }
       } else {
         Image("logo-plugin")
@@ -366,24 +397,30 @@ struct NativePluginIconView: View {
   }
 
   private var cacheKey: String {
-    "plugin|\(session.scope.instanceID.uuidString)|\(session.scope.userID)|\(iconReference ?? "")"
+    Self.cacheKey(session: session, iconReference: iconReference)
   }
 
+  /// 按会话加载并缓存原始图片，取消后不再更新复用组件；加载完成后按需异步提取图标品牌主色。
   private func load() async {
     let key = cacheKey
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
     if let cached = NativeEntityIconCache.shared.image(for: key) {
       image = cached
+      await resolveAccentIfNeeded(for: cached, key: key)
       return
     }
     guard let raw = iconReference?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
-    else { return }
+    else {
+      onAccentResolved?(nil)
+      return
+    }
     let pixelLimit = Int(size * 3)
     if let disk = await NativeEntityIconCache.shared.diskImage(
       for: key, scopeDir: scopeDir, limit: pixelLimit)
     {
       guard !Task.isCancelled else { return }
       image = disk
+      await resolveAccentIfNeeded(for: disk, key: key)
       return
     }
     if raw.hasPrefix("data:") || raw.lowercased().hasPrefix("http://")
@@ -395,6 +432,10 @@ struct NativePluginIconView: View {
         guard !Task.isCancelled else { return }
         NativeEntityIconCache.shared.store(loaded, for: key, scopeDir: scopeDir)
         image = loaded
+        await resolveAccentIfNeeded(for: loaded, key: key)
+      } else {
+        guard !Task.isCancelled else { return }
+        onAccentResolved?(nil)
       }
       return
     }
@@ -404,7 +445,10 @@ struct NativePluginIconView: View {
     let fileName =
       cleaned.hasPrefix("plugin_icon/")
       ? String(cleaned.dropFirst("plugin_icon/".count)) : cleaned
-    guard !fileName.isEmpty, !fileName.contains("..") else { return }
+    guard !fileName.isEmpty, !fileName.contains("..") else {
+      onAccentResolved?(nil)
+      return
+    }
 
     if let instanceURL = URL(
       string: "plugin_icon/\(fileName)", relativeTo: session.instance.address.url)?.absoluteURL,
@@ -414,6 +458,7 @@ struct NativePluginIconView: View {
       guard !Task.isCancelled else { return }
       NativeEntityIconCache.shared.store(loaded, for: key, scopeDir: scopeDir)
       image = loaded
+      await resolveAccentIfNeeded(for: loaded, key: key)
       return
     }
 
@@ -426,7 +471,127 @@ struct NativePluginIconView: View {
       guard !Task.isCancelled else { return }
       NativeEntityIconCache.shared.store(loaded, for: key, scopeDir: scopeDir)
       image = loaded
+      await resolveAccentIfNeeded(for: loaded, key: key)
+      return
     }
+
+    guard !Task.isCancelled else { return }
+    onAccentResolved?(nil)
+  }
+
+  /// 命中提色缓存时直接回调，否则在后台线程将首帧降采样至 32×32 提取归一化品牌色。
+  private func resolveAccentIfNeeded(for asset: NativeImageAsset, key: String) async {
+    guard let onAccentResolved else { return }
+    if let cached = NativeEntityIconCache.shared.cachedAccentLookup(for: key) {
+      onAccentResolved(cached)
+      return
+    }
+    guard let cgImage = asset.firstFrame.cgImage else {
+      NativeEntityIconCache.shared.storeAccent(nil, for: key)
+      onAccentResolved(nil)
+      return
+    }
+    let extracted = await Task.detached(priority: .utility) {
+      NativePluginIconAccentExtractor.extractAccent(from: cgImage)
+    }.value
+    guard !Task.isCancelled else { return }
+    NativeEntityIconCache.shared.storeAccent(extracted, for: key)
+    onAccentResolved(extracted)
+  }
+}
+
+/// 插件卡片顶部染色背景层：深色采用克制平面主色渐染（零镜面高光与零立体压暗），浅色走轻柔渐变 + 右侧图标局部径向氛围光晕。
+@MainActor
+struct NativePluginBannerBackground: View {
+  let accent: Color
+  let isInactive: Bool
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    if colorScheme == .dark {
+      // 纯平面主色渐染：零顶部白色镜面高光与零纵向压暗立体阴影，保持明亮通透的扁平层次
+      LinearGradient(
+        stops: [
+          .init(color: accent.opacity(isInactive ? 0.16 : 0.36), location: 0.0),
+          .init(color: accent.opacity(isInactive ? 0.08 : 0.18), location: 0.58),
+          .init(color: accent.opacity(isInactive ? 0.03 : 0.07), location: 1.0),
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+      )
+    } else {
+      ZStack {
+        // 浅色下保持纯净卡面，仅铺极轻对角品牌过渡与右侧图标局部径向光晕
+        LinearGradient(
+          colors: [
+            accent.opacity(isInactive ? 0.045 : 0.11),
+            accent.opacity(isInactive ? 0.015 : 0.03),
+          ],
+          startPoint: .topLeading,
+          endPoint: .bottomTrailing
+        )
+        RadialGradient(
+          stops: [
+            .init(color: accent.opacity(isInactive ? 0.09 : 0.22), location: 0.0),
+            .init(color: accent.opacity(isInactive ? 0.03 : 0.06), location: 0.58),
+            .init(color: .clear, location: 1.0),
+          ],
+          center: UnitPoint(x: 0.88, y: 0.56),
+          startRadius: 4,
+          endRadius: 132
+        )
+      }
+    }
+  }
+}
+
+/// 从图标 `CGImage` 在标准 sRGB 空间降采样为 32×32 非预乘 RGBA 像素并调用 `PluginCardAccentColor` 提取归一化主色。
+enum NativePluginIconAccentExtractor {
+  private static let sampleDimension = 32
+
+  nonisolated static func extractAccent(from cgImage: CGImage) -> PluginCardAccentRGB? {
+    let width = sampleDimension
+    let height = sampleDimension
+    let bytesPerRow = width * 4
+    var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+
+    let bitmapInfo =
+      CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    let drawn: Bool = pixels.withUnsafeMutableBytes { rawBuffer in
+      guard let baseAddress = rawBuffer.baseAddress,
+        let context = CGContext(
+          data: baseAddress,
+          width: width,
+          height: height,
+          bitsPerComponent: 8,
+          bytesPerRow: bytesPerRow,
+          space: colorSpace,
+          bitmapInfo: bitmapInfo
+        )
+      else { return false }
+      context.interpolationQuality = .medium
+      context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+      return true
+    }
+    guard drawn else { return nil }
+
+    // 还原预乘 Alpha，避免半透明边缘色偏暗
+    for offset in stride(from: 0, to: pixels.count, by: 4) {
+      let a = Int(pixels[offset + 3])
+      if a > 0 && a < 255 {
+        pixels[offset] = UInt8(min(255, (Int(pixels[offset]) * 255) / a))
+        pixels[offset + 1] = UInt8(min(255, (Int(pixels[offset + 1]) * 255) / a))
+        pixels[offset + 2] = UInt8(min(255, (Int(pixels[offset + 2]) * 255) / a))
+      }
+    }
+
+    return PluginCardAccentColor.extractDominantAccent(
+      rgbaPixels: pixels,
+      width: width,
+      height: height,
+      bytesPerRow: bytesPerRow
+    )
   }
 }
 
@@ -436,14 +601,12 @@ struct NativePluginAuthorAvatarView: View {
   let authorURL: String?
   let authorName: String?
   var size: CGFloat = 20
-  @State private var image: UIImage?
+  @State private var image: NativeImageAsset?
 
   var body: some View {
     Group {
       if let image {
-        Image(uiImage: image)
-          .resizable()
-          .scaledToFill()
+        NativeImageView(asset: image)
           .clipShape(Circle())
       } else {
         Image(systemName: "person.crop.circle.fill")
@@ -461,6 +624,7 @@ struct NativePluginAuthorAvatarView: View {
     Self.resolveGitHubAvatarURL(authorURL: authorURL, authorName: authorName)
   }
 
+  /// 按会话加载并缓存原始图片，取消后不再更新复用组件。
   private func load() async {
     image = nil
     guard let url = resolvedAvatarURL else { return }
@@ -519,7 +683,7 @@ struct NativeUserAvatarView: View {
   let name: String
   var isSuperuser: Bool = false
   var size: CGFloat = 40
-  @State private var image: UIImage?
+  @State private var image: NativeImageAsset?
 
   var body: some View {
     ZStack {
@@ -529,9 +693,7 @@ struct NativeUserAvatarView: View {
             ? Color(red: 0.54, green: 0.38, blue: 0.80).opacity(0.65)
             : .white.opacity(0.14))
       if let resolved = image ?? NativeEntityIconCache.shared.image(for: cacheKey) {
-        Image(uiImage: resolved)
-          .resizable()
-          .scaledToFill()
+        NativeImageView(asset: resolved)
           .frame(width: size, height: size)
           .clipShape(Circle())
       } else {
@@ -559,6 +721,7 @@ struct NativeUserAvatarView: View {
     "user|\(session.scope.instanceID.uuidString)|\(session.scope.userID)|\(avatar ?? "")"
   }
 
+  /// 按会话加载并缓存原始图片，取消后不再更新复用组件。
   private func load() async {
     let key = cacheKey
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
@@ -585,40 +748,76 @@ struct NativeUserAvatarView: View {
   }
 }
 
-/// 底部导航栏「我的」圆形用户头像渲染器：仅当用户实际设置了头像时返回原色圆形位图。
+/// 底部导航栏「我的」圆形用户头像渲染器：未选中态轻度降饱和并配细白环以融入单色底栏，选中态恢复全彩高亮与主题外环。
 enum NativeUserAvatarRenderer {
+  /// 取选中态的静态导航快照；系统标签图标不参与内容动画。
   @MainActor
   static func loadTabAvatar(
     session: NativeSession,
     avatar: String?,
     pointSize: CGFloat = 25
   ) async -> UIImage? {
+    await loadTabAvatarPair(session: session, avatar: avatar, pointSize: pointSize)?.active
+  }
+
+  /// 使用内容首帧生成系统标签的选中与未选中快照。
+  @MainActor
+  static func loadTabAvatarPair(
+    session: NativeSession,
+    avatar: String?,
+    pointSize: CGFloat = 25
+  ) async -> (inactive: UIImage, active: UIImage)? {
     guard let raw = avatar?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
     else { return nil }
-    let cacheKey =
-      "tab-avatar|\(session.scope.instanceID.uuidString)|\(session.scope.generation.uuidString)|\(raw)"
-    if let cached = NativeEntityIconCache.shared.image(for: cacheKey) {
-      return cached
+    let activeKey =
+      "tab-avatar-active|\(session.scope.instanceID.uuidString)|\(session.scope.generation.uuidString)|\(raw)"
+    let inactiveKey =
+      "tab-avatar-inactive|\(session.scope.instanceID.uuidString)|\(session.scope.generation.uuidString)|\(raw)"
+    if let cachedActive = NativeEntityIconCache.shared.image(for: activeKey),
+      let cachedInactive = NativeEntityIconCache.shared.image(for: inactiveKey)
+    {
+      return (inactive: cachedInactive.firstFrame, active: cachedActive.firstFrame)
     }
     guard
       let source = await NativeEntityIconLoader.loadImage(
         reference: raw, session: session, maximumPixelSize: Int(pointSize * 3))
     else { return nil }
-    let rendered = renderCircularTabIcon(source, pointSize: pointSize)
-    NativeEntityIconCache.shared.store(rendered, for: cacheKey)
-    return rendered
+    let active = renderCircularTabIcon(source.firstFrame, pointSize: pointSize, isSelected: true)
+    let mutedSource = desaturatedImage(source.firstFrame, saturation: 0.62) ?? source.firstFrame
+    let inactive = renderCircularTabIcon(mutedSource, pointSize: pointSize, isSelected: false)
+    NativeEntityIconCache.shared.store(NativeImageAsset(image: active), for: activeKey)
+    NativeEntityIconCache.shared.store(NativeImageAsset(image: inactive), for: inactiveKey)
+    return (inactive: inactive, active: active)
   }
 
+  /// 降低未选中态头像饱和度。
+  private static func desaturatedImage(_ source: UIImage, saturation: CGFloat) -> UIImage? {
+    guard let ciInput = CIImage(image: source),
+      let filter = CIFilter(name: "CIColorControls")
+    else { return nil }
+    filter.setValue(ciInput, forKey: kCIInputImageKey)
+    filter.setValue(saturation, forKey: kCIInputSaturationKey)
+    filter.setValue(0.0, forKey: kCIInputBrightnessKey)
+    guard let output = filter.outputImage else { return nil }
+    let context = CIContext(options: [.useSoftwareRenderer: false])
+    guard let cgImage = context.createCGImage(output, from: ciInput.extent) else { return nil }
+    return UIImage(cgImage: cgImage, scale: source.scale, orientation: source.imageOrientation)
+  }
+
+  /// 按导航栏点尺寸裁剪首帧，保留现有头像外环。
   @MainActor
-  private static func renderCircularTabIcon(_ source: UIImage, pointSize: CGFloat) -> UIImage {
+  private static func renderCircularTabIcon(
+    _ source: UIImage, pointSize: CGFloat, isSelected: Bool
+  ) -> UIImage {
     let targetSize = CGSize(width: pointSize, height: pointSize)
     let format = UIGraphicsImageRendererFormat()
     format.opaque = false
     format.scale = UIScreen.main.scale
     let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
     let circular = renderer.image { context in
+      let inset: CGFloat = isSelected ? 0.9 : 0.6
       let rect = CGRect(origin: .zero, size: targetSize)
-      let path = UIBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5))
+      let path = UIBezierPath(ovalIn: rect.insetBy(dx: inset, dy: inset))
       context.cgContext.saveGState()
       path.addClip()
 
@@ -631,11 +830,15 @@ enum NativeUserAvatarRenderer {
         y: (rect.height - drawHeight) / 2,
         width: drawWidth,
         height: drawHeight)
-      source.draw(in: drawRect)
+      source.draw(in: drawRect, blendMode: .normal, alpha: isSelected ? 1.0 : 0.86)
       context.cgContext.restoreGState()
 
-      UIColor.white.withAlphaComponent(0.32).setStroke()
-      path.lineWidth = 0.8
+      let ringColor =
+        isSelected
+        ? UIColor.white.withAlphaComponent(0.72)
+        : UIColor.white.withAlphaComponent(0.28)
+      ringColor.setStroke()
+      path.lineWidth = isSelected ? 1.25 : 0.75
       path.stroke()
     }
     return circular.withRenderingMode(.alwaysOriginal)
@@ -649,23 +852,13 @@ private struct NativeSiteIconPayload: Decodable, Sendable {
 
 /// 统一实体图标加载工具：支持 data URI Base64 解码、后端同源图片代理与无凭据公开图标源回退。
 enum NativeEntityIconLoader {
-  private static let publicIconHosts: Set<String> = [
-    "raw.githubusercontent.com",
-    "github.com",
-    "avatars.githubusercontent.com",
-    "cdn.jsdelivr.net",
-    "fastly.jsdelivr.net",
-    "assets.fanart.tv",
-    "image.tmdb.org",
-  ]
-
   /// 按引用格式加载真实图标位图（`data:image/...`、HTTP(S) 代理/公开图源或同源相对路径）。
   @MainActor
   static func loadImage(
     reference: String,
     session: NativeSession,
     maximumPixelSize: Int
-  ) async -> UIImage? {
+  ) async -> NativeImageAsset? {
     let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
 
@@ -676,16 +869,12 @@ enum NativeEntityIconLoader {
     if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
       scheme == "http" || scheme == "https", url.host?.isEmpty == false
     {
-      if let proxied = try? await session.requestImage(url, maximumWidth: maximumPixelSize),
-        let decoded = decodeThumbnail(proxied.data, maximumPixelSize: maximumPixelSize)
+      _ = await NativeGlobalImageSettingsStore.shared.ensureLoaded(using: session)
+      if let response = try? await session.requestDisplayImage(
+        url, maximumWidth: maximumPixelSize),
+        let decoded = decodeThumbnail(response.data, maximumPixelSize: maximumPixelSize)
       {
         return decoded
-      }
-      if let host = url.host?.lowercased(),
-        scheme == "https",
-        publicIconHosts.contains(host) || host == session.instance.address.url.host?.lowercased()
-      {
-        return await fetchEphemeralImage(url: url, maximumPixelSize: maximumPixelSize)
       }
       if let host = url.host?.lowercased(),
         host == session.instance.address.url.host?.lowercased()
@@ -706,7 +895,7 @@ enum NativeEntityIconLoader {
   }
 
   /// 使用无 Cookie、无凭据的临时会话拉取静态图标资源。
-  static func fetchEphemeralImage(url: URL, maximumPixelSize: Int) async -> UIImage? {
+  static func fetchEphemeralImage(url: URL, maximumPixelSize: Int) async -> NativeImageAsset? {
     let config = URLSessionConfiguration.ephemeral
     config.httpCookieStorage = nil
     config.httpShouldSetCookies = false
@@ -727,7 +916,7 @@ enum NativeEntityIconLoader {
   }
 
   /// 解码 `data:image/...;base64,...` 图标字符串。
-  private static func decodeDataURI(_ raw: String, maximumPixelSize: Int) -> UIImage? {
+  private static func decodeDataURI(_ raw: String, maximumPixelSize: Int) -> NativeImageAsset? {
     guard let commaIndex = raw.firstIndex(of: ",") else { return nil }
     let header = raw[..<commaIndex].lowercased()
     guard header.contains("base64") else { return nil }
@@ -740,20 +929,8 @@ enum NativeEntityIconLoader {
   }
 
   /// 使用 ImageIO 安全缩放到图标显示像素上限。
-  private static func decodeThumbnail(_ data: Data, maximumPixelSize: Int) -> UIImage? {
-    let limit = max(maximumPixelSize, 48)
-    if let source = CGImageSourceCreateWithData(data as CFData, nil),
-      let cgImage = CGImageSourceCreateThumbnailAtIndex(
-        source, 0,
-        [
-          kCGImageSourceCreateThumbnailFromImageAlways: true,
-          kCGImageSourceCreateThumbnailWithTransform: true,
-          kCGImageSourceThumbnailMaxPixelSize: limit,
-        ] as CFDictionary)
-    {
-      return UIImage(cgImage: cgImage)
-    }
-    return UIImage(data: data)
+  private static func decodeThumbnail(_ data: Data, maximumPixelSize: Int) -> NativeImageAsset? {
+    NativeImageAsset(data: data, limit: max(maximumPixelSize, 48))
   }
 }
 
@@ -761,18 +938,47 @@ enum NativeEntityIconLoader {
 @MainActor
 final class NativeEntityIconCache {
   static let shared = NativeEntityIconCache()
-  private let storage = NSCache<NSString, UIImage>()
+  private let storage = NSCache<NSString, NativeImageAsset>()
+  private var accentStorage: [String: PluginCardAccentRGB?] = [:]
+  private var accentOrder: [String] = []
+  private let accentLimit = 256
 
+  /// 限制实体图标首帧与原始字节的总内存成本。
   private init() {
     storage.totalCostLimit = 24 * 1024 * 1024
   }
 
-  func image(for key: String) -> UIImage? {
+  /// 同步查询图标提色缓存；外层 `nil` 表示尚未提取，内层 `nil` 表示已提取但无有效品牌色。
+  func cachedAccentLookup(for key: String) -> PluginCardAccentRGB?? {
+    guard let entry = accentStorage[key] else { return nil }
+    return entry
+  }
+
+  /// 同步读取已缓存的非空插件图标品牌色。
+  func cachedAccent(for key: String) -> PluginCardAccentRGB? {
+    accentStorage[key] ?? nil
+  }
+
+  /// 写入有界 FIFO 图标提色缓存，避免滚动复用重复采样。
+  func storeAccent(_ accent: PluginCardAccentRGB?, for key: String) {
+    if accentStorage[key] == nil {
+      if accentOrder.count >= accentLimit, let oldest = accentOrder.first {
+        accentOrder.removeFirst()
+        accentStorage.removeValue(forKey: oldest)
+      }
+      accentOrder.append(key)
+    }
+    accentStorage[key] = accent
+  }
+
+  /// 同步读取缓存的首帧与动画资源。
+  func image(for key: String) -> NativeImageAsset? {
     storage.object(forKey: key as NSString)
   }
 
-  func diskImage(for key: String, scopeDir: String, limit: Int) async -> UIImage? {
-    let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+  /// 后台读取原始缓存字节，再按目标尺寸解码首帧。
+  func diskImage(for key: String, scopeDir: String, limit: Int) async -> NativeImageAsset? {
+    let decoded: NativeImageAsset? = await Task.detached(priority: .userInitiated) {
       guard let url = Self.diskFileURL(for: key, scopeDir: scopeDir),
         let data = try? Data(contentsOf: url), !data.isEmpty
       else { return nil }
@@ -784,22 +990,26 @@ final class NativeEntityIconCache {
     return decoded
   }
 
-  func store(_ image: UIImage, for key: String, scopeDir: String? = nil) {
-    let cost = (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0)
+  /// 动画保存原始字节，系统生成的静态快照才编码为 PNG。
+  func store(_ image: NativeImageAsset, for key: String, scopeDir: String? = nil) {
+    let cost = image.cost
     storage.setObject(image, forKey: key as NSString, cost: max(cost, 1024))
-    if let scopeDir, let png = image.pngData() {
+    if let scopeDir, let bytes = image.frames?.data ?? image.firstFrame.pngData() {
       Task.detached(priority: .utility) {
         if let url = Self.diskFileURL(for: key, scopeDir: scopeDir) {
           let dir = url.deletingLastPathComponent()
           try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-          try? png.write(to: url, options: .atomic)
+          try? bytes.write(to: url, options: .atomic)
         }
       }
     }
   }
 
+  /// 清除当前用户的磁盘缓存与共享内存引用。
   func clearSession(_ session: NativeSession) {
     storage.removeAllObjects()
+    accentStorage.removeAll()
+    accentOrder.removeAll()
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
     Task.detached(priority: .utility) {
       if let dir = Self.cacheDirectory(scopeDir: scopeDir) {
@@ -808,12 +1018,14 @@ final class NativeEntityIconCache {
     }
   }
 
+  /// 按实例和用户选择图标缓存目录。
   nonisolated private static func cacheDirectory(scopeDir: String) -> URL? {
     FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
       .appendingPathComponent("MoviePilotIconCache", isDirectory: true)
       .appendingPathComponent(scopeDir, isDirectory: true)
   }
 
+  /// 对缓存键散列，避免把 URL 或用户数据写入文件名。
   nonisolated private static func diskFileURL(for key: String, scopeDir: String) -> URL? {
     guard let dir = cacheDirectory(scopeDir: scopeDir) else { return nil }
     let digest = SHA256.hash(data: Data(key.utf8))

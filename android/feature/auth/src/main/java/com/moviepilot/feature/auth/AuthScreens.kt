@@ -28,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -51,6 +53,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,15 +64,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moviepilot.designsystem.CinematicCircleButton
@@ -77,9 +84,17 @@ import com.moviepilot.designsystem.CinematicPanel
 import com.moviepilot.designsystem.LocalMoviePilotColors
 import com.moviepilot.designsystem.NativeAdaptivePill
 import com.moviepilot.designsystem.NativeBrandDrawable
+import com.moviepilot.designsystem.rememberIsTelevision
+import com.moviepilot.designsystem.remoteFocusHighlight
+import com.moviepilot.designsystem.remoteInitialFocus
 import com.moviepilot.rustbridge.LoginOutcome
 import com.moviepilot.rustbridge.MoviePilotRepository
+import com.moviepilot.rustbridge.NativePasskeyAuthenticator
+import com.moviepilot.rustbridge.PasskeyAuthManager
 import com.moviepilot.rustbridge.SavedServerEntry
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /**
@@ -100,6 +115,7 @@ fun ServerConnectionScreen(
 ) {
     val colors = LocalMoviePilotColors.current
     val cfg = LocalConfiguration.current
+    val isTelevision = rememberIsTelevision()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isShortWideLandscape = cfg.screenWidthDp >= 640 && cfg.screenHeightDp < 520
@@ -112,7 +128,7 @@ fun ServerConnectionScreen(
     @Composable
     fun ServerFormColumn() {
         Column(
-            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth().remoteInitialFocus(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             CinematicPanel(padding = 16.dp) {
@@ -133,7 +149,7 @@ fun ServerConnectionScreen(
                                 singleLine = true,
                                 textStyle = TextStyle(color = colors.textPrimary, fontSize = 16.sp),
                                 cursorBrush = SolidColor(colors.accent),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().remoteFocusHighlight(),
                             )
                         }
                     }
@@ -172,6 +188,7 @@ fun ServerConnectionScreen(
                             checked = allowSelfSignedTls,
                             onCheckedChange = onToggleSelfSignedTls,
                             colors = SwitchDefaults.colors(checkedTrackColor = colors.accent),
+                            modifier = Modifier.remoteFocusHighlight(CircleShape),
                         )
                     }
                 }
@@ -246,7 +263,7 @@ fun ServerConnectionScreen(
                     savedServers.forEach { entry ->
                         CinematicPanel(
                             padding = 14.dp,
-                            modifier = Modifier.clickable { onSelectSaved(entry) },
+                            modifier = Modifier.remoteFocusHighlight(RoundedCornerShape(20.dp)).clickable { onSelectSaved(entry) },
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -283,7 +300,7 @@ fun ServerConnectionScreen(
                                 }
                                 IconButton(
                                     onClick = { onDeleteSaved(entry.url) },
-                                    modifier = Modifier.size(34.dp),
+                                    modifier = Modifier.size(34.dp).remoteFocusHighlight(CircleShape),
                                 ) {
                                     Icon(
                                         Icons.Outlined.DeleteOutline,
@@ -322,6 +339,7 @@ fun ServerConnectionScreen(
                         icon = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "返回",
                         onClick = onBack,
+                        modifier = Modifier.remoteFocusHighlight(CircleShape),
                         size = 38.dp,
                     )
                 } else {
@@ -334,6 +352,8 @@ fun ServerConnectionScreen(
                     icon = Icons.Outlined.Language,
                     contentDescription = "语言",
                     onClick = {},
+                    // 语言入口尚未实现；电视保留外观，但不让遥控焦点落到空操作。
+                    modifier = Modifier.focusProperties { canFocus = !isTelevision }.remoteFocusHighlight(CircleShape),
                     size = 38.dp,
                 )
             }
@@ -381,6 +401,7 @@ fun ServerConnectionScreen(
                         icon = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "返回",
                         onClick = onBack,
+                        modifier = Modifier.remoteFocusHighlight(CircleShape),
                     )
                 } else {
                     Spacer(Modifier.size(44.dp))
@@ -392,6 +413,8 @@ fun ServerConnectionScreen(
                     icon = Icons.Outlined.Language,
                     contentDescription = "语言",
                     onClick = {},
+                    // 语言入口尚未实现；电视保留外观，但不让遥控焦点落到空操作。
+                    modifier = Modifier.focusProperties { canFocus = !isTelevision }.remoteFocusHighlight(CircleShape),
                 )
             }
 
@@ -418,6 +441,7 @@ fun LoginScreen(
 ) {
     val colors = LocalMoviePilotColors.current
     val cfg = LocalConfiguration.current
+    val isTelevision = rememberIsTelevision()
     val context = LocalContext.current
     val isShortWideLandscape = cfg.screenWidthDp >= 640 && cfg.screenHeightDp < 520
     val scope = rememberCoroutineScope()
@@ -428,17 +452,31 @@ fun LoginScreen(
     var showOtpField by remember { mutableStateOf(false) }
     var keepLogin by remember { mutableStateOf(repository.secretStore.keepLogin) }
     var rememberCreds by remember { mutableStateOf(repository.secretStore.rememberCredentials) }
-    var allowSelfSigned by remember { mutableStateOf(repository.secretStore.allowSelfSignedTls) }
     var loading by remember { mutableStateOf(false) }
+    var passkeySupported by remember(serverUrl) { mutableStateOf(false) }
+    var passkeyLoading by remember(serverUrl) { mutableStateOf(false) }
+    var passkeyJob by remember(serverUrl) { mutableStateOf<Job?>(null) }
     var notice by remember { mutableStateOf(initialNotice) }
     var cfAuthBusy by remember { mutableStateOf(false) }
     var cfRevision by remember { mutableStateOf(0) }
+    var cfChallengeDetected by remember(serverUrl) { mutableStateOf(false) }
+
+    DisposableEffect(serverUrl) {
+        onDispose {
+            passkeyJob?.cancel()
+            PasskeyAuthManager.cancelPending()
+        }
+    }
 
     LaunchedEffect(serverUrl) {
         repository.secretStore.loadCredentials(serverUrl)?.let { (u, p) ->
             username = u
             password = p
         }
+    }
+
+    LaunchedEffect(serverUrl, cfRevision) {
+        passkeySupported = repository.probeNativePasskeyEnabled(serverUrl)
     }
 
     @Composable
@@ -448,6 +486,7 @@ fun LoginScreen(
                 .clip(CircleShape)
                 .background(colors.chipFill)
                 .border(0.7.dp, colors.chipBorder, CircleShape)
+                .remoteFocusHighlight(CircleShape)
                 .clickable(onClick = onSwitchServer)
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -459,10 +498,11 @@ fun LoginScreen(
         }
     }
 
+    /** 密码与二次验证码共享提交入口；提示用户使用当前有效口令。 */
     @Composable
     fun LoginFormColumn() {
         Column(
-            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth().remoteInitialFocus(serverUrl),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             CinematicPanel(padding = 16.dp) {
@@ -481,7 +521,7 @@ fun LoginScreen(
                                 singleLine = true,
                                 textStyle = TextStyle(color = colors.textPrimary, fontSize = 16.sp),
                                 cursorBrush = SolidColor(colors.accent),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().remoteFocusHighlight(),
                             )
                         }
                     }
@@ -501,10 +541,10 @@ fun LoginScreen(
                                 visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                                 textStyle = TextStyle(color = colors.textPrimary, fontSize = 16.sp),
                                 cursorBrush = SolidColor(colors.accent),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().remoteFocusHighlight(),
                             )
                         }
-                        IconButton(onClick = { showPassword = !showPassword }, modifier = Modifier.size(32.dp)) {
+                        IconButton(onClick = { showPassword = !showPassword }, modifier = Modifier.size(32.dp).remoteFocusHighlight(CircleShape)) {
                             Icon(
                                 if (showPassword) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                                 contentDescription = "显示密码",
@@ -527,9 +567,10 @@ fun LoginScreen(
                                     value = otpCode,
                                     onValueChange = { otpCode = it },
                                     singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                     textStyle = TextStyle(color = colors.textPrimary, fontSize = 16.sp),
                                     cursorBrush = SolidColor(colors.accent),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().remoteFocusHighlight(),
                                 )
                             }
                         }
@@ -551,6 +592,7 @@ fun LoginScreen(
                             checked = keepLogin,
                             onCheckedChange = { keepLogin = it; repository.secretStore.keepLogin = it },
                             colors = SwitchDefaults.colors(checkedTrackColor = colors.accent),
+                            modifier = Modifier.remoteFocusHighlight(CircleShape),
                         )
                     }
                     HorizontalDivider(color = colors.divider, modifier = Modifier.padding(vertical = 6.dp))
@@ -564,19 +606,7 @@ fun LoginScreen(
                             checked = rememberCreds,
                             onCheckedChange = { rememberCreds = it; repository.secretStore.rememberCredentials = it },
                             colors = SwitchDefaults.colors(checkedTrackColor = colors.accent),
-                        )
-                    }
-                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(vertical = 6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text("允许自签名 HTTPS 证书", color = colors.textPrimary, fontSize = 15.sp)
-                        Switch(
-                            checked = allowSelfSigned,
-                            onCheckedChange = { allowSelfSigned = it; repository.secretStore.allowSelfSignedTls = it },
-                            colors = SwitchDefaults.colors(checkedTrackColor = colors.accent),
+                            modifier = Modifier.remoteFocusHighlight(CircleShape),
                         )
                     }
                 }
@@ -584,66 +614,146 @@ fun LoginScreen(
 
             Spacer(Modifier.height(10.dp))
             Text(
-                text = notice ?: "密码仅在本机安全保存，验证码不会保存。",
+                text = notice ?: if (showOtpField) {
+                    "请输入验证器当前显示的 6 位验证码，即将过期时请等待刷新。"
+                } else {
+                    "密码仅在本机安全保存，验证码不会保存。"
+                },
                 color = if (notice != null) colors.warning else colors.textMuted,
                 fontSize = 12.sp,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
             )
 
-            Spacer(Modifier.height(if (isShortWideLandscape) 14.dp else 20.dp))
-            GlassPrimaryPillButton(
-                title = if (loading) "正在登录..." else "登录",
-                enabled = !loading && username.isNotBlank() && password.isNotBlank(),
-                loading = loading,
-                onClick = {
-                    scope.launch {
-                        loading = true
-                        notice = null
-                        when (val res = repository.login(serverUrl, username, password, otpCode)) {
+            Spacer(Modifier.height(if (isShortWideLandscape) 14.dp else 18.dp))
+
+            val submitPasswordLogin: () -> Unit = {
+                scope.launch {
+                    loading = true
+                    notice = null
+                    when (val res = repository.login(serverUrl, username, password, otpCode)) {
+                        is LoginOutcome.Success -> onLoginSuccess()
+                        is LoginOutcome.OtpRequired -> {
+                            showOtpField = true
+                            notice = res.message
+                        }
+                        is LoginOutcome.Failure -> {
+                            if (!res.canceled) {
+                                if (res.message.contains("Cloudflare Access")) cfChallengeDetected = true
+                                notice = res.message
+                            }
+                        }
+                    }
+                    loading = false
+                }
+            }
+
+            val submitPasskeyLogin: () -> Unit = {
+                passkeyJob = scope.launch {
+                    passkeyLoading = true
+                    notice = null
+                    val currentJob = currentCoroutineContext()[Job]!!
+                    try {
+                        val res = repository.loginWithNativePasskey(serverUrl, username) { requestOptionsJson ->
+                            currentJob.ensureActive()
+                            NativePasskeyAuthenticator.authenticate(context, requestOptionsJson)
+                        }
+                        currentJob.ensureActive()
+                        when (res) {
                             is LoginOutcome.Success -> onLoginSuccess()
                             is LoginOutcome.OtpRequired -> {
                                 showOtpField = true
                                 notice = res.message
                             }
-                            is LoginOutcome.Failure -> notice = res.message
+                            is LoginOutcome.Failure -> {
+                                if (!res.canceled) {
+                                    if (res.message.contains("Cloudflare Access")) cfChallengeDetected = true
+                                    notice = res.message
+                                }
+                            }
                         }
-                        loading = false
+                    } finally {
+                        passkeyLoading = false
                     }
-                },
-            )
-            Spacer(Modifier.height(12.dp))
+                }
+            }
+
+            val startCfAuth: () -> Unit = {
+                scope.launch {
+                    cfAuthBusy = true
+                    notice = null
+                    val res = repository.cloudflareOAuth.authenticate(serverUrl) { authUrl ->
+                        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(browserIntent)
+                    }
+                    cfAuthBusy = false
+                    res.fold(
+                        onSuccess = {
+                            cfChallengeDetected = false
+                            cfRevision++
+                            notice = "Cloudflare Access 认证成功，请继续登录"
+                        },
+                        onFailure = { err ->
+                            notice = err.message ?: "Cloudflare Access 认证失败"
+                        },
+                    )
+                }
+            }
+
             val hasCf = remember(serverUrl, cfRevision) { repository.cloudflareOAuth.hasSession(serverUrl) }
-            CloudflareAccessCard(
-                hasSession = hasCf,
-                busy = cfAuthBusy,
-                notice = null,
-                onAuthenticate = {
-                    scope.launch {
-                        cfAuthBusy = true
-                        notice = null
-                        val res = repository.cloudflareOAuth.authenticate(serverUrl) { authUrl ->
-                            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            context.startActivity(browserIntent)
-                        }
-                        cfAuthBusy = false
-                        res.fold(
-                            onSuccess = {
-                                cfRevision++
-                                notice = "Cloudflare Access 认证成功，请点击登录"
-                            },
-                            onFailure = { err ->
-                                notice = err.message ?: "Cloudflare Access 认证失败"
-                            },
+            val anyBusy = loading || passkeyLoading || cfAuthBusy
+            GlassPrimaryPillButton(
+                title = if (loading) "正在登录..." else "登录",
+                enabled = !anyBusy && username.isNotBlank() && password.isNotBlank(),
+                loading = loading,
+                onClick = submitPasswordLogin,
+            )
+
+            if (passkeySupported || serverUrl.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (passkeySupported) {
+                        SecondaryAuthPillButton(
+                            title = "通行密钥",
+                            icon = Icons.Outlined.Key,
+                            enabled = !anyBusy,
+                            loading = passkeyLoading,
+                            modifier = Modifier.weight(1f),
+                            onClick = submitPasskeyLogin,
                         )
                     }
-                },
-                onClear = {
-                    repository.cloudflareOAuth.clearSession(serverUrl)
-                    cfRevision++
-                    notice = "已清除当前服务的 Cloudflare Access 授权"
-                },
-            )
+                    if (serverUrl.isNotBlank()) {
+                        SecondaryAuthPillButton(
+                            title = "Cloudflare",
+                            icon = Icons.Outlined.Cloud,
+                            enabled = !anyBusy,
+                            loading = cfAuthBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = startCfAuth,
+                        )
+                    }
+                }
+            }
+
+            if (hasCf || cfChallengeDetected || cfAuthBusy) {
+                Spacer(Modifier.height(8.dp))
+                CloudflareAccessCard(
+                    hasSession = hasCf,
+                    busy = cfAuthBusy,
+                    notice = if (cfChallengeDetected) "当前服务要求 Cloudflare Access 授权" else null,
+                    onAuthenticate = startCfAuth,
+                    showAuthenticate = false,
+                    onClear = {
+                        repository.cloudflareOAuth.clearSession(serverUrl)
+                        cfRevision++
+                        notice = "已清除当前服务的 Cloudflare Access 授权"
+                    },
+                )
+            }
             Spacer(Modifier.height(if (isShortWideLandscape) 20.dp else 36.dp))
         }
     }
@@ -665,6 +775,7 @@ fun LoginScreen(
                     icon = Icons.Outlined.Dns,
                     contentDescription = "切换服务",
                     onClick = onSwitchServer,
+                    modifier = Modifier.remoteFocusHighlight(CircleShape),
                     size = 38.dp,
                 )
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -674,6 +785,8 @@ fun LoginScreen(
                     icon = Icons.Outlined.Language,
                     contentDescription = "语言",
                     onClick = {},
+                    // 语言入口尚未实现；电视保留外观，但不让遥控焦点落到空操作。
+                    modifier = Modifier.focusProperties { canFocus = !isTelevision }.remoteFocusHighlight(CircleShape),
                     size = 38.dp,
                 )
             }
@@ -720,6 +833,7 @@ fun LoginScreen(
                     icon = Icons.Outlined.Dns,
                     contentDescription = "切换服务",
                     onClick = onSwitchServer,
+                    modifier = Modifier.remoteFocusHighlight(CircleShape),
                 )
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
                     Text("登录", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
@@ -728,6 +842,8 @@ fun LoginScreen(
                     icon = Icons.Outlined.Language,
                     contentDescription = "语言",
                     onClick = {},
+                    // 语言入口尚未实现；电视保留外观，但不让遥控焦点落到空操作。
+                    modifier = Modifier.focusProperties { canFocus = !isTelevision }.remoteFocusHighlight(CircleShape),
                 )
             }
 
@@ -741,6 +857,7 @@ fun LoginScreen(
     }
 }
 
+/** 显示 Cloudflare Access 授权状态，并在需要时保留重新授权与清除入口。 */
 @Composable
 private fun CloudflareAccessCard(
     hasSession: Boolean,
@@ -748,6 +865,7 @@ private fun CloudflareAccessCard(
     notice: String?,
     onAuthenticate: () -> Unit,
     onClear: () -> Unit,
+    showAuthenticate: Boolean = true,
 ) {
     val colors = LocalMoviePilotColors.current
     CinematicPanel(padding = 14.dp) {
@@ -755,7 +873,8 @@ private fun CloudflareAccessCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = !busy, onClick = onAuthenticate),
+                    .remoteFocusHighlight()
+                    .clickable(enabled = showAuthenticate && !busy, onClick = onAuthenticate),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -767,7 +886,9 @@ private fun CloudflareAccessCard(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = when {
+                        text = if (!showAuthenticate) {
+                            if (hasSession) "Cloudflare Access 已授权" else "检测到 Cloudflare Access 验证要求"
+                        } else when {
                             busy -> "正在进行 Cloudflare Access 认证..."
                             hasSession -> "重新进行 Cloudflare Access 认证"
                             else -> "通过 Cloudflare Access 认证"
@@ -786,13 +907,13 @@ private fun CloudflareAccessCard(
                         fontSize = 11.5.sp,
                     )
                 }
-                if (busy) {
+                if (busy && showAuthenticate) {
                     CircularProgressIndicator(
                         color = colors.accent,
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(18.dp),
                     )
-                } else {
+                } else if (showAuthenticate) {
                     Icon(
                         Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                         contentDescription = null,
@@ -805,6 +926,7 @@ private fun CloudflareAccessCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .remoteFocusHighlight()
                         .clickable(onClick = onClear)
                         .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -860,6 +982,7 @@ private fun GlassPrimaryPillButton(
     title: String,
     enabled: Boolean,
     loading: Boolean = false,
+    modifier: Modifier = Modifier.fillMaxWidth(),
     onClick: () -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
@@ -879,18 +1002,19 @@ private fun GlassPrimaryPillButton(
         )
     }
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
+        modifier = modifier
             .height(54.dp)
             .clip(CircleShape)
             .background(bgBrush)
             .border(0.8.dp, Color.White.copy(alpha = if (enabled) 0.35f else 0.16f), CircleShape)
+            .remoteFocusHighlight(CircleShape)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp),
         ) {
             if (loading) {
                 CircularProgressIndicator(
@@ -904,6 +1028,7 @@ private fun GlassPrimaryPillButton(
                 color = if (enabled) Color.White else colors.textMuted,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
             )
             if (!loading) {
                 Icon(
@@ -913,6 +1038,69 @@ private fun GlassPrimaryPillButton(
                     modifier = Modifier.size(18.dp),
                 )
             }
+        }
+    }
+}
+
+/** 登录页次级认证按钮；在同一行中等宽排列，以 44dp 视觉高度和 48dp 触控区弱化层级。 */
+@Composable
+private fun SecondaryAuthPillButton(
+    title: String,
+    icon: ImageVector,
+    enabled: Boolean,
+    loading: Boolean = false,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    onClick: () -> Unit,
+) {
+    val colors = LocalMoviePilotColors.current
+    val fillAlpha = if (enabled) {
+        if (colors.isDark) 0.15f else 0.10f
+    } else {
+        if (colors.isDark) 0.07f else 0.05f
+    }
+    val borderAlpha = if (enabled) {
+        if (colors.isDark) 0.42f else 0.34f
+    } else {
+        if (colors.isDark) 0.20f else 0.16f
+    }
+    Box(
+        modifier = modifier
+            .height(48.dp)
+            .remoteFocusHighlight(CircleShape)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 2.dp)
+            .clip(CircleShape)
+            .background(colors.accent.copy(alpha = fillAlpha))
+            .border(0.85.dp, colors.accent.copy(alpha = borderAlpha), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 14.dp),
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    color = colors.accent,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(16.dp),
+                )
+            } else {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (enabled) colors.accent else colors.textMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Text(
+                text = title,
+                color = if (enabled) colors.textPrimary else colors.textMuted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

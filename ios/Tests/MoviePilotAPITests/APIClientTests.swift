@@ -66,6 +66,31 @@ struct APIClientTests {
     #expect(APIURLProtocol.state.requests().count == 1)
   }
 
+  /// 真实动画字节经过同源代理与 Cookie 验证后仍保留完整帧序列。
+  @Test func preservesAnimatedImageResponses() async throws {
+    let root = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let cookie = try Self.resourceCookie()
+    for (suffix, mime) in [("gif", "image/gif"), ("png", "image/png"), ("webp", "image/webp")] {
+      let data = try Data(
+        contentsOf: root.appendingPathComponent(
+          "shared/fixtures/animated-images/two-frames.\(suffix)"))
+      APIURLProtocol.state.prepare(
+        body: data, headers: ["Content-Type": mime],
+        refreshCookie: "\(cookie); Path=/; HttpOnly; Secure; SameSite=Lax")
+      let url = try #require(URL(string: "https://images.example/animated.\(suffix)"))
+      let response = try await Self.client().requestImage(url)
+      #expect(response.data == data && response.mimeType == mime)
+      let frames = try #require(APIImageFrames(data: response.data, maximumPixelSize: 64))
+      #expect(frames.frameCount == 2)
+      let requests = APIURLProtocol.state.requests().map(\.request)
+      #expect(requests.count == 2)
+      #expect(requests.last?.value(forHTTPHeaderField: "Cookie") == cookie)
+      #expect(requests.last?.value(forHTTPHeaderField: "Authorization") == nil)
+    }
+  }
+
   /// 首次取图使用固定读取取得资源 Cookie；图片代理请求仅使用该 Cookie。
   @Test func requestsAuthenticatedSameOriginImageProxy() async throws {
     let cookie = try Self.resourceCookie()
@@ -119,7 +144,9 @@ struct APIClientTests {
       #expect(!image.data.isEmpty)
     }
 
-    for rejectedType in ["image/svg+xml", "image/svg+xml; charset=utf-8", "text/html", "application/json"] {
+    for rejectedType in [
+      "image/svg+xml", "image/svg+xml; charset=utf-8", "text/html", "application/json",
+    ] {
       APIURLProtocol.state.prepare(
         body: Data("<svg></svg>".utf8),
         headers: ["Content-Type": rejectedType],
@@ -299,6 +326,59 @@ struct APIClientTests {
     #expect(APIURLProtocol.state.requests().count == 1)
   }
 
+  /// 全局图片缓存开启时统一走 `/system/cache/image?url=...` 并应用自定义 TMDB 域名；关闭时按豆瓣/Bangumi 代理分流。
+  @Test func routesGlobalImageCacheAndCustomDomainsCorrectly() async throws {
+    let client = try await Self.clientWithResourceCookie()
+    client.updateImageSettings(
+      APIImageSettings(
+        globalImageCache: true,
+        tmdbImageDomain: "tmdb-mirror.example.test",
+        bangumiProxyEnable: true,
+        bangumiImageDomain: ""
+      )
+    )
+    let tmdbSource = try #require(URL(string: "https://image.tmdb.org/t/p/w500/poster_a.jpg"))
+    APIURLProtocol.state.prepare(
+      body: Data([0x89, 0x50]), headers: ["Content-Type": "image/png"])
+    _ = try await client.requestDisplayImage(tmdbSource, maximumWidth: 500)
+    let cachedReq = try #require(APIURLProtocol.state.requests().last?.request)
+    #expect(cachedReq.url?.path == "/moviepilot/api/v1/system/cache/image")
+    let cachedURL = try #require(cachedReq.url)
+    let cachedQuery = try #require(
+      URLComponents(url: cachedURL, resolvingAgainstBaseURL: false)?.queryItems)
+    #expect(
+      cachedQuery.first(where: { $0.name == "url" })?.value
+        == "https://tmdb-mirror.example.test/t/p/w500/poster_a.jpg")
+    #expect(cachedReq.value(forHTTPHeaderField: "Authorization") == nil)
+    #expect(cachedReq.value(forHTTPHeaderField: "Cookie") != nil)
+
+    client.updateImageSettings(
+      APIImageSettings(
+        globalImageCache: false,
+        tmdbImageDomain: "image.tmdb.org",
+        bangumiProxyEnable: true,
+        bangumiImageDomain: ""
+      )
+    )
+    let bgmSource = try #require(URL(string: "https://lain.bgm.tv/pic/cover/l/01.jpg"))
+    APIURLProtocol.state.prepare(
+      body: Data([0x89, 0x50]), headers: ["Content-Type": "image/png"])
+    _ = try await client.requestDisplayImage(bgmSource)
+    let bgmReq = try #require(APIURLProtocol.state.requests().last?.request)
+    #expect(bgmReq.url?.path == "/moviepilot/api/v1/system/img/1")
+    let bgmURL = try #require(bgmReq.url)
+    let bgmQuery = try #require(
+      URLComponents(url: bgmURL, resolvingAgainstBaseURL: false)?.queryItems)
+    #expect(bgmQuery.first(where: { $0.name == "cache" })?.value == "false")
+
+    let doubanSource = try #require(URL(string: "https://img9.doubanio.com/view/photo/s/p1.jpg"))
+    APIURLProtocol.state.prepare(
+      body: Data([0x89, 0x50]), headers: ["Content-Type": "image/png"])
+    _ = try await client.requestDisplayImage(doubanSource)
+    let doubanReq = try #require(APIURLProtocol.state.requests().last?.request)
+    #expect(doubanReq.url?.path == "/moviepilot/api/v1/system/img/0")
+  }
+
   /// 合成 JWT 只模拟后端 Cookie 的传输形状，不含真实签名或身份。
   private static func resourceCookie(
     name: String = "MoviePilot", purpose: String = "resource", expiration: Int = 4_102_444_800
@@ -381,6 +461,18 @@ struct APIClientTests {
         == "application/json; charset=utf-8")
     #expect(requests.first?.body == data)
     #expect(!String(describing: APIError.businessFailure).contains("synthetic-private-message"))
+  }
+
+  /// 手动取消已播放返回 false 数据仍须作为成功结果，不能误当业务失败。
+  @Test func unmarkPlayedAcceptsConfirmedFalseData() async throws {
+    APIURLProtocol.state.prepare(body: Data(#"{"success":true,"message":"","data":false}"#.utf8))
+    let body = try JSONSerialization.data(withJSONObject: [
+      "server": "Home", "item_id": "ep-1", "played": false,
+    ])
+    let endpoint = try APIEndpoint(path: ["mediaserver", "played"], method: .post, body: body)
+    let result = try await Self.client().request(endpoint, as: Bool.self)
+    #expect(result.value == false)
+    #expect(APIURLProtocol.state.requests().count == 1)
   }
 
   /// 插件自有 success/data 不被误拆包或升级为宿主错误，标准契约仍要求显式 envelope。

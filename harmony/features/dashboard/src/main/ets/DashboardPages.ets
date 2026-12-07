@@ -1,13 +1,21 @@
 import {
   MoviePilotRepository,
+  NativeHuksStore,
   MpDashboardStats,
   MpCommunityState,
   MpCommunityMedal,
   MpMessageItem,
   MpSchedulerItem,
   MpMediaItem,
-  MpNetworkCheckItem,
+  MpMediaSearchSource,
+  MpFilterRuleGroup,
+  MpNetworkTestTarget,
+  MpNetworkTestOutcome,
+  MpSystemModuleItem,
+  MpSystemModuleTestResult,
+  MpRecognizeMetaField,
   MpRecognizeResult,
+  MpRuleTestResult,
   MpRemoteImage,
   formatByteSize,
   formatSpeed
@@ -30,6 +38,9 @@ import {
   HarmonySkeletonBlock,
   HarmonyBentoDashboardSkeleton,
   HarmonyCardGridSkeleton,
+  HarmonyStructuredLogEntry,
+  parseHarmonyStructuredLogs,
+  harmonyLogLevelColor,
   mpPrimaryText,
   mpSecondaryText
 } from '@moviepilot/design_system';
@@ -125,9 +136,10 @@ const WORD_CATEGORIES: WordCategoryDef[] = [
 export struct HarmonyDashboardPage {
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
-  @StorageLink(HarmonyAppearanceStore.KEY_DASHBOARD_MODULES) modulesRaw: string = '';
+  @StorageLink(HarmonyAppearanceStore.KEY_DASHBOARD_MODULES) @Watch('onModulesRawChanged') modulesRaw: string = '';
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_HEIGHT_VP) windowHeightVp: number = 892;
+  @StorageProp(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE) @Watch('onResourceSearchPolicyChanged') resourceSearchEnable: boolean = true;
   @StorageProp('mp_open_messages_revision') @Watch('onOpenMessagesRevisionChanged') openMessagesRevision: number = 0;
   private static lastConsumedMessagesRevision: number = 0;
   @Prop userName: string = 'admin';
@@ -179,6 +191,22 @@ export struct HarmonyDashboardPage {
     }
   }
 
+  private onResourceSearchPolicyChanged(): void {
+    if (this.resourceSearchEnable && this.hasLoadedOnce) {
+      this.refreshDashboard();
+    }
+  }
+
+  /** 判断指定仪表盘模块在当前策略下是否可见（隐藏下载器模块时保留持久化配置）。 */
+  private isDashboardModuleVisible(modId: string): boolean {
+    return this.resourceSearchEnable || modId !== 'downloader';
+  }
+
+  /** 返回当前策略下可见的仪表盘模块列表，完整保持原有排序。 */
+  private visibleDashboardModules(): CustomModulePref[] {
+    return this.modules.filter((m: CustomModulePref): boolean => this.isDashboardModuleVisible(m.id));
+  }
+
   private presentMessagesFromSystemIntent(): void {
     this.showModulesSheet = false;
     this.showMedalSheet = false;
@@ -188,26 +216,60 @@ export struct HarmonyDashboardPage {
     }).catch(() => {});
   }
 
-  private persistModules(next: CustomModulePref[]): void {
-    this.modules = next;
-    this.modulesRaw = JSON.stringify(next);
+  /** 当启动水合或外部同步更新「我的」模块配置时，及时刷新本地模块列表。 */
+  private onModulesRawChanged(): void {
+    if (this.modulesRaw.length === 0 || JSON.stringify(this.modules) === this.modulesRaw) {
+      return;
+    }
+    this.modules = HarmonyAppearanceStore.parseModules(this.modulesRaw, DEFAULT_DASHBOARD_MODULES);
   }
 
-  private moveModule(idx: number, delta: number): void {
-    const target = idx + delta;
-    if (target < 0 || target >= this.modules.length) { return; }
+  /** 将当前「我的」模块显隐与排序写入 AppStorage 并异步落盘，防止重启恢复默认。 */
+  private flushModulesToDisk(): void {
+    const snapshot = HarmonyAppearanceStore.saveDashboardModules(this.modules);
+    NativeHuksStore.shared().saveAppearanceJson(snapshot).catch(() => {});
+  }
+
+  private persistModules(next: CustomModulePref[]): void {
+    const serialized = JSON.stringify(next);
+    this.modules = next;
+    if (this.modulesRaw !== serialized) {
+      this.modulesRaw = serialized;
+    }
+    this.flushModulesToDisk();
+  }
+
+  /** 按模块 ID 在可见模块间上下移动，同时保留被策略隐藏模块的持久化位置与开关。 */
+  private moveVisibleModule(modId: string, delta: number): void {
+    const visible = this.visibleDashboardModules();
+    const visibleIdx = visible.findIndex((m: CustomModulePref): boolean => m.id === modId);
+    const targetVisibleIdx = visibleIdx + delta;
+    if (visibleIdx < 0 || targetVisibleIdx < 0 || targetVisibleIdx >= visible.length) {
+      return;
+    }
+    const targetModId = visible[targetVisibleIdx].id;
+    const fromIdx = this.modules.findIndex((m: CustomModulePref): boolean => m.id === modId);
+    const toIdx = this.modules.findIndex((m: CustomModulePref): boolean => m.id === targetModId);
+    if (fromIdx < 0 || toIdx < 0) {
+      return;
+    }
     const copy: CustomModulePref[] = this.modules.map((m: CustomModulePref): CustomModulePref => ({
       id: m.id, title: m.title, enabled: m.enabled
     }));
-    const tmp = copy[idx];
-    copy[idx] = copy[target];
-    copy[target] = tmp;
+    const tmp = copy[fromIdx];
+    copy[fromIdx] = copy[toIdx];
+    copy[toIdx] = tmp;
     this.persistModules(copy);
   }
 
-  private toggleModule(idx: number, enabled: boolean): void {
-    const copy: CustomModulePref[] = this.modules.map((m: CustomModulePref, i: number): CustomModulePref => ({
-      id: m.id, title: m.title, enabled: i === idx ? enabled : m.enabled
+  /** 按模块 ID 切换显隐状态，不影响被策略隐藏模块的持久化配置。 */
+  private toggleModuleById(modId: string, enabled: boolean): void {
+    const current = this.modules.find((m: CustomModulePref): boolean => m.id === modId);
+    if (!current || current.enabled === enabled) {
+      return;
+    }
+    const copy: CustomModulePref[] = this.modules.map((m: CustomModulePref): CustomModulePref => ({
+      id: m.id, title: m.title, enabled: m.id === modId ? enabled : m.enabled
     }));
     this.persistModules(copy);
   }
@@ -220,7 +282,7 @@ export struct HarmonyDashboardPage {
     const repo = MoviePilotRepository.shared();
     try {
       const res = await Promise.all([
-        repo.fetchDashboardStats(),
+        repo.fetchDashboardStats(this.resourceSearchEnable),
         repo.fetchCommunityMedals(),
         repo.fetchMessages(),
         repo.fetchRecentlyAdded()
@@ -269,9 +331,14 @@ export struct HarmonyDashboardPage {
 
   private monthlyBadgeText(delta: number | undefined, fallback: string): string {
     if (delta !== undefined && delta > 0) {
-      return `本月 +${delta}`;
+      return `本月 +${this.formatCount(delta)}`;
     }
     return fallback;
+  }
+
+  private formatCount(value: number | undefined): string {
+    const num = Math.max(0, Math.round(value ?? 0));
+    return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   }
 
   private isMedalShortLandscape(): boolean {
@@ -355,10 +422,18 @@ export struct HarmonyDashboardPage {
               tintHex: this.userLevel >= 2 ? '#34C759' : '#F29B38'
             })
             if (this.community.earnedCount > 0) {
-              NativeAdaptiveBadge({
-                text: '🏅 ' + this.community.earnedCount + ' 枚勋章',
-                tintHex: '#F2B830'
-              })
+              Row({ space: 4 }) {
+                SymbolGlyph($r('sys.symbol.star_circle'))
+                  .fontSize(12)
+                  .fontColor(['#E8C678'])
+                Text(`${this.community.earnedCount} 枚勋章`)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#E8C678')
+              }
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(10)
+              .backgroundColor(HarmonyAppearanceStore.withAlpha('#E8C678', this.isDark ? '24' : '16'))
             }
           }
 
@@ -390,7 +465,10 @@ export struct HarmonyDashboardPage {
         title: '编辑我的模块',
         cancelText: '完成',
         actionText: '恢复默认',
-        onCancel: () => { this.showModulesSheet = false; },
+        onCancel: () => {
+          this.flushModulesToDisk();
+          this.showModulesSheet = false;
+        },
         onAction: () => {
           this.persistModules(DEFAULT_DASHBOARD_MODULES.map((m: CustomModulePref): CustomModulePref => ({
             id: m.id, title: m.title, enabled: m.enabled
@@ -404,7 +482,7 @@ export struct HarmonyDashboardPage {
 
       Scroll() {
         Column({ space: 8 }) {
-          ForEach(this.modules, (mod: CustomModulePref, idx: number) => {
+          ForEach(this.visibleDashboardModules(), (mod: CustomModulePref, idx: number) => {
             CinematicPanel({ panelPadding: 12, cornerRadius: 16 }) {
               Row({ space: 8 }) {
                 Text(mod.title)
@@ -422,25 +500,25 @@ export struct HarmonyDashboardPage {
                 .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
                 .enabled(idx > 0)
                 .opacity(idx > 0 ? 1 : 0.35)
-                .onClick(() => this.moveModule(idx, -1))
+                .onClick(() => this.moveVisibleModule(mod.id, -1))
 
                 Button({ type: ButtonType.Circle }) {
                   SymbolGlyph($r('sys.symbol.arrow_down'))
                     .fontSize(15)
-                    .fontColor([idx < this.modules.length - 1 ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark)])
+                    .fontColor([idx < this.visibleDashboardModules().length - 1 ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark)])
                 }
                 .width(32).height(32)
                 .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                .enabled(idx < this.modules.length - 1)
-                .opacity(idx < this.modules.length - 1 ? 1 : 0.35)
-                .onClick(() => this.moveModule(idx, 1))
+                .enabled(idx < this.visibleDashboardModules().length - 1)
+                .opacity(idx < this.visibleDashboardModules().length - 1 ? 1 : 0.35)
+                .onClick(() => this.moveVisibleModule(mod.id, 1))
 
                 Toggle({ type: ToggleType.Switch, isOn: mod.enabled })
                   .selectedColor(this.accentHex)
-                  .onChange((v: boolean) => this.toggleModule(idx, v))
+                  .onChange((v: boolean) => this.toggleModuleById(mod.id, v))
               }.width('100%')
             }
-          }, (mod: CustomModulePref, idx: number) => `${idx}_${mod.id}_${mod.enabled}`)
+          }, (mod: CustomModulePref, idx: number) => `${idx}_${mod.id}_${mod.enabled}_${this.resourceSearchEnable}`)
         }
         .padding({ bottom: 24 })
       }
@@ -705,7 +783,7 @@ export struct HarmonyDashboardPage {
             CinematicPanel({ panelPadding: 15, cornerRadius: 18 }) {
               Column({ space: 6 }) {
                 Row() {
-                  Text(`${this.stats.movieCount}`).fontSize(26).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
+                  Text(this.formatCount(this.stats.movieCount)).fontSize(26).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
                   Stack({ alignContent: Alignment.Center }) {
                     SymbolGlyph($r('sys.symbol.film')).fontSize(16).fontColor(['#F29B38'])
                   }
@@ -721,7 +799,7 @@ export struct HarmonyDashboardPage {
             CinematicPanel({ panelPadding: 15, cornerRadius: 18 }) {
               Column({ space: 6 }) {
                 Row() {
-                  Text(`${this.stats.tvCount}`).fontSize(26).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
+                  Text(this.formatCount(this.stats.tvCount)).fontSize(26).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
                   Stack({ alignContent: Alignment.Center }) {
                     SymbolGlyph($r('sys.symbol.play_circle_fill')).fontSize(16).fontColor([this.accentHex])
                   }
@@ -737,7 +815,7 @@ export struct HarmonyDashboardPage {
             CinematicPanel({ panelPadding: 15, cornerRadius: 18 }) {
               Column({ space: 6 }) {
                 Row() {
-                  Text(`${this.stats.episodeCount}`).fontSize(26).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
+                  Text(this.formatCount(this.stats.episodeCount)).fontSize(26).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
                   Stack({ alignContent: Alignment.Center }) {
                     SymbolGlyph($r('sys.symbol.bookmark')).fontSize(16).fontColor(['#26B8A8'])
                   }
@@ -753,7 +831,7 @@ export struct HarmonyDashboardPage {
             CinematicPanel({ panelPadding: 15, cornerRadius: 18 }) {
               Column({ space: 6 }) {
                 Row() {
-                  Text(`${this.stats.musicCount ?? 0}`).fontSize(26).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
+                  Text(this.formatCount(this.stats.musicCount)).fontSize(26).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
                   Stack({ alignContent: Alignment.Center }) {
                     SymbolGlyph($r('sys.symbol.music_fill')).fontSize(16).fontColor(['#EE6896'])
                   }
@@ -761,7 +839,11 @@ export struct HarmonyDashboardPage {
                   .backgroundColor(HarmonyAppearanceStore.withAlpha('#EE6896', this.isDark ? '26' : '18'))
                 }.width('100%')
                 Text('音乐').fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.musicMonthly, '音乐库'), tintHex: '#EE6896' })
+                if ((this.stats.musicCount ?? 0) > 0 || (this.stats.musicMonthly ?? 0) > 0) {
+                  NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.musicMonthly, '音乐库'), tintHex: '#EE6896' })
+                } else {
+                  Text('暂无曲目').fontSize(11).fontColor(mpSecondaryText(this.isDark)).padding({ top: 3, bottom: 3 })
+                }
               }.alignItems(HorizontalAlign.Start)
             }
           }
@@ -792,7 +874,7 @@ export struct HarmonyDashboardPage {
           }.width('100%')
         }
       }
-    } else if (modId === 'downloader') {
+    } else if (modId === 'downloader' && this.resourceSearchEnable) {
       Column({ space: 10 }) {
         Text('下载器').fontSize(18).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).width('100%')
         CinematicPanel({ panelPadding: 16, cornerRadius: 18 }) {
@@ -907,7 +989,7 @@ export struct HarmonyDashboardPage {
                 .fontSize(12).fontColor(mpSecondaryText(this.isDark))
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
-            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([mpSecondaryText(this.isDark)])
+            SymbolGlyph($r('sys.symbol.chevron_forward')).fontSize(15).fontColor([mpSecondaryText(this.isDark)])
           }.width('100%')
         }
       }
@@ -932,11 +1014,11 @@ export struct HarmonyDashboardPage {
           } else {
             this.userProfileCardBuilder()
 
-            ForEach(this.modules, (mod: CustomModulePref) => {
+            ForEach(this.visibleDashboardModules(), (mod: CustomModulePref) => {
               if (mod.enabled) {
                 this.renderDashboardModule(mod.id)
               }
-            }, (mod: CustomModulePref) => `dm_${mod.id}_${mod.enabled}`)
+            }, (mod: CustomModulePref) => `dm_${mod.id}_${mod.enabled}_${this.resourceSearchEnable}`)
 
             Row({ space: 8 }) {
               SymbolGlyph($r('sys.symbol.slider_horizontal_2'))
@@ -961,7 +1043,7 @@ export struct HarmonyDashboardPage {
       .layoutWeight(1)
 
       Blank().width(0).height(0).bindSheet($$this.showMessagesSheet, this.messagesSheetBuilder(), {
-        detents: HarmonyAdaptiveLayout.adaptiveSheetDetents(this.windowHeightVp),
+        detents: [SheetSize.LARGE],
         preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
         blurStyle: BlurStyle.COMPONENT_REGULAR,
         dragBar: true,
@@ -969,7 +1051,7 @@ export struct HarmonyDashboardPage {
         backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
       })
       Blank().width(0).height(0).bindSheet($$this.showModulesSheet, this.modulesSheetBuilder(), {
-        detents: HarmonyAdaptiveLayout.adaptiveSheetDetents(this.windowHeightVp),
+        detents: [SheetSize.LARGE],
         preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
         blurStyle: BlurStyle.COMPONENT_REGULAR,
         dragBar: true,
@@ -990,13 +1072,34 @@ export struct HarmonyDashboardPage {
   }
 }
 
+interface HarmonyHealthModuleRow {
+  id: string;
+  displayName: string;
+  state: string; // 'pending' | 'ok' | 'failed' | 'disabled'
+  errorMessage: string;
+  isTesting: boolean;
+}
+
+interface HarmonyNetTestRow {
+  id: string;
+  name: string;
+  address: string;
+  tested: boolean;
+  ok: boolean;
+  summary: string;
+  isTesting: boolean;
+}
+
+const LOG_LEVEL_FILTERS: string[] = ['全部', 'ERROR', 'WARNING', 'INFO', 'DEBUG'];
+const HEALTH_STATUS_FILTERS: string[] = ['全部', '异常', '正常', '未启用'];
+
 /**
- * 独立单用途系统诊断与捷径页：
- * - `check`：系统检查
+ * 独立单用途系统诊断与捷径页（全面对齐 iOS `NativeDiagnosticsToolsPage`）：
+ * - `check`：系统模块逐项自检（进度条 + 4 宫格统计 + 状态筛选 + 单模块重测）
  * - `schedulers`：定时服务（支持一键手动触发）
- * - `logs`：实时日志（支持关键词筛选）
+ * - `logs`：实时日志（4 类正则结构化解析 + 关键词搜索 + 级别筛选 + 跟随/暂停轮询）
  * - `words`：词表管理（5 类大胶囊切换 + 真实保存）
- * - `recognize`：名称识别（在线解析种子/片名）
+ * - `recognize`：识别和规则（名称识别 + 过滤规则测试双模式、数据源/临时识别词/规则组与解析明细卡）
  * - `network`：网络测试（多节点实时延迟测试）
  */
 @Component
@@ -1006,45 +1109,90 @@ export struct HarmonyDiagnosticsPage {
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
   @Prop initialSection: string = 'schedulers'; // 'check' | 'schedulers' | 'logs' | 'words' | 'recognize' | 'network'
   @State private loading: boolean = true;
-  @State private checkFailed: boolean = false;
   @State private notice: string = '';
+  @State private noticeIsError: boolean = false;
 
+  // 1. 定时服务
   @State private schedulers: MpSchedulerItem[] = [];
-  @State private logs: string[] = [];
-  @State private logFilter: string = '';
-  @State private stats: MpDashboardStats = {
-    movieCount: 0, tvCount: 0, episodeCount: 0, userCount: 0,
-    storageUsedBytes: 0, storageTotalBytes: 0,
-    downloadSpeed: 0, uploadSpeed: 0, downloadSize: 0, uploadSize: 0,
-    memoryPercent: 0, memoryUsedBytes: 0, transferCounts: [], scheduleCount: 0
-  };
-  @State private sitesCount: number = 0;
-  @State private downloadersCount: number = 0;
-  @State private mediaServersCount: number = 0;
 
+  // 2. 系统检查（逐模块自检）
+  @State private healthModules: HarmonyHealthModuleRow[] = [];
+  @State private isCheckingHealth: boolean = false;
+  @State private healthProgress: number = 0;
+  @State private healthFilterIdx: number = 0; // 0:全部 1:异常 2:正常 3:未启用
+
+  // 3. 实时日志（结构化解析 + 级别筛选 + 跟随轮询）
+  @State private logEntries: HarmonyStructuredLogEntry[] = [];
+  @State private logFilter: string = '';
+  @State private logLevelIdx: number = 0; // 0:全部 1:ERROR 2:WARNING 3:INFO 4:DEBUG
+  @State private logFollowing: boolean = true;
+  private logPollTimer: number = -1;
+
+  // 4. 词表管理
   @State private wordTabIdx: number = 0;
   @State private wordContent: string = '';
   @State private savingWords: boolean = false;
 
+  // 5. 识别和规则（名称识别 / 过滤规则测试双模式）
+  @State private testModeIdx: number = 0; // 0: 名称识别, 1: 过滤规则测试
   @State private recTitle: string = '';
   @State private recSubtitle: string = '';
+  @State private recCustomWords: string = '';
+  @State private showCustomWords: boolean = false;
+  @State private mediaSources: MpMediaSearchSource[] = [];
+  @State private selectedMediaSource: string = '';
+  @State private ruleGroups: MpFilterRuleGroup[] = [];
+  @State private selectedRuleGroup: string = '';
   @State private recResult: MpRecognizeResult | null = null;
+  @State private ruleTestResult: MpRuleTestResult | null = null;
+  @State private testErrorMessage: string = '';
   @State private recognizing: boolean = false;
 
-  @State private netItems: MpNetworkCheckItem[] = [];
-  @State private testingNet: boolean = false;
+  // 6. 网络测试（对齐 iOS：拉取服务端目标清单并支持自动全量/单项测速）
+  @State private netRows: HarmonyNetTestRow[] = [];
+  @State private testingNetId: string = '';
+  @State private isTestingAllNet: boolean = false;
+
+  private disposed: boolean = false;
 
   onBack: () => void = () => {};
+  onOpenMedia: (item: MpMediaItem) => void = () => {};
 
   aboutToAppear(): void {
+    this.disposed = false;
     this.loadCurrentSection();
+    if (this.initialSection === 'logs') {
+      this.startLogPolling();
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.stopLogPolling();
+  }
+
+  private startLogPolling(): void {
+    this.stopLogPolling();
+    this.logPollTimer = setInterval(() => {
+      if (this.disposed || !this.logFollowing || this.initialSection !== 'logs') {
+        return;
+      }
+      this.fetchStructuredLogs(true);
+    }, 3500);
+  }
+
+  private stopLogPolling(): void {
+    if (this.logPollTimer >= 0) {
+      clearInterval(this.logPollTimer);
+      this.logPollTimer = -1;
+    }
   }
 
   private pageTitle(): string {
     if (this.initialSection === 'check') { return '系统检查'; }
     if (this.initialSection === 'logs') { return '实时日志'; }
     if (this.initialSection === 'words') { return '词表'; }
-    if (this.initialSection === 'recognize') { return '名称识别'; }
+    if (this.initialSection === 'recognize') { return '识别和规则'; }
     if (this.initialSection === 'network') { return '网络测试'; }
     return (this.loading && this.schedulers.length === 0) ? '定时服务' : `定时服务 (${this.schedulers.length})`;
   }
@@ -1058,38 +1206,336 @@ export struct HarmonyDiagnosticsPage {
   }
 
   private async loadCurrentSection(): Promise<void> {
-    this.loading = true;
-    this.checkFailed = false;
     this.notice = '';
+    this.noticeIsError = false;
     const repo = MoviePilotRepository.shared();
+    if (this.initialSection === 'check') {
+      await this.runHealthCheck();
+      return;
+    }
+    if (this.initialSection === 'logs') {
+      await this.fetchStructuredLogs(false);
+      return;
+    }
+    if (this.initialSection === 'recognize') {
+      this.loading = false;
+      this.loadRecognizeOptions();
+      return;
+    }
+    if (this.initialSection === 'network') {
+      await this.loadAndRunNetTests();
+      return;
+    }
+    this.loading = true;
     try {
-      if (this.initialSection === 'check') {
-        const res = await Promise.all([
-          repo.fetchDashboardStats(),
-          repo.fetchSites(),
-          repo.fetchDownloaders(),
-          repo.fetchMediaServers()
-        ]);
-        this.stats = res[0];
-        this.sitesCount = res[1].filter((s) => s.isActive).length;
-        this.downloadersCount = res[2].filter((d) => d.enabled).length;
-        this.mediaServersCount = res[3].filter((m) => m.enabled).length;
-      } else if (this.initialSection === 'logs') {
-        this.logs = await repo.fetchLiveLogs();
-      } else if (this.initialSection === 'words') {
+      if (this.initialSection === 'words') {
         this.wordContent = await repo.fetchSystemSettingText(this.activeWordCategory().settingKey);
-      } else if (this.initialSection === 'network') {
-        this.testingNet = true;
-        this.netItems = await repo.testNetworkConnectivity();
-        this.testingNet = false;
       } else if (this.initialSection === 'schedulers') {
         this.schedulers = await repo.fetchSchedulers();
       }
     } catch {
-      this.checkFailed = true;
-      this.testingNet = false;
+      this.notice = '加载数据失败，请检查服务端连接';
+      this.noticeIsError = true;
     }
     this.loading = false;
+  }
+
+  private async loadAndRunNetTests(): Promise<void> {
+    if (this.isTestingAllNet) { return; }
+    this.notice = '';
+    this.noticeIsError = false;
+    const repo = MoviePilotRepository.shared();
+    if (this.netRows.length === 0) {
+      this.loading = true;
+      try {
+        const targets: MpNetworkTestTarget[] = await repo.fetchNetworkTestTargets();
+        if (this.disposed) { return; }
+        this.netRows = targets.map((t: MpNetworkTestTarget): HarmonyNetTestRow => ({
+          id: t.id,
+          name: t.name,
+          address: t.address,
+          tested: false,
+          ok: false,
+          summary: '',
+          isTesting: false
+        }));
+      } catch {
+        this.notice = '暂时无法载入网络测试目标';
+        this.noticeIsError = true;
+      }
+      this.loading = false;
+    }
+    if (this.netRows.length > 0) {
+      await this.runAllNetTests();
+    }
+  }
+
+  private updateNetRow(
+    targetId: string,
+    tested: boolean,
+    ok: boolean,
+    summary: string,
+    isTesting: boolean
+  ): void {
+    this.netRows = this.netRows.map((row: HarmonyNetTestRow): HarmonyNetTestRow => {
+      if (row.id !== targetId) { return row; }
+      return {
+        id: row.id,
+        name: row.name,
+        address: row.address,
+        tested: tested,
+        ok: ok,
+        summary: summary,
+        isTesting: isTesting
+      };
+    });
+  }
+
+  private async runSingleNetTest(targetId: string): Promise<void> {
+    if (this.testingNetId.length > 0 && this.testingNetId !== targetId) { return; }
+    this.testingNetId = targetId;
+    this.updateNetRow(targetId, false, false, '', true);
+    const outcome: MpNetworkTestOutcome = await MoviePilotRepository.shared().runNetworkTestTarget(targetId);
+    if (this.disposed) { return; }
+    this.updateNetRow(targetId, true, outcome.ok, outcome.summary, false);
+    if (this.testingNetId === targetId) {
+      this.testingNetId = '';
+    }
+  }
+
+  private async runAllNetTests(): Promise<void> {
+    if (this.isTestingAllNet || this.netRows.length === 0) { return; }
+    this.isTestingAllNet = true;
+    this.netRows = this.netRows.map((row: HarmonyNetTestRow): HarmonyNetTestRow => ({
+      id: row.id,
+      name: row.name,
+      address: row.address,
+      tested: false,
+      ok: false,
+      summary: '',
+      isTesting: false
+    }));
+    const ids = this.netRows.map((row: HarmonyNetTestRow) => row.id);
+    for (let i = 0; i < ids.length; i++) {
+      if (this.disposed) { break; }
+      await this.runSingleNetTest(ids[i]);
+    }
+    this.testingNetId = '';
+    this.isTestingAllNet = false;
+  }
+
+  private async loadRecognizeOptions(): Promise<void> {
+    const repo = MoviePilotRepository.shared();
+    try {
+      const res = await Promise.all([
+        repo.fetchMediaSearchSources(),
+        repo.fetchFilterRuleGroups()
+      ]);
+      if (this.disposed) { return; }
+      this.mediaSources = res[0];
+      this.ruleGroups = res[1];
+      if (this.selectedRuleGroup.length === 0 && this.ruleGroups.length > 0) {
+        this.selectedRuleGroup = this.ruleGroups[0].name;
+      }
+    } catch {
+      // 保留现有状态
+    }
+  }
+
+  private async runHealthCheck(): Promise<void> {
+    if (this.isCheckingHealth) { return; }
+    this.isCheckingHealth = true;
+    this.loading = true;
+    this.healthProgress = 0;
+    this.healthFilterIdx = 0;
+    this.notice = '';
+    this.noticeIsError = false;
+    const repo = MoviePilotRepository.shared();
+    try {
+      const list: MpSystemModuleItem[] = await repo.fetchSystemModuleList();
+      if (this.disposed) { return; }
+      this.healthModules = list.map((item: MpSystemModuleItem): HarmonyHealthModuleRow => ({
+        id: item.id,
+        displayName: item.name,
+        state: 'pending',
+        errorMessage: '',
+        isTesting: false
+      }));
+      this.loading = false;
+      if (this.healthModules.length === 0) {
+        this.healthProgress = 1;
+        this.isCheckingHealth = false;
+        return;
+      }
+      for (let i = 0; i < this.healthModules.length; i++) {
+        if (this.disposed) { return; }
+        const targetId = this.healthModules[i].id;
+        this.updateHealthRow(targetId, 'pending', '', true);
+        const result: MpSystemModuleTestResult = await repo.testSystemModule(targetId);
+        if (this.disposed) { return; }
+        this.updateHealthRow(targetId, result.state, result.message, false);
+        this.healthProgress = (i + 1) / this.healthModules.length;
+      }
+    } catch {
+      this.loading = false;
+      this.notice = '无法获取系统模块清单，请确认管理员权限与服务状态';
+      this.noticeIsError = true;
+    }
+    this.isCheckingHealth = false;
+  }
+
+  private async retestSingleModule(moduleId: string): Promise<void> {
+    if (this.isCheckingHealth) { return; }
+    this.updateHealthRow(moduleId, 'pending', '', true);
+    const result = await MoviePilotRepository.shared().testSystemModule(moduleId);
+    if (this.disposed) { return; }
+    this.updateHealthRow(moduleId, result.state, result.message, false);
+  }
+
+  private updateHealthRow(moduleId: string, state: string, errorMessage: string, isTesting: boolean): void {
+    this.healthModules = this.healthModules.map((row: HarmonyHealthModuleRow): HarmonyHealthModuleRow => {
+      if (row.id !== moduleId) { return row; }
+      return {
+        id: row.id,
+        displayName: row.displayName,
+        state: state,
+        errorMessage: errorMessage,
+        isTesting: isTesting
+      };
+    });
+  }
+
+  private healthCountByState(state: string): number {
+    let count = 0;
+    for (let i = 0; i < this.healthModules.length; i++) {
+      if (this.healthModules[i].state === state) { count++; }
+    }
+    return count;
+  }
+
+  private filteredHealthModules(): HarmonyHealthModuleRow[] {
+    if (this.healthFilterIdx === 1) {
+      return this.healthModules.filter((r: HarmonyHealthModuleRow) => r.state === 'failed');
+    }
+    if (this.healthFilterIdx === 2) {
+      return this.healthModules.filter((r: HarmonyHealthModuleRow) => r.state === 'ok');
+    }
+    if (this.healthFilterIdx === 3) {
+      return this.healthModules.filter((r: HarmonyHealthModuleRow) => r.state === 'disabled');
+    }
+    return this.healthModules;
+  }
+
+  private async fetchStructuredLogs(silent: boolean): Promise<void> {
+    if (!silent) {
+      this.loading = true;
+      this.notice = '';
+      this.noticeIsError = false;
+    }
+    try {
+      const chronologicalLines = await MoviePilotRepository.shared().fetchLiveLogs(400, 'moviepilot.log');
+      if (this.disposed) { return; }
+      this.logEntries = parseHarmonyStructuredLogs(chronologicalLines).reverse();
+    } catch {
+      if (!silent) {
+        this.notice = '无法读取实时日志，请确认管理员权限与日志文件状态';
+        this.noticeIsError = true;
+      }
+    }
+    if (!silent) {
+      this.loading = false;
+    }
+  }
+
+  private filteredLogEntries(): HarmonyStructuredLogEntry[] {
+    const selectedLevel = LOG_LEVEL_FILTERS[this.logLevelIdx] ?? '全部';
+    const q = this.logFilter.trim().toLowerCase();
+    return this.logEntries.filter((entry: HarmonyStructuredLogEntry) => {
+      if (selectedLevel !== '全部') {
+        if (selectedLevel === 'ERROR') {
+          if (entry.level !== 'ERROR' && entry.level !== 'CRITICAL') { return false; }
+        } else if (selectedLevel === 'DEBUG') {
+          if (entry.level !== 'DEBUG' && entry.level !== 'TRACE') { return false; }
+        } else if (entry.level !== selectedLevel) {
+          return false;
+        }
+      }
+      if (q.length > 0 && !entry.searchableText.includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  private selectedRuleGroupString(): string {
+    for (let i = 0; i < this.ruleGroups.length; i++) {
+      if (this.ruleGroups[i].name === this.selectedRuleGroup) {
+        return this.ruleGroups[i].ruleString;
+      }
+    }
+    return '';
+  }
+
+  private async executeRecognitionOrRuleTest(): Promise<void> {
+    const title = this.recTitle.trim();
+    const subtitle = this.recSubtitle.trim();
+    if (title.length === 0 || this.recognizing) { return; }
+    if (this.testModeIdx === 1 && this.selectedRuleGroup.trim().length === 0) {
+      this.testErrorMessage = '请先选择一个优先级规则组';
+      return;
+    }
+    this.recognizing = true;
+    this.testErrorMessage = '';
+    const repo = MoviePilotRepository.shared();
+    try {
+      if (this.testModeIdx === 0) {
+        const res = await repo.recognizeTitle(title, subtitle, this.selectedMediaSource, this.recCustomWords.trim());
+        if (this.disposed) { return; }
+        if (res) {
+          this.recResult = res;
+        } else {
+          this.testErrorMessage = '名称识别请求失败，请检查标题与服务连接状态';
+        }
+      } else {
+        const ruleRes = await repo.testFilterRule(title, this.selectedRuleGroup, subtitle);
+        if (this.disposed) { return; }
+        if (ruleRes) {
+          this.ruleTestResult = ruleRes;
+        } else {
+          this.testErrorMessage = '过滤规则测试请求失败，请检查规则组与服务连接状态';
+        }
+      }
+    } catch {
+      this.testErrorMessage = '测试请求失败或超时，请检查标题与服务连接状态';
+    }
+    this.recognizing = false;
+  }
+
+  private openRecognizedMediaDetail(rec: MpRecognizeResult): void {
+    const mediaId = (rec.mediaId ?? rec.tmdbId ?? '').trim();
+    if (mediaId.length === 0 || rec.type === '音乐') { return; }
+    const source = (rec.mediaSource ?? '').trim() || (rec.tmdbId ? 'themoviedb' : 'douban');
+    this.onOpenMedia({
+      id: mediaId,
+      mediaId: mediaId,
+      tmdbId: rec.tmdbId,
+      doubanId: source === 'douban' ? mediaId : '',
+      title: rec.title || rec.headline || '',
+      enTitle: rec.enTitle,
+      year: rec.year,
+      type: rec.type || '电影',
+      overview: rec.overview,
+      vote: rec.voteAverage ?? 0,
+      posterUrl: rec.posterUrl,
+      backdropUrl: '',
+      logoUrl: '',
+      source: source,
+      inLibrary: false,
+      subtitle: '',
+      percent: 0,
+      serverName: '',
+      playUrl: ''
+    });
   }
 
   private async saveWords(): Promise<void> {
@@ -1098,13 +1544,916 @@ export struct HarmonyDiagnosticsPage {
     const cat = this.activeWordCategory();
     const ok = await MoviePilotRepository.shared().saveSystemSettingText(cat.settingKey, this.wordContent, true);
     this.savingWords = false;
+    this.noticeIsError = !ok;
     this.notice = ok ? `已保存「${cat.label}」（共 ${this.wordLineCount()} 条）` : '保存失败，请检查后端状态';
   }
 
-  private filteredLogs(): string[] {
-    const q = this.logFilter.trim().toLowerCase();
-    if (!q) { return this.logs; }
-    return this.logs.filter((line: string) => line.toLowerCase().includes(q));
+  @Builder
+  healthCheckSectionBuilder() {
+    Scroll() {
+      Column() {
+        Column({ space: 12 }) {
+          CinematicPanel({ panelPadding: 15, cornerRadius: 20 }) {
+            Column({ space: 12 }) {
+              Row({ space: 10 }) {
+                Stack() {
+                  SymbolGlyph($r('sys.symbol.checkmark_shield'))
+                    .fontSize(20)
+                    .fontColor([this.healthCountByState('failed') > 0 ? '#E84855' : '#34C759'])
+                }
+                .width(38).height(38).borderRadius(12)
+                .backgroundColor(HarmonyAppearanceStore.withAlpha(
+                  this.healthCountByState('failed') > 0 ? '#E84855' : '#34C759',
+                  this.isDark ? '24' : '16'
+                ))
+
+                Column({ space: 2 }) {
+                  Text('系统模块健康自检')
+                    .fontSize(15.5)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(mpPrimaryText(this.isDark))
+                  Text(
+                    this.isCheckingHealth
+                      ? `正在逐项检测模块 (${Math.round(this.healthProgress * 100)}%)…`
+                      : (this.healthModules.length > 0
+                        ? `已完成 ${this.healthModules.length} 个核心模块检测`
+                        : '点击检测全部核心运行模块')
+                  )
+                    .fontSize(12)
+                    .fontColor(mpSecondaryText(this.isDark))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Button(this.isCheckingHealth ? '检测中' : '重新检测')
+                  .height(32)
+                  .padding({ left: 12, right: 12 })
+                  .borderRadius(16)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .backgroundColor(HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '2C' : '1A'))
+                  .fontColor(this.accentHex)
+                  .enabled(!this.isCheckingHealth)
+                  .onClick(() => { this.runHealthCheck(); })
+              }
+              .width('100%')
+
+              Progress({ value: Math.round(this.healthProgress * 100), total: 100, type: ProgressType.Linear })
+                .width('100%')
+                .height(6)
+                .color(this.healthCountByState('failed') > 0 ? '#F29B38' : '#34C759')
+                .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+
+              Row({ space: 8 }) {
+                // 直接绑定 @State 衍生值，避免 ArkUI @Builder 原始值参数不触发增量刷新。
+                Column({ space: 3 }) {
+                  Text(`${this.healthModules.length}`)
+                    .fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.accentHex)
+                  Text('总计').fontSize(11).fontWeight(FontWeight.Medium).fontColor(mpSecondaryText(this.isDark))
+                }
+                .layoutWeight(1)
+                .padding({ top: 10, bottom: 10, left: 6, right: 6 })
+                .borderRadius(14)
+                .backgroundColor(
+                  this.healthFilterIdx === 0
+                    ? HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '28' : '18')
+                    : HarmonyThemeColors.chipFill(this.isDark)
+                )
+                .border({
+                  width: this.healthFilterIdx === 0 ? 1 : 0.5,
+                  color: this.healthFilterIdx === 0
+                    ? HarmonyAppearanceStore.withAlpha(this.accentHex, '88')
+                    : HarmonyThemeColors.borderSubtle(this.isDark),
+                  radius: 14
+                })
+                .onClick(() => { this.healthFilterIdx = 0; })
+
+                Column({ space: 3 }) {
+                  Text(`${this.healthCountByState('ok')}`)
+                    .fontSize(20).fontWeight(FontWeight.Bold).fontColor('#34C759')
+                  Text('正常').fontSize(11).fontWeight(FontWeight.Medium).fontColor(mpSecondaryText(this.isDark))
+                }
+                .layoutWeight(1)
+                .padding({ top: 10, bottom: 10, left: 6, right: 6 })
+                .borderRadius(14)
+                .backgroundColor(
+                  this.healthFilterIdx === 2
+                    ? HarmonyAppearanceStore.withAlpha('#34C759', this.isDark ? '28' : '18')
+                    : HarmonyThemeColors.chipFill(this.isDark)
+                )
+                .border({
+                  width: this.healthFilterIdx === 2 ? 1 : 0.5,
+                  color: this.healthFilterIdx === 2
+                    ? HarmonyAppearanceStore.withAlpha('#34C759', '88')
+                    : HarmonyThemeColors.borderSubtle(this.isDark),
+                  radius: 14
+                })
+                .onClick(() => { this.healthFilterIdx = 2; })
+
+                Column({ space: 3 }) {
+                  Text(`${this.healthCountByState('failed')}`)
+                    .fontSize(20).fontWeight(FontWeight.Bold).fontColor('#E84855')
+                  Text('异常').fontSize(11).fontWeight(FontWeight.Medium).fontColor(mpSecondaryText(this.isDark))
+                }
+                .layoutWeight(1)
+                .padding({ top: 10, bottom: 10, left: 6, right: 6 })
+                .borderRadius(14)
+                .backgroundColor(
+                  this.healthFilterIdx === 1
+                    ? HarmonyAppearanceStore.withAlpha('#E84855', this.isDark ? '28' : '18')
+                    : HarmonyThemeColors.chipFill(this.isDark)
+                )
+                .border({
+                  width: this.healthFilterIdx === 1 ? 1 : 0.5,
+                  color: this.healthFilterIdx === 1
+                    ? HarmonyAppearanceStore.withAlpha('#E84855', '88')
+                    : HarmonyThemeColors.borderSubtle(this.isDark),
+                  radius: 14
+                })
+                .onClick(() => { this.healthFilterIdx = 1; })
+
+                Column({ space: 3 }) {
+                  Text(`${this.healthCountByState('disabled')}`)
+                    .fontSize(20).fontWeight(FontWeight.Bold).fontColor('#8E99A8')
+                  Text('未启用').fontSize(11).fontWeight(FontWeight.Medium).fontColor(mpSecondaryText(this.isDark))
+                }
+                .layoutWeight(1)
+                .padding({ top: 10, bottom: 10, left: 6, right: 6 })
+                .borderRadius(14)
+                .backgroundColor(
+                  this.healthFilterIdx === 3
+                    ? HarmonyAppearanceStore.withAlpha('#8E99A8', this.isDark ? '28' : '18')
+                    : HarmonyThemeColors.chipFill(this.isDark)
+                )
+                .border({
+                  width: this.healthFilterIdx === 3 ? 1 : 0.5,
+                  color: this.healthFilterIdx === 3
+                    ? HarmonyAppearanceStore.withAlpha('#8E99A8', '88')
+                    : HarmonyThemeColors.borderSubtle(this.isDark),
+                  radius: 14
+                })
+                .onClick(() => { this.healthFilterIdx = 3; })
+              }
+              .width('100%')
+            }
+          }
+
+          HarmonyPillTabBar({
+            tabs: [
+              `全部 (${this.healthModules.length})`,
+              `异常 (${this.healthCountByState('failed')})`,
+              `正常 (${this.healthCountByState('ok')})`,
+              `未启用 (${this.healthCountByState('disabled')})`
+            ],
+            selectedIndex: this.healthFilterIdx,
+            scrollable: true,
+            onSelect: (idx: number) => { this.healthFilterIdx = idx; }
+          })
+
+          if (this.loading && this.healthModules.length === 0) {
+            HarmonyCardGridSkeleton({
+              variant: 'scheduler',
+              singleColumn: true,
+              count: 6,
+              horizontalPadding: 0,
+              bottomPadding: 8
+            })
+          } else if (this.filteredHealthModules().length === 0) {
+            CinematicPanel({ panelPadding: 20, cornerRadius: 18 }) {
+              Text(
+                this.healthModules.length === 0
+                  ? '暂无可检测的系统模块'
+                  : `当前「${HEALTH_STATUS_FILTERS[this.healthFilterIdx] ?? '全部'}」分类下暂无模块`
+              )
+                .fontSize(13.5)
+                .fontColor(mpSecondaryText(this.isDark))
+                .textAlign(TextAlign.Center)
+                .width('100%')
+            }
+          } else {
+            Column({ space: 9 }) {
+              ForEach(this.filteredHealthModules(), (row: HarmonyHealthModuleRow) => {
+                CinematicPanel({ panelPadding: 13, cornerRadius: 16 }) {
+                  Column({ space: 8 }) {
+                    Row({ space: 10 }) {
+                      Stack() {
+                        if (row.isTesting) {
+                          LoadingProgress()
+                            .width(18)
+                            .height(18)
+                            .color(this.accentHex)
+                        } else if (row.state === 'ok') {
+                          SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                            .fontSize(19)
+                            .fontColor(['#34C759'])
+                        } else if (row.state === 'failed') {
+                          SymbolGlyph($r('sys.symbol.xmark'))
+                            .fontSize(14)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor(['#E84855'])
+                        } else {
+                          Column()
+                            .width(9)
+                            .height(9)
+                            .borderRadius(4.5)
+                            .backgroundColor(mpSecondaryText(this.isDark))
+                            .opacity(0.6)
+                        }
+                      }
+                      .width(30).height(30).borderRadius(15)
+                      .backgroundColor(
+                        row.state === 'ok'
+                          ? HarmonyAppearanceStore.withAlpha('#34C759', this.isDark ? '22' : '14')
+                          : (row.state === 'failed'
+                            ? HarmonyAppearanceStore.withAlpha('#E84855', this.isDark ? '24' : '16')
+                            : HarmonyThemeColors.chipFill(this.isDark))
+                      )
+
+                      Column({ space: 2 }) {
+                        Text(row.displayName)
+                          .fontSize(14.5)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(mpPrimaryText(this.isDark))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(row.id)
+                          .fontSize(11)
+                          .fontColor(mpSecondaryText(this.isDark))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      }
+                      .alignItems(HorizontalAlign.Start)
+                      .layoutWeight(1)
+
+                      NativeAdaptiveBadge({
+                        text: row.isTesting
+                          ? '检测中'
+                          : (row.state === 'ok' ? '正常' : (row.state === 'failed' ? '异常' : (row.state === 'disabled' ? '未启用' : '待测'))),
+                        tintHex: row.isTesting
+                          ? this.accentHex
+                          : (row.state === 'ok' ? '#34C759' : (row.state === 'failed' ? '#E84855' : '#8E99A8'))
+                      })
+
+                      if (!this.isCheckingHealth && !row.isTesting) {
+                        Button({ type: ButtonType.Circle }) {
+                          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                            .fontSize(13)
+                            .fontColor([mpSecondaryText(this.isDark)])
+                        }
+                        .width(30)
+                        .height(30)
+                        .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                        .onClick(() => { this.retestSingleModule(row.id); })
+                      }
+                    }
+                    .width('100%')
+
+                    if (row.errorMessage.length > 0) {
+                      Text(row.errorMessage)
+                        .fontSize(12)
+                        .fontColor('#E84855')
+                        .lineHeight(17)
+                        .width('100%')
+                        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                        .borderRadius(10)
+                        .backgroundColor(HarmonyAppearanceStore.withAlpha('#E84855', this.isDark ? '1C' : '10'))
+                    }
+                  }
+                }
+              }, (row: HarmonyHealthModuleRow) => `${row.id}_${row.state}_${row.isTesting}_${row.errorMessage.length}`)
+            }
+          }
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: 820 })
+        .padding({ left: 16, right: 16, bottom: 44 })
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Center)
+    }
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+    .layoutWeight(1)
+    .width('100%')
+  }
+
+  @Builder
+  liveLogsSectionBuilder() {
+    Column({ space: 10 }) {
+      Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.magnifyingglass'))
+              .fontSize(15)
+              .fontColor([mpSecondaryText(this.isDark)])
+            TextInput({ placeholder: '搜索模块、关键词或错误栈…', text: this.logFilter })
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(13)
+              .fontColor(mpPrimaryText(this.isDark))
+              .placeholderColor(mpSecondaryText(this.isDark))
+              .backgroundColor(Color.Transparent)
+              .padding({ left: 0, right: 0 })
+              .onChange((v: string) => { this.logFilter = v; })
+            if (this.logFilter.length > 0) {
+              SymbolGlyph($r('sys.symbol.xmark'))
+                .fontSize(13)
+                .fontColor([mpSecondaryText(this.isDark)])
+                .onClick(() => { this.logFilter = ''; })
+            }
+          }
+          .layoutWeight(1)
+          .height(40)
+          .padding({ left: 12, right: 12 })
+          .borderRadius(14)
+          .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+          .border({ width: 0.5, color: HarmonyThemeColors.borderSubtle(this.isDark), radius: 14 })
+
+          Row({ space: 5 }) {
+            Column()
+              .width(7)
+              .height(7)
+              .borderRadius(3.5)
+              .backgroundColor(this.logFollowing ? '#34C759' : mpSecondaryText(this.isDark))
+            Text(this.logFollowing ? '跟随中' : '已暂停')
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.logFollowing ? '#34C759' : mpSecondaryText(this.isDark))
+          }
+          .height(40)
+          .padding({ left: 12, right: 12 })
+          .borderRadius(14)
+          .backgroundColor(
+            this.logFollowing
+              ? HarmonyAppearanceStore.withAlpha('#34C759', this.isDark ? '24' : '16')
+              : HarmonyThemeColors.chipFill(this.isDark)
+          )
+          .border({
+            width: 0.6,
+            color: this.logFollowing
+              ? HarmonyAppearanceStore.withAlpha('#34C759', '66')
+              : HarmonyThemeColors.borderSubtle(this.isDark),
+            radius: 14
+          })
+          .onClick(() => {
+            this.logFollowing = !this.logFollowing;
+            if (this.logFollowing) {
+              this.fetchStructuredLogs(true);
+            }
+          })
+        }
+        .width('100%')
+
+        Row({ space: 8 }) {
+          Scroll() {
+            Row({ space: 6 }) {
+              ForEach(LOG_LEVEL_FILTERS, (lvl: string, idx: number) => {
+                Text(lvl)
+                  .fontSize(12)
+                  .fontWeight(this.logLevelIdx === idx ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(
+                    this.logLevelIdx === idx
+                      ? Color.White
+                      : (idx === 0 ? mpPrimaryText(this.isDark) : harmonyLogLevelColor(lvl))
+                  )
+                  .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+                  .borderRadius(14)
+                  .backgroundColor(
+                    this.logLevelIdx === idx
+                      ? (idx === 0 ? this.accentHex : harmonyLogLevelColor(lvl))
+                      : HarmonyThemeColors.chipFill(this.isDark)
+                  )
+                  .onClick(() => { this.logLevelIdx = idx; })
+              }, (lvl: string, idx: number) => `lvl_${idx}_${lvl}`)
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .layoutWeight(1)
+
+          Text(`${this.filteredLogEntries().length} 条`)
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(mpSecondaryText(this.isDark))
+        }
+        .width('100%')
+      }
+      .padding({ left: 16, right: 16 })
+
+      Scroll() {
+        Column({ space: 8 }) {
+          if (this.loading && this.logEntries.length === 0) {
+            CinematicPanel({ panelPadding: 14, cornerRadius: 16 }) {
+              HarmonySkeletonHost({ loadingLabel: '正在读取实时运行日志' }) {
+                Column({ space: 9 }) {
+                  ForEach([92, 76, 88, 64, 94, 72, 84, 58], (pct: number, idx: number) => {
+                    HarmonySkeletonBlock({
+                      blockWidth: `${pct}%`,
+                      blockHeight: 11.5,
+                      cornerRadius: 4,
+                      tone: idx % 3 === 0 ? 'block' : 'subtle'
+                    })
+                  }, (_pct: number, idx: number) => `log_sk_${idx}`)
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+            }
+          } else if (this.filteredLogEntries().length === 0) {
+            CinematicPanel({ panelPadding: 22, cornerRadius: 16 }) {
+              Text('暂无匹配的实时日志输出')
+                .fontSize(13)
+                .fontColor(mpSecondaryText(this.isDark))
+                .textAlign(TextAlign.Center)
+                .width('100%')
+            }
+          } else {
+            ForEach(this.filteredLogEntries(), (entry: HarmonyStructuredLogEntry) => {
+              CinematicPanel({ panelPadding: 11, cornerRadius: 14 }) {
+                Column({ space: 5 }) {
+                  Row({ space: 6 }) {
+                    Text(entry.level)
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(harmonyLogLevelColor(entry.level))
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(6)
+                      .backgroundColor(HarmonyAppearanceStore.withAlpha(
+                        harmonyLogLevelColor(entry.level),
+                        this.isDark ? '28' : '18'
+                      ))
+
+                    if (entry.source.length > 0) {
+                      Text(entry.source)
+                        .fontSize(11)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(mpSecondaryText(this.isDark))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                    } else {
+                      Blank().layoutWeight(1)
+                    }
+
+                    if (entry.timestamp.length > 0) {
+                      Text(entry.timestamp)
+                        .fontSize(10.5)
+                        .fontColor(mpSecondaryText(this.isDark))
+                    }
+                  }
+                  .width('100%')
+
+                  Text(entry.message)
+                    .fontSize(12)
+                    .fontColor(
+                      entry.level === 'ERROR' || entry.level === 'CRITICAL'
+                        ? '#E84855'
+                        : mpPrimaryText(this.isDark)
+                    )
+                    .lineHeight(18)
+                    .width('100%')
+                    .copyOption(CopyOptions.LocalDevice)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+              }
+            }, (entry: HarmonyStructuredLogEntry) => `slog_${entry.id}_${entry.level}`)
+          }
+        }
+        .padding({ left: 16, right: 16, bottom: 44 })
+      }
+      .scrollBar(BarState.Off)
+      .layoutWeight(1)
+    }
+    .layoutWeight(1)
+    .width('100%')
+  }
+
+  @Builder
+  recognizeAndRuleSectionBuilder() {
+    Scroll() {
+      Column() {
+        Column({ space: 14 }) {
+          HarmonyPillTabBar({
+            tabs: ['名称识别', '过滤规则测试'],
+            selectedIndex: this.testModeIdx,
+            scrollable: false,
+            onSelect: (idx: number) => {
+              this.testModeIdx = idx;
+              this.testErrorMessage = '';
+            }
+          })
+
+          CinematicPanel({ panelPadding: 15, cornerRadius: 20 }) {
+            Column({ space: 11 }) {
+              Text('输入待测信息')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(mpSecondaryText(this.isDark))
+                .width('100%')
+
+              Row({ space: 8 }) {
+                TextInput({ placeholder: '标题 / 种子名（如 Dune.Part.Two.2024.2160p）', text: this.recTitle })
+                  .layoutWeight(1)
+                  .fontSize(13.5)
+                  .fontColor(mpPrimaryText(this.isDark))
+                  .placeholderColor(mpSecondaryText(this.isDark))
+                  .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                  .borderRadius(12)
+                  .onChange((v: string) => { this.recTitle = v; })
+                if (this.recTitle.length > 0) {
+                  SymbolGlyph($r('sys.symbol.xmark'))
+                    .fontSize(14)
+                    .fontColor([mpSecondaryText(this.isDark)])
+                    .onClick(() => { this.recTitle = ''; })
+                }
+              }
+              .width('100%')
+
+              Row({ space: 8 }) {
+                TextInput({ placeholder: '副标题（可选）', text: this.recSubtitle })
+                  .layoutWeight(1)
+                  .fontSize(13.5)
+                  .fontColor(mpPrimaryText(this.isDark))
+                  .placeholderColor(mpSecondaryText(this.isDark))
+                  .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                  .borderRadius(12)
+                  .onChange((v: string) => { this.recSubtitle = v; })
+                if (this.recSubtitle.length > 0) {
+                  SymbolGlyph($r('sys.symbol.xmark'))
+                    .fontSize(14)
+                    .fontColor([mpSecondaryText(this.isDark)])
+                    .onClick(() => { this.recSubtitle = ''; })
+                }
+              }
+              .width('100%')
+
+              if (this.testModeIdx === 0) {
+                if (this.mediaSources.length > 0) {
+                  Column({ space: 6 }) {
+                    Text('识别数据源')
+                      .fontSize(12)
+                      .fontColor(mpSecondaryText(this.isDark))
+                      .width('100%')
+                    Scroll() {
+                      Row({ space: 6 }) {
+                        Text('自动')
+                          .fontSize(12)
+                          .fontWeight(this.selectedMediaSource.length === 0 ? FontWeight.Bold : FontWeight.Medium)
+                          .fontColor(this.selectedMediaSource.length === 0 ? Color.White : mpPrimaryText(this.isDark))
+                          .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+                          .borderRadius(14)
+                          .backgroundColor(this.selectedMediaSource.length === 0 ? this.accentHex : HarmonyThemeColors.chipFill(this.isDark))
+                          .onClick(() => { this.selectedMediaSource = ''; })
+
+                        ForEach(this.mediaSources, (src: MpMediaSearchSource) => {
+                          Text(src.displayName)
+                            .fontSize(12)
+                            .fontWeight(this.selectedMediaSource === src.id ? FontWeight.Bold : FontWeight.Medium)
+                            .fontColor(this.selectedMediaSource === src.id ? Color.White : mpPrimaryText(this.isDark))
+                            .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+                            .borderRadius(14)
+                            .backgroundColor(this.selectedMediaSource === src.id ? this.accentHex : HarmonyThemeColors.chipFill(this.isDark))
+                            .onClick(() => { this.selectedMediaSource = src.id; })
+                        }, (src: MpMediaSearchSource) => `msrc_${src.id}`)
+                      }
+                    }
+                    .scrollable(ScrollDirection.Horizontal)
+                    .scrollBar(BarState.Off)
+                    .width('100%')
+                  }
+                  .width('100%')
+                }
+
+                Divider().color(HarmonyThemeColors.divider(this.isDark))
+
+                Row() {
+                  Text('临时自定义识别词（仅本次测试生效）')
+                    .fontSize(12.5)
+                    .fontColor(mpPrimaryText(this.isDark))
+                    .layoutWeight(1)
+                  SymbolGlyph($r(this.showCustomWords ? 'sys.symbol.chevron_up' : 'sys.symbol.chevron_down'))
+                    .fontSize(13)
+                    .fontColor([mpSecondaryText(this.isDark)])
+                }
+                .width('100%')
+                .padding({ top: 2, bottom: 2 })
+                .onClick(() => { this.showCustomWords = !this.showCustomWords; })
+
+                if (this.showCustomWords) {
+                  TextArea({
+                    placeholder: '每行一条，支持 屏蔽词 / A => B / 前 <> 后 >> EP',
+                    text: this.recCustomWords
+                  })
+                    .width('100%')
+                    .height(86)
+                    .fontSize(12.5)
+                    .fontColor(mpPrimaryText(this.isDark))
+                    .placeholderColor(mpSecondaryText(this.isDark))
+                    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                    .borderRadius(12)
+                    .onChange((v: string) => { this.recCustomWords = v; })
+                }
+              } else {
+                Column({ space: 8 }) {
+                  Text('优先级规则组')
+                    .fontSize(12)
+                    .fontColor(mpSecondaryText(this.isDark))
+                    .width('100%')
+
+                  if (this.ruleGroups.length === 0) {
+                    Text('尚未配置优先级规则组，请先在服务端设置中创建')
+                      .fontSize(12)
+                      .fontColor('#F29B38')
+                      .width('100%')
+                  } else {
+                    Scroll() {
+                      Row({ space: 6 }) {
+                        ForEach(this.ruleGroups, (group: MpFilterRuleGroup) => {
+                          Text(group.name)
+                            .fontSize(12)
+                            .fontWeight(this.selectedRuleGroup === group.name ? FontWeight.Bold : FontWeight.Medium)
+                            .fontColor(this.selectedRuleGroup === group.name ? Color.White : mpPrimaryText(this.isDark))
+                            .padding({ left: 11, right: 11, top: 6, bottom: 6 })
+                            .borderRadius(14)
+                            .backgroundColor(this.selectedRuleGroup === group.name ? this.accentHex : HarmonyThemeColors.chipFill(this.isDark))
+                            .onClick(() => { this.selectedRuleGroup = group.name; })
+                        }, (group: MpFilterRuleGroup) => `rg_${group.name}`)
+                      }
+                    }
+                    .scrollable(ScrollDirection.Horizontal)
+                    .scrollBar(BarState.Off)
+                    .width('100%')
+
+                    if (this.selectedRuleGroupString().length > 0) {
+                      Text(this.selectedRuleGroupString())
+                        .fontSize(11.5)
+                        .fontColor(mpSecondaryText(this.isDark))
+                        .maxLines(3)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .width('100%')
+                        .padding(10)
+                        .borderRadius(10)
+                        .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                    }
+                  }
+                }
+                .width('100%')
+              }
+
+              Button(this.recognizing
+                ? (this.testModeIdx === 0 ? '识别中…' : '测试中…')
+                : (this.testModeIdx === 0 ? '开始名称识别' : '开始规则测试'))
+                .width('100%')
+                .height(44)
+                .borderRadius(22)
+                .backgroundColor(this.accentHex)
+                .fontColor(Color.White)
+                .fontSize(14)
+                .fontWeight(FontWeight.Bold)
+                .enabled(
+                  !this.recognizing
+                  && this.recTitle.trim().length > 0
+                  && (this.testModeIdx === 0 || this.selectedRuleGroup.trim().length > 0)
+                )
+                .onClick(() => { this.executeRecognitionOrRuleTest(); })
+            }
+          }
+
+          if (this.testErrorMessage.length > 0) {
+            CinematicPanel({ panelPadding: 13, cornerRadius: 16 }) {
+              Text(this.testErrorMessage)
+                .fontSize(13)
+                .fontColor('#E84855')
+                .width('100%')
+            }
+          }
+
+          if (this.recognizing) {
+            HarmonySkeletonHost({ loadingLabel: '正在执行在线识别与解析' }) {
+              CinematicPanel({ panelPadding: 16, cornerRadius: 20 }) {
+                Row({ space: 12 }) {
+                  HarmonySkeletonBlock({ blockWidth: 78, blockHeight: 112, cornerRadius: 11, shimmerSweep: true })
+                  Column({ space: 8 }) {
+                    HarmonySkeletonBlock({ blockWidth: '68%', blockHeight: 16, cornerRadius: 5 })
+                    HarmonySkeletonBlock({ blockWidth: '52%', blockHeight: 12, cornerRadius: 4, tone: 'subtle' })
+                    HarmonySkeletonBlock({ blockWidth: '80%', blockHeight: 12, cornerRadius: 4, tone: 'subtle' })
+                    HarmonySkeletonBlock({ blockWidth: '58%', blockHeight: 12, cornerRadius: 4, tone: 'subtle' })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+                }
+                .width('100%')
+              }
+            }
+          } else if (this.testModeIdx === 0 && this.recResult) {
+            this.recognizeResultCardBuilder(this.recResult)
+          } else if (this.testModeIdx === 1 && this.ruleTestResult) {
+            this.ruleResultCardBuilder(this.ruleTestResult)
+          }
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: 820 })
+        .padding({ left: 16, right: 16, bottom: 44 })
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Center)
+    }
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+    .layoutWeight(1)
+    .width('100%')
+  }
+
+  @Builder
+  recognizeResultCardBuilder(result: MpRecognizeResult) {
+    CinematicPanel({ panelPadding: 15, cornerRadius: 20 }) {
+      Column({ space: 12 }) {
+        Row({ space: 12 }) {
+          if (result.posterUrl.length > 0) {
+            MpRemoteImage({
+              src: result.posterUrl,
+              imgWidth: 78,
+              imgHeight: 112,
+              imgRadius: 11,
+              placeholderColor: HarmonyThemeColors.chipFill(this.isDark)
+            })
+          }
+          Column({ space: 6 }) {
+            Row({ space: 6 }) {
+              SymbolGlyph($r(result.matched ? 'sys.symbol.checkmark_circle_fill' : 'sys.symbol.magnifyingglass'))
+                .fontSize(17)
+                .fontColor([result.matched ? '#34C759' : '#F29B38'])
+              Text(result.headline || result.title || '未识别到匹配媒体')
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(mpPrimaryText(this.isDark))
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+            .width('100%')
+
+            Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
+              if (result.type.length > 0) {
+                NativeAdaptiveBadge({ text: result.type, tintHex: this.accentHex, filled: true })
+              }
+              if ((result.mediaSource ?? '').length > 0) {
+                NativeAdaptiveBadge({ text: result.mediaSource ?? '', tintHex: '#5AC8FA' })
+              }
+              if ((result.voteAverage ?? 0) > 0) {
+                NativeAdaptiveBadge({ text: `★ ${(result.voteAverage ?? 0).toFixed(1)}`, tintHex: '#F29B38' })
+              }
+              if ((result.category ?? '').length > 0) {
+                NativeAdaptiveBadge({ text: result.category ?? '', tintHex: '#8E7BFF' })
+              }
+            }
+
+            if (result.overview.length > 0) {
+              Text(result.overview)
+                .fontSize(12)
+                .fontColor(mpSecondaryText(this.isDark))
+                .maxLines(3)
+                .lineHeight(17)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
+
+            if (((result.mediaId ?? result.tmdbId ?? '').trim().length > 0) && result.type !== '音乐') {
+              Row({ space: 4 }) {
+                Text('查看媒体详情')
+                  .fontSize(12.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.accentHex)
+                SymbolGlyph($r('sys.symbol.chevron_forward'))
+                  .fontSize(12)
+                  .fontColor([this.accentHex])
+              }
+              .padding({ top: 2 })
+              .onClick(() => { this.openRecognizedMediaDetail(result); })
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+        }
+        .alignItems(VerticalAlign.Top)
+        .width('100%')
+
+        if ((result.metaFields ?? []).length > 0) {
+          Divider().color(HarmonyThemeColors.divider(this.isDark))
+          Text('元信息解析链路')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(mpSecondaryText(this.isDark))
+            .width('100%')
+
+          Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+            ForEach(result.metaFields ?? [], (field: MpRecognizeMetaField) => {
+              Column({ space: 2 }) {
+                Text(field.label)
+                  .fontSize(11)
+                  .fontColor(mpSecondaryText(this.isDark))
+                Text(field.value)
+                  .fontSize(12.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(mpPrimaryText(this.isDark))
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .width('48.5%')
+              .margin({ bottom: 8 })
+              .padding(9)
+              .borderRadius(10)
+              .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+            }, (field: MpRecognizeMetaField) => `mf_${field.label}_${field.value}`)
+          }
+          .width('100%')
+        }
+
+        if ((result.applyWords ?? []).length > 0) {
+          Divider().color(HarmonyThemeColors.divider(this.isDark))
+          Column({ space: 6 }) {
+            Text(`已命中识别词（${(result.applyWords ?? []).length}）`)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(mpSecondaryText(this.isDark))
+              .width('100%')
+            ForEach(result.applyWords ?? [], (word: string, idx: number) => {
+              Text(word)
+                .fontSize(11.5)
+                .fontColor('#8E7BFF')
+                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                .width('100%')
+                .borderRadius(8)
+                .backgroundColor(HarmonyAppearanceStore.withAlpha('#8E7BFF', this.isDark ? '20' : '12'))
+            }, (word: string, idx: number) => `aw_${idx}_${word}`)
+          }
+          .width('100%')
+        }
+      }
+      .width('100%')
+    }
+  }
+
+  @Builder
+  ruleResultCardBuilder(result: MpRuleTestResult) {
+    CinematicPanel({ panelPadding: 15, cornerRadius: 20 }) {
+      Column({ space: 11 }) {
+        Row({ space: 10 }) {
+          Stack() {
+            SymbolGlyph($r(result.matched ? 'sys.symbol.checkmark_circle_fill' : 'sys.symbol.xmark'))
+              .fontSize(result.matched ? 22 : 16)
+              .fontColor([result.matched ? '#34C759' : '#E84855'])
+          }
+          .width(36).height(36).borderRadius(18)
+          .backgroundColor(HarmonyAppearanceStore.withAlpha(
+            result.matched ? '#34C759' : '#E84855',
+            this.isDark ? '24' : '16'
+          ))
+
+          Column({ space: 2 }) {
+            Text(result.matched ? '命中优先级过滤规则' : '未命中过滤规则')
+              .fontSize(15.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(mpPrimaryText(this.isDark))
+            Text(result.subtitle)
+              .fontSize(12)
+              .fontColor(mpSecondaryText(this.isDark))
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          if (result.matched && result.priority !== null) {
+            NativeAdaptiveBadge({ text: `优先级 P${result.priority}`, tintHex: '#34C759', filled: true })
+          }
+        }
+        .width('100%')
+
+        if (result.tags.length > 0) {
+          Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
+            ForEach(result.tags, (tag: string, idx: number) => {
+              NativeAdaptiveBadge({ text: tag, tintHex: '#8E7BFF' })
+            }, (tag: string, idx: number) => `rt_${idx}_${tag}`)
+          }
+        }
+
+        if (result.ruleDetail.length > 0) {
+          Text(result.ruleDetail)
+            .fontSize(11.5)
+            .fontColor(mpSecondaryText(this.isDark))
+            .width('100%')
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+            .copyOption(CopyOptions.LocalDevice)
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+    }
   }
 
   build() {
@@ -1130,7 +2479,7 @@ export struct HarmonyDiagnosticsPage {
       if (this.notice.length > 0) {
         Text(this.notice)
           .fontSize(12)
-          .fontColor('#34C759')
+          .fontColor(this.noticeIsError ? '#E84855' : '#34C759')
           .padding({ left: 16, right: 16 })
           .width('100%')
       }
@@ -1245,118 +2594,82 @@ export struct HarmonyDiagnosticsPage {
         .layoutWeight(1)
         .width('100%')
       } else if (this.initialSection === 'recognize') {
-        Scroll() {
-          Column() {
-            Column({ space: 14 }) {
-              CinematicPanel({ panelPadding: 16, cornerRadius: 20 }) {
-                Column({ space: 10 }) {
-                  Text('输入种子标题或文件名').fontSize(14).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).width('100%')
-                  TextInput({ placeholder: '例如：Dune.Part.Two.2024.2160p.BluRay.x265-GROUP', text: this.recTitle })
-                    .fontColor(mpPrimaryText(this.isDark)).placeholderColor(mpSecondaryText(this.isDark))
-                    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark)).borderRadius(12)
-                    .onChange((v: string) => { this.recTitle = v; })
-                  TextInput({ placeholder: '副标题（可选）', text: this.recSubtitle })
-                    .fontColor(mpPrimaryText(this.isDark)).placeholderColor(mpSecondaryText(this.isDark))
-                    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark)).borderRadius(12)
-                    .onChange((v: string) => { this.recSubtitle = v; })
-                  Button(this.recognizing ? '识别中…' : '立即识别')
-                    .width('100%').height(44).borderRadius(22)
-                    .backgroundColor(this.accentHex).fontColor(Color.White).fontWeight(FontWeight.Bold)
-                    .enabled(!this.recognizing && this.recTitle.trim().length > 0)
-                    .onClick(async () => {
-                      this.recognizing = true;
-                      this.recResult = await MoviePilotRepository.shared().recognizeTitle(this.recTitle, this.recSubtitle);
-                      this.recognizing = false;
-                    })
-                }
-              }
-
-              if (this.recognizing) {
-                HarmonySkeletonHost({ loadingLabel: '正在在线解析媒体名称' }) {
-                  CinematicPanel({ panelPadding: 16, cornerRadius: 20 }) {
-                    Row({ space: 12 }) {
-                      HarmonySkeletonBlock({ blockWidth: 72, blockHeight: 106, cornerRadius: 10, shimmerSweep: true })
-                      Column({ space: 8 }) {
-                        HarmonySkeletonBlock({ blockWidth: '68%', blockHeight: 16, cornerRadius: 5 })
-                        HarmonySkeletonBlock({ blockWidth: '52%', blockHeight: 12, cornerRadius: 4, tone: 'subtle' })
-                        HarmonySkeletonBlock({ blockWidth: '40%', blockHeight: 12, cornerRadius: 4, tone: 'subtle' })
-                        HarmonySkeletonBlock({ blockWidth: '58%', blockHeight: 12, cornerRadius: 4, tone: 'subtle' })
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .layoutWeight(1)
-                    }
-                    .width('100%')
-                  }
-                }
-              } else if (this.recResult) {
-                CinematicPanel({ panelPadding: 16, cornerRadius: 20 }) {
-                  Row({ space: 12 }) {
-                    if (this.recResult.posterUrl.length > 0) {
-                      MpRemoteImage({
-                        src: this.recResult.posterUrl,
-                        imgWidth: 72,
-                        imgHeight: 106,
-                        imgRadius: 10,
-                        placeholderColor: HarmonyThemeColors.chipFill(this.isDark)
-                      })
-                    }
-                    Column({ space: 5 }) {
-                      Text(this.recResult.title || '未匹配到媒体')
-                        .fontSize(16).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark))
-                      Text(`${this.recResult.type}${this.recResult.year ? ' · ' + this.recResult.year : ''}${this.recResult.tmdbId ? ' · TMDB ' + this.recResult.tmdbId : ''}`)
-                        .fontSize(12).fontColor(this.accentHex)
-                      if (this.recResult.season || this.recResult.episode) {
-                        Text(`季/集：${this.recResult.season} ${this.recResult.episode}`).fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                      }
-                      if (this.recResult.resolution || this.recResult.videoEncode || this.recResult.releaseGroup) {
-                        Text([this.recResult.resolution, this.recResult.videoEncode, this.recResult.releaseGroup].filter((x: string) => x.length > 0).join(' · '))
-                          .fontSize(12).fontColor('#34C759')
-                      }
-                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  }.width('100%')
-                }
-              }
-            }
-            .width('100%')
-            .constraintSize({ maxWidth: 760 })
-            .padding({ left: 16, right: 16, bottom: 44 })
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Center)
-        }
-        .scrollBar(BarState.Off)
-        .layoutWeight(1)
-        .width('100%')
+        this.recognizeAndRuleSectionBuilder()
       } else if (this.initialSection === 'network') {
-        if (this.loading || this.testingNet) {
+        if (this.loading && this.netRows.length === 0) {
           HarmonyCardGridSkeleton({
             variant: 'scheduler',
             fillViewport: true,
             bottomPadding: 44
           })
-        } else if (this.netItems.length === 0) {
+        } else if (this.netRows.length === 0) {
           Column({ space: 8 }) {
             SymbolGlyph($r('sys.symbol.worldclock')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
-            Text('暂无网络连通性检测记录').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+            Text('暂无网络测试目标').fontSize(14).fontColor(mpSecondaryText(this.isDark))
           }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
         } else {
           Grid() {
-            ForEach(this.netItems, (item: MpNetworkCheckItem) => {
+            ForEach(this.netRows, (row: HarmonyNetTestRow) => {
               GridItem() {
-                CinematicPanel({ panelPadding: 14, cornerRadius: 16 }) {
-                  Row({ space: 10 }) {
-                    Column({ space: 3 }) {
-                      Text(item.name).fontSize(15).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark))
-                      Text(item.detail).fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                    NativeAdaptiveBadge({
-                      text: item.ok ? `${item.latencyMs} ms` : '不可达',
-                      tintHex: item.ok ? '#34C759' : '#E84855'
+                CinematicPanel({ panelPadding: 13, cornerRadius: 16 }) {
+                  Row({ space: 12 }) {
+                    Column({ space: 4 }) {
+                      Text(row.name)
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(mpPrimaryText(this.isDark))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      if (row.address.length > 0) {
+                        Text(row.address)
+                          .fontSize(11.5)
+                          .fontColor(mpSecondaryText(this.isDark))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      }
+                      if (row.tested && row.summary.length > 0) {
+                        Text(row.summary)
+                          .fontSize(12)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(row.ok ? '#34C759' : '#E84855')
+                      }
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+
+                    Row({ space: 5 }) {
+                      if (row.isTesting) {
+                        LoadingProgress()
+                          .width(14)
+                          .height(14)
+                          .color(mpPrimaryText(this.isDark))
+                      } else {
+                        SymbolGlyph($r('sys.symbol.bolt'))
+                          .fontSize(12)
+                          .fontColor([mpPrimaryText(this.isDark)])
+                      }
+                      Text('测速')
+                        .fontSize(12)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(mpPrimaryText(this.isDark))
+                    }
+                    .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+                    .borderRadius(16)
+                    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                    .border({ width: 0.6, color: HarmonyThemeColors.borderSubtle(this.isDark), radius: 16 })
+                    .opacity((this.testingNetId.length > 0 || this.isTestingAllNet) && !row.isTesting ? 0.5 : 1.0)
+                    .enabled(this.testingNetId.length === 0 && !this.isTestingAllNet)
+                    .onClick(() => {
+                      if (this.testingNetId.length === 0 && !this.isTestingAllNet) {
+                        this.runSingleNetTest(row.id);
+                      }
                     })
-                  }.width('100%')
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
                 }
               }
-            }, (item: MpNetworkCheckItem) => item.name)
+            }, (row: HarmonyNetTestRow) => `${row.id}_${row.tested}_${row.ok}_${row.isTesting}_${row.summary}`)
           }
           .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(this.windowWidthVp))
           .columnsGap(10)
@@ -1366,125 +2679,9 @@ export struct HarmonyDiagnosticsPage {
           .layoutWeight(1)
         }
       } else if (this.initialSection === 'check') {
-        Scroll() {
-          Column() {
-            Column({ space: 12 }) {
-              if (this.loading) {
-                HarmonySkeletonHost({ loadingLabel: '正在自检服务端核心组件状态' }) {
-                  CinematicPanel({ panelPadding: 16, cornerRadius: 18 }) {
-                    Column({ space: 12 }) {
-                      Row() {
-                        HarmonySkeletonBlock({ blockWidth: 112, blockHeight: 15, cornerRadius: 5 })
-                        Blank()
-                        HarmonySkeletonBlock({ blockWidth: 64, blockHeight: 22, cornerRadius: 10, tone: 'subtle' })
-                      }.width('100%')
-                      Divider().color(HarmonyThemeColors.divider(this.isDark))
-                      ForEach([0, 1, 2, 3, 4], (idx: number) => {
-                        Row() {
-                          HarmonySkeletonBlock({ blockWidth: 108, blockHeight: 14, cornerRadius: 4, tone: 'subtle' })
-                          Blank()
-                          HarmonySkeletonBlock({ blockWidth: idx >= 3 ? 116 : 56, blockHeight: 14, cornerRadius: 4 })
-                        }.width('100%')
-                      }, (idx: number) => `chk_sk_${idx}`)
-                    }
-                  }
-                }
-              } else {
-                CinematicPanel({ panelPadding: 16, cornerRadius: 18 }) {
-                  Column({ space: 10 }) {
-                    Row() {
-                      Text('服务端连接状态').fontSize(15).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                      NativeAdaptiveBadge({
-                        text: this.checkFailed ? '连接异常' : '运行正常',
-                        tintHex: this.checkFailed ? '#E84855' : '#34C759'
-                      })
-                    }.width('100%')
-                    Divider().color(HarmonyThemeColors.divider(this.isDark))
-                    Row() {
-                      Text('已启用站点').fontSize(14).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
-                      Text(`${this.sitesCount} 个`).fontSize(14).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
-                    }.width('100%')
-                    Row() {
-                      Text('已启用下载器').fontSize(14).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
-                      Text(`${this.downloadersCount} 个`).fontSize(14).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
-                    }.width('100%')
-                    Row() {
-                      Text('已连接媒体服务器').fontSize(14).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
-                      Text(`${this.mediaServersCount} 个`).fontSize(14).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
-                    }.width('100%')
-                    Row() {
-                      Text('后台内存使用').fontSize(14).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
-                      Text(`${formatByteSize(this.stats.memoryUsedBytes)} (${this.stats.memoryPercent.toFixed(1)}%)`)
-                        .fontSize(14).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
-                    }.width('100%')
-                    Row() {
-                      Text('存储空间占用').fontSize(14).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
-                      Text(`${formatByteSize(this.stats.storageUsedBytes)} / ${formatByteSize(this.stats.storageTotalBytes)}`)
-                        .fontSize(14).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
-                    }.width('100%')
-                  }
-                }
-              }
-            }
-            .width('100%')
-            .constraintSize({ maxWidth: 760 })
-            .padding({ left: 16, right: 16, bottom: 44 })
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Center)
-        }.scrollBar(BarState.Off).layoutWeight(1).width('100%')
+        this.healthCheckSectionBuilder()
       } else if (this.initialSection === 'logs') {
-        Column({ space: 10 }) {
-          Row() {
-            TextInput({ placeholder: '筛选日志关键词（如 ERROR / INFO）…', text: this.logFilter })
-              .width('100%')
-              .fontColor(mpPrimaryText(this.isDark))
-              .placeholderColor(mpSecondaryText(this.isDark))
-              .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-              .borderRadius(14)
-              .onChange((v: string) => { this.logFilter = v; })
-          }.padding({ left: 16, right: 16 })
-
-          Scroll() {
-            CinematicPanel({ panelPadding: 14, cornerRadius: 16 }) {
-              if (this.loading && this.logs.length === 0) {
-                HarmonySkeletonHost({ loadingLabel: '正在读取实时运行日志' }) {
-                  Column({ space: 9 }) {
-                    ForEach([92, 76, 88, 64, 94, 72, 84, 58, 90, 68], (pct: number, idx: number) => {
-                      HarmonySkeletonBlock({
-                        blockWidth: `${pct}%`,
-                        blockHeight: 11.5,
-                        cornerRadius: 4,
-                        tone: idx % 3 === 0 ? 'block' : 'subtle'
-                      })
-                    }, (_pct: number, idx: number) => `log_sk_${idx}`)
-                  }
-                  .width('100%')
-                  .alignItems(HorizontalAlign.Start)
-                }
-              } else if (this.filteredLogs().length === 0) {
-                Text('暂无匹配的实时日志输出')
-                  .fontSize(12.5)
-                  .fontColor(mpSecondaryText(this.isDark))
-                  .width('100%')
-              } else {
-                Column({ space: 6 }) {
-                  ForEach(this.filteredLogs(), (line: string, idx: number) => {
-                    Text(line)
-                      .fontSize(11)
-                      .fontColor(line.includes('ERROR') ? '#E84855' : (line.includes('WARN') ? '#F29B38' : mpPrimaryText(this.isDark)))
-                      .lineHeight(17)
-                      .width('100%')
-                  }, (_line: string, idx: number) => `log_${idx}`)
-                }
-              }
-            }
-          }
-          .padding({ left: 16, right: 16, bottom: 44 })
-          .scrollBar(BarState.Off)
-          .layoutWeight(1)
-        }
-        .layoutWeight(1)
+        this.liveLogsSectionBuilder()
       } else {
         if (this.loading && this.schedulers.length === 0) {
           HarmonyCardGridSkeleton({
@@ -1514,6 +2711,7 @@ export struct HarmonyDiagnosticsPage {
                       .fontColor(this.accentHex)
                       .onClick(async () => {
                         const ok = await MoviePilotRepository.shared().runScheduler(s.id);
+                        this.noticeIsError = !ok;
                         this.notice = ok ? `已触发定时任务「${s.name}」` : '触发失败';
                       })
                   }.width('100%')

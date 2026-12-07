@@ -32,7 +32,10 @@ struct NativeSubscribeCommunityPage: View {
   @State private var forkingID: Int?
   @State private var feedback: NativeCommunityFeedback?
 
+  @ObservedObject private var appearance = NativeAppearanceStore.shared
   @State private var containerWidth: CGFloat = 0
+  @Namespace private var detailZoomNamespace
+  @Environment(\.colorScheme) private var colorScheme
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -223,35 +226,40 @@ struct NativeSubscribeCommunityPage: View {
     .nativeSkeletonShimmer()
   }
 
-  /// 顶部分区切换胶囊栏。
+  /// 顶部分区切换胶囊栏（1:1 对齐「订阅历史」等宽较大选项切换风格）。
   private var tabSelector: some View {
     HStack(spacing: 8) {
       ForEach(Tab.allCases) { tab in
-        let active = selectedTab == tab
+        let selected = selectedTab == tab
         Button {
-          selectedTab = tab
+          guard selectedTab != tab else { return }
+          withAnimation(.easeOut(duration: 0.18)) {
+            selectedTab = tab
+          }
         } label: {
-          Text(tab.rawValue)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(active ? Color.white : NativeTheme.chipText)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+          Text(L10n.text(tab.rawValue))
+            .font(.subheadline.weight(selected ? .semibold : .medium))
+            .foregroundStyle(.primary.opacity(selected ? 0.98 : 0.78))
+            .frame(maxWidth: .infinity, minHeight: 38)
             .background {
               Capsule()
                 .fill(
-                  active
-                    ? Color(red: 0.58, green: 0.42, blue: 0.88).opacity(0.78)
+                  selected
+                    ? appearance.accentColor.opacity(colorScheme == .light ? 0.16 : 0.24)
                     : NativeTheme.chipFill
                 )
                 .overlay {
-                  Capsule().strokeBorder(.primary.opacity(active ? 0.32 : 0.14), lineWidth: 0.7)
+                  Capsule()
+                    .strokeBorder(
+                      selected ? appearance.accentColor.opacity(0.45) : NativeTheme.chipBorder,
+                      lineWidth: 0.7
+                    )
                 }
             }
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("native-community-tab-\(tab.rawValue)")
       }
-      Spacer(minLength: 0)
     }
   }
 
@@ -264,16 +272,18 @@ struct NativeSubscribeCommunityPage: View {
     } else {
       LazyVGrid(columns: columns, spacing: 16) {
         ForEach(items) { item in
+          let zoomSourceID = "community-popular|\(item.id)"
           Group {
             if let identity = item.identity {
               NavigationLink {
                 NativeMediaDetailPage(session: session, identity: identity)
+                  .nativeMediaZoomDestination(sourceID: zoomSourceID, in: detailZoomNamespace)
               } label: {
-                popularPosterCard(item)
+                popularPosterCard(item, zoomSourceID: zoomSourceID)
               }
               .buttonStyle(.plain)
             } else {
-              popularPosterCard(item)
+              popularPosterCard(item, zoomSourceID: nil)
             }
           }
           .accessibilityIdentifier("native-community-popular-\(item.id)")
@@ -283,7 +293,9 @@ struct NativeSubscribeCommunityPage: View {
   }
 
   /// 单张热门订阅海报卡。
-  private func popularPosterCard(_ item: NativePopularSubscribeItem) -> some View {
+  private func popularPosterCard(_ item: NativePopularSubscribeItem, zoomSourceID: String?)
+    -> some View
+  {
     VStack(alignment: .center, spacing: 6) {
       Color.clear
         .aspectRatio(2.0 / 3.0, contentMode: .fit)
@@ -321,6 +333,7 @@ struct NativeSubscribeCommunityPage: View {
           badgeSize: 18,
           inset: 5
         )
+        .nativeMediaZoomSource(id: zoomSourceID, in: detailZoomNamespace, cornerRadius: 13)
       Text(item.title)
         .font(.footnote.weight(.medium))
         .foregroundStyle(.primary.opacity(0.95))

@@ -1,5 +1,6 @@
 import Foundation
 import MoviePilotAPI
+import MoviePilotCore
 import Testing
 
 @testable import MoviePilotSession
@@ -114,6 +115,102 @@ struct NativeSessionLifecycleTests {
       try await session.requestImage(source)
     }
     #expect(LifecycleHTTPProtocol.state.requests().count == requestCount)
+  }
+
+  /// 旧管理弹窗的会话句柄不能在同实例重新登录或切换实例后发出凭据操作。
+  @Test func passkeyManagementRejectsTheOriginalModalAfterSessionChanges() async throws {
+    let a = try SessionLifecycleTestData.instance()
+    for next in [a, try SessionLifecycleTestData.instance("b.test")] {
+      let store = SessionTestTokenStore()
+      let first = try ControlledAuthentication(instance: a)
+      let second = try ControlledAuthentication(instance: next)
+      let manager = SessionLifecycleTestData.manager(tokens: store, clients: [first, second])
+      let old = try await manager.login(
+        to: a, username: "member", password: "synthetic-only", remember: false)
+      _ = try await manager.login(
+        to: next, username: "member", password: "synthetic-only", remember: false)
+      LifecycleHTTPProtocol.state.prepare(body: Data())
+      let available = await NativePasskeyManagement.available(session: old, platform: "ios")
+      #expect(!available)
+      await #expect(throws: NativeSessionFailure.invalidated) {
+        try await NativePasskeyManagement.list(session: old)
+      }
+      await #expect(throws: NativeSessionFailure.invalidated) {
+        try await NativePasskeyManagement.delete(session: old, id: 1, password: "synthetic-only")
+      }
+      await #expect(throws: NativeSessionFailure.invalidated) {
+        try await NativePasskeyManagement.confirmInstance(session: old, platform: "ios")
+      }
+      var systemCalls = 0
+      await #expect(throws: NativeSessionFailure.invalidated) {
+        try await NativePasskeyManagement.register(session: old, platform: "ios", name: "synthetic") { _ in
+          systemCalls += 1
+          return Data()
+        }
+      }
+      #expect(systemCalls == 0 && LifecycleHTTPProtocol.state.requests().isEmpty)
+    }
+  }
+
+  /// 入口确认只由当前管理员提交，且使用会话原地址而非任意客户端地址。
+  @Test func passkeyInstanceConfirmationRequiresAdministrator() async throws {
+    for administrator in [false, true] {
+      let instance = try SessionLifecycleTestData.instance()
+      let auth = try ControlledAuthentication(instance: instance)
+      auth.configure(.success(try SessionIdentity(
+        address: instance.address,
+        user: SessionUser(id: 3, name: "synthetic", isSuperuser: administrator),
+        accessToken: "synthetic.session")))
+      let manager = SessionLifecycleTestData.manager(tokens: SessionTestTokenStore(), clients: [auth])
+      let session = try await manager.login(
+        to: instance, username: "synthetic", password: "synthetic-only", remember: false)
+      LifecycleHTTPProtocol.state.prepare(body: Data(#"{"success":true,"message":"","data":{"available":true}}"#.utf8))
+      if administrator {
+        try await NativePasskeyManagement.confirmInstance(session: session, platform: "ios")
+        let captured = try #require(LifecycleHTTPProtocol.state.requests().last)
+        #expect(captured.request.httpMethod == "POST")
+        #expect(captured.request.url?.path.hasSuffix("/mfa/passkey/native/instance") == true)
+        let body = try #require(JSONSerialization.jsonObject(with: captured.body) as? [String: String])
+        #expect(body["platform"] == "ios")
+        #expect(body["instance_url"] == instance.address.url.absoluteString)
+      } else {
+        await #expect(throws: PasskeyFailure.invalid) {
+          try await NativePasskeyManagement.confirmInstance(session: session, platform: "ios")
+        }
+        #expect(LifecycleHTTPProtocol.state.requests().isEmpty)
+      }
+    }
+  }
+
+  /// 原生通行密钥探测携带当前实例地址，并准确映射缺域名、地址不匹配与旧后端 404 原因。
+  @Test func passkeyAvailabilityMapsServerDiagnosticReasons() async throws {
+    let instance = try SessionLifecycleTestData.instance()
+    let store = SessionTestTokenStore()
+    let client = try ControlledAuthentication(instance: instance)
+    let manager = SessionLifecycleTestData.manager(tokens: store, clients: [client])
+    let session = try await manager.login(
+      to: instance, username: "member", password: "synthetic-only", remember: false)
+
+    LifecycleHTTPProtocol.state.prepare(
+      body: Data(
+        #"{"success":true,"message":"","data":{"available":false,"enabled":false,"reason":"instance_url_not_configured"}}"#
+          .utf8))
+    let missing = await NativePasskeyManagement.availability(session: session, platform: "ios")
+    #expect(missing == NativePasskeyAvailability(available: false, reason: .instanceURLNotConfigured))
+    let query = LifecycleHTTPProtocol.state.requests().last?.request.url?.query ?? ""
+    #expect(query.contains("platform=ios"))
+    #expect(query.contains("instance_url="))
+
+    LifecycleHTTPProtocol.state.prepare(
+      body: Data(
+        #"{"success":true,"message":"","data":{"available":false,"enabled":false,"reason":"instance_url_mismatch"}}"#
+          .utf8))
+    let mismatch = await NativePasskeyManagement.availability(session: session, platform: "ios")
+    #expect(mismatch == NativePasskeyAvailability(available: false, reason: .instanceURLMismatch))
+
+    LifecycleHTTPProtocol.state.prepare(status: 404, body: Data("{}".utf8))
+    let outdated = await NativePasskeyManagement.availability(session: session, platform: "ios")
+    #expect(outdated == NativePasskeyAvailability(available: false, reason: .backendOutdated))
   }
 
   /// A→B→A 全部恢复后，保存记录独立且旧会话句柄与确认无法复用。

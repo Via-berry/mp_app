@@ -1,15 +1,21 @@
-MoviePilot **`2.0.7`** 为 **iOS / iPadOS 专属修复版本**（本次不发布 Android 与 HarmonyOS 安装包）。
+MoviePilot 现已全面提供 **iOS / iPadOS**、**Android** 与 **HarmonyOS NEXT** 三端全原生客户端（统一版本 **`2.1.2`**），基于 Rust 共享业务内核直连 MoviePilot V3 后端。
 
-### 修复内容
+### 本版本核心亮点
 
-- **修复订阅数据卡片点击「规则」按钮闪退问题**：
-  - 根因定位：订阅列表页存在竞争性的弹窗（sheet）状态切换，同时订阅编辑器在 Swift Concurrency 中使用 `async let` 并发加载可选配置时，因视图取消或销毁阶段的资源释放竞态引发崩溃。
-  - 修复方案：理顺订阅页弹窗展示生命周期，并将编辑器可选配置请求改为按顺序加载（sequential loading）且保持取消安全（cancellation-safe），消除并发拆解导致的崩溃风险。
+- **三端播前多版本选择与起播透传**：iOS、Android 与 HarmonyOS 均支持在媒体服务器电影与剧集详情页播前切换版本、音轨与字幕；点击多版本分集未预先确认版本时自动弹出版本选择，并将所选 `media_source_id` 完整透传至起播接口。
+- **修复 iPad 登录后卡死闪退与 3D 勋章渲染崩溃**：修复 iPad 宽屏下发现页嵌套 `LazyVStack` 与未约束高度占位触发的主线程无限布局循环，推迟悬浮助手独立窗口挂载与状态发布并适配分屏窗口边界，同时统一社区 3D 勋章 Metal 纹理为标准 8-bit sRGB RGBA8 格式。
+- **Android 插件自动刷新与登录体验优化**：插件配置保存及自定义动作执行成功后自动刷新原生详情与数据页；规范登录验证码输入并明确多因素认证错误提示。
+- **三端设置与服务器更新页重构**：将「服务器更新」统一归入「服务与账号」分组，服务器更新页收敛为单张聚合卡片与统一检测按钮，主程序与站点资源均有更新时支持同时下载并在一次重启中合并安装。
 
 ### 安装包说明
 
 | 平台 | 版本 | 产物文件 | 适用设备与安装说明 |
 | :--- | :--- | :--- | :--- |
-| **iOS / iPadOS** | `2.0.7` | `MoviePilot-2.0.7-ios-unsigned.ipa` | 需要 **iOS 16+**（小组件需 **iOS 17+**）。该 IPA 为未签名包，下载后需使用个人或企业证书重签安装（如需使用小组件，重签时请保留一致的 App Groups 配置）。 |
+| **iOS / iPadOS** | `2.1.2` | `MoviePilot-2.1.2-ios-unsigned.ipa` | 需要 **iOS 16+**（小组件需 iOS 17+），下载后使用个人或企业证书重签安装（重签小组件请保持一致的 App Groups）。 |
+| **Android（推荐）** | `2.1.2` | `MoviePilot-2.1.2-android-arm64-v8a.apk` | 适用于绝大多数现代 64 位 ARM 手机与平板（**Android 10 / API 29+**），体积更小，可直接安装。 |
+| **Android（通用）** | `2.1.2` | `MoviePilot-2.1.2-android-universal.apk` | 同时包含 `arm64-v8a`、`armeabi-v7a` 与 `x86_64` 架构，兼容 32 位旧设备、电视盒子与桌面模拟器。 |
+| **HarmonyOS NEXT** | `2.1.2` | `MoviePilot-2.1.2-harmony-unsigned.hap` | 适用于 **HarmonyOS NEXT（API 12+）**，供开发者使用 DevEco Studio / 签名工具配置证书后安装至真机或模拟器。 |
 
-Release 同时提供校验文件 `SHA256SUMS`。
+Release 同时提供统一校验文件 `SHA256SUMS`。本次发布的内部构建号为 `48`（Android 版本代码 `2010248`，HarmonyOS 版本代码 `2010248`）。
+
+原生通行密钥还要求最终签名与官方域名关联一致：iOS 公开 IPA 仍需正式重签，个人重签不自动继承官方 Associated Domains；Android 需支持通行密钥的凭据提供方；HarmonyOS 原生认证需 6.0 / API 20+。HarmonyOS 应用市场版审核状态独立于 GitHub 构建和发布。

@@ -1,15 +1,20 @@
+import { NativePasskeyAuthenticator } from './NativePasskeyAuthenticator';
+import { NativePasskeyProtocol, NativePasskeyInfo, NativePasskeyAvailability } from './NativePasskeyProtocol';
 import { image } from '@kit.ImageKit';
-import { util } from '@kit.ArkTS';
+import { util, JSON as StorageJSON } from '@kit.ArkTS';
 import { PlaybackRouteCandidate, RustCoreBridge } from '../bridge/RustCoreBridge';
 import { NativeRcpTransport, NativeHttpResponse, SseEventChunk, ByteRangeFetchResult } from '../network/NativeRcpTransport';
 import { NativeHuksStore } from '../security/NativeHuksStore';
 import { CloudflareAccessOAuthManager } from './CloudflareAccessOAuthManager';
+import { PasskeyAuthManager } from './PasskeyAuthManager';
 import { HarmonyPlaybackProgressReporter } from './HarmonyPlaybackProgressReporter';
 import { HarmonyPlaybackRouteResolver } from './HarmonyPlaybackRouteResolver';
+import { SubscribeAirScheduleCache, SubscribeAirSnapshot, SubscribeAirInput } from './SubscribeAirSchedule';
 
 export interface MpLoginResult {
   success: boolean;
   requiresOtp: boolean;
+  canceled?: boolean;
   token: string;
   userName: string;
   isSuperuser: boolean;
@@ -23,6 +28,7 @@ export interface MpUsageReportingConfig {
   serverHost: string;
 }
 
+/** 媒体卡片保留服务端身份和可空的真实观看数据，库存不代表已看完。 */
 export interface MpMediaItem {
   id: string;
   mediaId: string;
@@ -39,6 +45,9 @@ export interface MpMediaItem {
   logoUrl: string;
   source: string;
   inLibrary: boolean;
+  serverItemType?: string;
+  played?: boolean;
+  unplayedCount?: number;
   subtitle: string;
   percent: number;
   serverName: string;
@@ -46,6 +55,19 @@ export interface MpMediaItem {
   serverItemId?: string;
   imdbId?: string;
   tvdbId?: string;
+}
+
+/** 只在整剧或单季展示其自身的非负未看集数，不从库存或进度推算。 */
+export function mediaServerUnplayedEpisodeCount(item: MpMediaItem): number | undefined {
+  const kind = (item.serverItemType ?? '').toLowerCase();
+  const count = item.unplayedCount;
+  if (kind !== 'series' && kind !== 'season') { return undefined; }
+  return count !== undefined && Number.isInteger(count) && count >= 0 ? count : undefined;
+}
+
+/** 最新入库与媒体库共用观看语义：正数计数优先，明确看完后才显示勾选。 */
+export function mediaServerShowsWatchedBadge(item: MpMediaItem): boolean {
+  return item.played === true && (mediaServerUnplayedEpisodeCount(item) ?? 0) === 0;
 }
 
 export interface MpCastMember {
@@ -68,6 +90,56 @@ export interface MpMediaDetailBundle {
   item: MpMediaItem;
   cast: MpCastMember[];
   seasons: MpSeasonInfo[];
+}
+
+/** 单类服务器更新状态（主程序或站点资源），由服务端后台检查维护。 */
+export interface MpSystemUpdateItem {
+  type: string;
+  state: string;
+  currentVersion: string;
+  version: string;
+  frontendVersion: string;
+  currentAuthVersion: string;
+  authVersion: string;
+  currentIndexerVersion: string;
+  indexerVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  checkedAt: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  error: string;
+  canUpdate: boolean;
+  canInstall: boolean;
+}
+
+/** 服务器更新动作的请求体。 */
+interface MpSystemUpdateTargetPayload {
+  target: string;
+}
+
+/** 服务器后台更新聚合状态，App 只读取服务端状态，不自行判断版本。 */
+export interface MpSystemUpdateStatus {
+  supportsBatchUpdate: boolean;
+  autoUpdate: boolean;
+  autoUpdateResource: boolean;
+  state: string;
+  currentVersion: string;
+  version: string;
+  frontendVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  checkedAt: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  error: string;
+  canUpdate: boolean;
+  canInstall: boolean;
+  updates: MpSystemUpdateItem[];
 }
 
 export interface MpDashboardStats {
@@ -117,7 +189,9 @@ export interface MpCommunityState {
   medals: MpCommunityMedal[];
 }
 
+/** 展开的日历事件；保留订阅归属以复用正确来源的详情入口。 */
 export interface MpCalendarEpisodeItem {
+  subscribeId?: number;
   id: string;
   title: string;
   episodeTitle: string;
@@ -133,14 +207,27 @@ export interface MpWorkflowActionNode {
   id: string;
   name: string;
   type: string;
+  description?: string;
   posX: number;
   posY: number;
+  dataJson?: string;
+  timeout?: number;
+  failPolicy?: string;
 }
 
 export interface MpWorkflowFlowEdge {
   id: string;
   source: string;
   target: string;
+  animated?: boolean;
+  condition?: string;
+}
+
+export interface MpWorkflowActionDef {
+  type: string;
+  name: string;
+  description: string;
+  dataJson: string;
 }
 
 export interface MpWorkflowShareItem {
@@ -169,12 +256,15 @@ export interface MpAuthorizationCode {
   message: string;
 }
 
-export interface MpSubscribeItem {
+/** 订阅列表及文件详情共用条目，保留媒体来源与逐集信息以定位首个缺集。 */
+export interface MpSubscribeItem extends SubscribeAirInput {
   id: number;
   name: string;
   year: string;
   type: string;
   season: number;
+  /** 后端是否明确返回季号，区分特别篇（`0`）与缺失季号（`null`）。 */
+  hasSeason?: boolean;
   totalEpisode: number;
   lackEpisode: number;
   state: string;
@@ -186,9 +276,23 @@ export interface MpSubscribeItem {
   quality: string;
   resolution: string;
   effect?: string;
+  audioQuality?: string;
+  audioFormat?: string;
+  minBitrate?: number;
+  minBitDepth?: number;
+  minSampleRate?: number;
   bestVersion?: boolean;
+  bestVersionFull?: boolean;
+  keyword?: string;
+  mediaCategory?: string;
   startEpisode?: number;
   episodeGroup?: string;
+  mediaSource?: string;
+  mediaId?: string;
+  completedEpisode?: number;
+  note?: number[];
+  currentPriority?: number;
+  episodePriority?: Record<string, number>;
   downloader?: string;
   sites?: number[];
   filterGroups?: string[];
@@ -196,6 +300,7 @@ export interface MpSubscribeItem {
   exclude?: string;
   customWords?: string;
   searchImdbid?: boolean;
+  showEditDialog?: boolean;
   interval?: number;
   date?: string;
   rawJson?: string;
@@ -269,6 +374,7 @@ export interface MpDownloadTask {
   downloader: string;
 }
 
+/** 文件浏览保留远端定位数据与完整 JSON，界面数量字段不用于重建请求。 */
 export interface MpStorageFile {
   name: string;
   path: string;
@@ -277,6 +383,51 @@ export interface MpStorageFile {
   modifyTime?: number;
   extension: string;
   storage: string;
+  fileId?: string;
+  parentFileId?: string;
+  basename?: string;
+  rawJson?: string;
+}
+
+/** 存储写操作结果。 */
+export interface MpStorageActionResult {
+  ok: boolean;
+  message: string;
+}
+
+/** 文件路径媒体识别摘要（`/api/v1/media/recognize_file`）。 */
+export interface MpStorageRecognizeResult {
+  title: string;
+  originalTitle: string;
+  type: string;
+  year: string;
+  seasonEpisode: string;
+  /** 媒体库分类，优先 `library_category`，其次 `category`。 */
+  category: string;
+  resolution: string;
+  resourceType: string;
+  resourceTeam: string;
+  videoEncode: string;
+  audioEncode: string;
+  webSource: string;
+  mediaSource: string;
+  mediaId: string;
+  overview: string;
+  /** 海报相对路径，交由仓库统一解析。 */
+  posterPath: string;
+  /** 全剧总集数（TMDB 元数据），未知为 0。 */
+  episodeCount: number;
+  /** 全剧季数，未知为 0。 */
+  seasonCount: number;
+  /** 本次命中的具体季集，如 `S01E02`。 */
+  itemEpisode: string;
+}
+
+/** 智能重命名推荐结果（`GET /api/v1/transfer/name`）。 */
+export interface MpStorageNameRecommendation {
+  ok: boolean;
+  name: string;
+  message: string;
 }
 
 export interface MpTransferHistoryItem {
@@ -302,7 +453,10 @@ export interface MpWorkflowItem {
   name: string;
   description: string;
   timer: string;
+  triggerType?: string;
+  eventType?: string;
   state: string;
+  result?: string;
   runCount: number;
   actionCount: number;
   actions?: MpWorkflowActionNode[];
@@ -322,6 +476,14 @@ export interface MpPluginItem {
   iconUrl: string;
   renderMode: string;
   repoUrl?: string;
+  sourcePluginId?: string;
+  hasUpdate?: boolean;
+  installCount?: number;
+  addTime?: number;
+  averageRating?: number;
+  ratingCount?: number;
+  pluginLabel?: string;
+  pluginColor?: string;
 }
 
 export interface MpUserItem {
@@ -331,6 +493,25 @@ export interface MpUserItem {
   isActive: boolean;
   isSuperuser: boolean;
   avatar: string;
+  isOtp?: boolean;
+  permDiscovery?: boolean;
+  permSearch?: boolean;
+  permSubscribe?: boolean;
+  permManage?: boolean;
+  rawJson?: string;
+}
+
+export interface MpUserSavePayload {
+  id?: number;
+  name: string;
+  email: string;
+  password: string;
+  isActive: boolean;
+  isSuperuser: boolean;
+  permDiscovery: boolean;
+  permSearch: boolean;
+  permSubscribe: boolean;
+  permManage: boolean;
 }
 
 export interface MpMessageItem {
@@ -342,6 +523,7 @@ export interface MpMessageItem {
   image: string;
 }
 
+/** 媒体库入口保留服务器、内容类型与可选计数，用于限定浏览范围。 */
 export interface MpMediaServerLibrary {
   id: string;
   name: string;
@@ -350,6 +532,118 @@ export interface MpMediaServerLibrary {
   serverType?: string;
   imageUrl: string;
   itemCount?: number;
+}
+
+/** 媒体库分页结果；原始偏移不受无效条目过滤和海报去重影响。 */
+export interface MpMediaServerBrowsePage {
+  items: MpMediaItem[];
+  totalCount: number;
+  nextStartIndex: number;
+  hasMore: boolean;
+}
+
+/** 普通分库排除合集，合集入口只返回 BoxSet，未知类型按混合媒体库查询。 */
+export function mediaServerLibraryItemType(libraryType: string): string {
+  switch (libraryType.trim().toLowerCase()) {
+    case 'movie': case 'movies': case '电影': return 'Movie';
+    case 'tv': case 'tvshows': case 'series': case 'show': case '电视剧': return 'Series';
+    case 'music': case 'audio': case 'musicalbum': case '音乐': return 'MusicAlbum';
+    case 'boxset': case 'boxsets': case 'collection': case 'collections': case '合集': case '系列': return 'BoxSet';
+    default: return 'Movie,Series,MusicAlbum';
+  }
+}
+
+/** 订阅、洗版与搜索各自的规则组草稿，以及服务端可选规则名称。 */
+export interface MpSubscribeRuleSettings {
+  options: string[];
+  subscribeGroups: string[];
+  bestVersionGroups: string[];
+  searchGroups: string[];
+}
+
+/** 用户在提交前明确选择的订阅模式及常用过滤规则。 */
+export interface MpSubscribeCreateOptions {
+  bestVersion: boolean;
+  bestVersionFull: boolean;
+  quality: string;
+  resolution: string;
+  effect: string;
+  keyword: string;
+}
+
+/** 当前缺失清单是完整性的权威来源；未知或失败不能被当作完整。 */
+/** 将媒体类型映射到公开系统默认订阅配置键；无法识别时返回空字符串。 */
+export function defaultSubscribeConfigKey(mediaType: string): string {
+  const normalized = (mediaType ?? '').trim().toLowerCase();
+  if (normalized === '电影' || normalized === 'movie' || normalized === 'movies') {
+    return 'DefaultMovieSubscribeConfig';
+  }
+  if (normalized === '电视剧' || normalized === 'tv' || normalized === 'series' || normalized === 'show') {
+    return 'DefaultTvSubscribeConfig';
+  }
+  if (normalized === '音乐' || normalized === 'music' || normalized === 'album' || normalized === 'recording') {
+    return 'DefaultMusicSubscribeConfig';
+  }
+  return '';
+}
+
+/** 兼容布尔、数字 `1` 与字符串 `"1"`/`"true"` 三种形式的开关值判定。 */
+export function isEnabledSubscribeFlag(raw: Object | null | undefined): boolean {
+  if (raw === null || raw === undefined) {
+    return false;
+  }
+  if (typeof raw === 'boolean') {
+    return raw;
+  }
+  if (typeof raw === 'number') {
+    return raw === 1;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toLowerCase();
+    return trimmed === '1' || trimmed === 'true';
+  }
+  return false;
+}
+
+/**
+ * 解析 `GET /api/v1/system/setting/public/Default*SubscribeConfig` 响应中的 `show_edit_dialog` 开关。
+ * 兼容 `{ success: true, data: { value: { show_edit_dialog: ... } } }` 与直接 `{ value: ... }` 包装。
+ */
+export function shouldShowEditDialogFromSettingPayload(parsed: Object | null | undefined): boolean {
+  if (parsed === null || parsed === undefined || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const root = parsed as Record<string, Object>;
+  if (root['success'] === false) {
+    return false;
+  }
+  let outer: Record<string, Object> = root;
+  const dataField = root['data'];
+  if (dataField !== null && dataField !== undefined && typeof dataField === 'object' && !Array.isArray(dataField)) {
+    outer = dataField as Record<string, Object>;
+  }
+  let configObj: Record<string, Object> = outer;
+  const valueField = outer['value'];
+  if (valueField !== null && valueField !== undefined && typeof valueField === 'object' && !Array.isArray(valueField)) {
+    configObj = valueField as Record<string, Object>;
+  }
+  return isEnabledSubscribeFlag(configObj['show_edit_dialog']);
+}
+
+export function mediaSubscriptionIsComplete(parsed: Object | null, season?: number): boolean | undefined {
+  const root = asRec(parsed);
+  if (root && root['success'] === false) { return undefined; }
+  const rows = root && root['data'] !== undefined ? root['data'] : parsed;
+  if (!Array.isArray(rows)) { return undefined; }
+  for (let i = 0; i < rows.length; i++) {
+    const row = asRec(rows[i]);
+    if (!row) { return undefined; }
+    if (season !== undefined && row['season'] !== undefined && row['season'] !== null && !Number.isFinite(Number(row['season']))) { return undefined; }
+    if (season === undefined || row['season'] === undefined || row['season'] === null || Number(row['season']) === season) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export interface MpSubscribeShareItem {
@@ -482,9 +776,77 @@ export interface MpDirectoryConfig {
   rawJson: string;
 }
 
+/** 脱敏存储选项；id 缺省时兼容旧后端的 type 引用。 */
 export interface MpStorageConfig {
   name: string;
   type: string;
+  id?: string;
+}
+
+/** 实例引用保持大小写，名称与提供方类型不参与新身份生成。 */
+export function storageReference(storage: MpStorageConfig): string {
+  return storage.id && storage.id.length > 0 ? storage.id : storage.type;
+}
+
+/** 精确 ID 优先；旧类型只返回配置顺序中的首项，未知引用不回落其他账号。 */
+export function findStorage(storages: MpStorageConfig[], reference: string): MpStorageConfig | undefined {
+  return storages.find((storage: MpStorageConfig) => storageReference(storage) === reference)
+    ?? storages.find((storage: MpStorageConfig) => storage.type === reference);
+}
+
+/** 在操作入口固定旧类型对应的实例，明确未知引用原样保留。 */
+export function resolveStorage(storages: MpStorageConfig[], reference: string): string {
+  const storage = findStorage(storages, reference);
+  return storage ? storageReference(storage) : reference;
+}
+
+/** 跨实例禁止链接整理，不能仅比较相同的提供方类型。 */
+export function storageAllowsLinks(storages: MpStorageConfig[], source: string, target: string): boolean {
+  return resolveStorage(storages, source) === resolveStorage(storages, target);
+}
+
+/** 下载路径携带固定实例前缀；已限定的旧前缀在入口解析，Windows 盘符保持为路径。 */
+export function storageDirectoryUri(storages: MpStorageConfig[], reference: string, path: string): string {
+  const match = /^([A-Za-z0-9][A-Za-z0-9_.-]*):([\s\S]*)$/.exec(path);
+  const qualified = match !== null && !/^[A-Za-z]$/.test(match[1]);
+  const identity = resolveStorage(storages, qualified ? match![1] : reference);
+  const value = qualified ? match![2] : path;
+  return identity === 'local' ? value : `${identity}:${value}`;
+}
+
+/** 使用 API 12 的大整数 JSON 解析，防止远端标识及扩展字段被 Number 舍入。 */
+function parseStorageJson(raw: string): Object | null {
+  try {
+    const options: StorageJSON.ParseOptions = { bigIntMode: StorageJSON.BigIntMode.PARSE_AS_BIGINT };
+    return StorageJSON.parse(raw, undefined, options);
+  } catch {
+    return null;
+  }
+}
+
+/** 完整复制原始文件项，仅替换已固定的账号引用；旧手工构造项使用已知字段兼容。 */
+export function storageFileRequestItem(file: MpStorageFile, reference: string): Record<string, Object> {
+  const original = asRec(parseStorageJson(file.rawJson ?? ''));
+  let item: Record<string, Object> = {};
+  if (original) { item = original; }
+  if (!original) {
+    item['storage'] = reference;
+    item['type'] = file.type;
+    item['path'] = file.path;
+    item['name'] = file.name;
+    item['extension'] = file.extension;
+    item['size'] = file.sizeBytes;
+    if (file.fileId !== undefined) { item['fileid'] = file.fileId; }
+    if (file.parentFileId !== undefined) { item['parent_fileid'] = file.parentFileId; }
+    if (file.basename !== undefined) { item['basename'] = file.basename; }
+  }
+  item['storage'] = reference;
+  return item;
+}
+
+/** 序列化含原始文件项的浏览/整理请求，保留 JSON 大整数数值而不是转换为字符串。 */
+export function stringifyStorageRequest(item: Record<string, Object>): string {
+  return StorageJSON.stringify(item);
 }
 
 export interface MpFilterRuleGroup {
@@ -501,6 +863,14 @@ export interface MpExternalSubtitle {
   format: string;
   isExternal: boolean;
   url: string;
+}
+
+/** 当前播放版本的章节起点，单位为毫秒。 */
+export interface MpPlaybackChapter {
+  startMs: number;
+  title: string;
+  /** 章节缩略图地址；旧后端不返回时为空，界面回退为纯文字行。 */
+  imageUrl?: string;
 }
 
 /** 媒体播放流与鉴权头清单（严禁在 `contentUrl` 拼接 `?token=`，统一经 `headers` 同源携带 `Cookie` + `Authorization`）。 */
@@ -526,6 +896,7 @@ export interface MpVideoStreamInfo {
   resumePositionMs: number;
   durationMs: number;
   subtitles: MpExternalSubtitle[];
+  chapters?: MpPlaybackChapter[];
   lyricsUrl: string;
   danmakuEnabled?: boolean;
   seriesName?: string;
@@ -693,6 +1064,12 @@ export interface MpMediaServerAccountBinding {
   updatedAt: number;
 }
 
+/** 手动已播放状态写入的确认结果。 */
+export interface MpMediaServerPlayedResult {
+  success: boolean;
+  message: string;
+}
+
 /** 媒体服务器账号绑定或解绑请求结果。 */
 export interface MpMediaServerAccountBindResult {
   success: boolean;
@@ -754,6 +1131,19 @@ export interface MpAgentAttachment {
   sizeBytes: number;
 }
 
+/** 插件通过 `ChainEventType.RecommendSource` 动态注册的推荐榜单来源（`GET /api/v1/recommend/source`）。 */
+export interface MpRecommendSource {
+  name: string;
+  apiPath: string;
+  type: string;
+}
+
+/** 通用布尔执行结果与提示消息。 */
+export interface MpOperationOutcome {
+  ok: boolean;
+  message: string;
+}
+
 export interface MpAgentChoiceButton {
   label: string;
   value: string;
@@ -776,6 +1166,55 @@ export interface MpAgentChatMessage {
   timestamp: string;
 }
 
+/** 描述后端提供的插件助手形象与其远程资源信息。 */
+export interface MpAgentPetDeclaration {
+  id: string;
+  pluginId: string;
+  sourcePluginId: string;
+  pluginName: string;
+  key: string;
+  name: string;
+  description: string;
+  mode: string;
+  component: string;
+  apiVersion: number;
+  previewUrl: string;
+  avatarUrl: string;
+  remoteUrl: string;
+  pluginVersion: string;
+  bubbles: string;
+  randomActions: string[];
+}
+
+/** 描述后端 `/api/v1/system/global/user` 返回的 Agent 与 App 资源搜索策略。 */
+export interface MpAgentGlobalPolicy {
+  enabled: boolean;
+  hideEntry: boolean;
+  defaultPetId: string;
+  resourceSearchEnable: boolean;
+}
+
+/** 描述当前用户在默认、内置与插件助手间的持久化选择。 */
+export interface MpAgentPetSelection {
+  kind: string; // 'default' | 'builtin' | 'plugin'
+  pluginId: string;
+  key: string;
+}
+
+export interface MpNetworkTestTarget {
+  id: string;
+  name: string;
+  address: string;
+  icon?: string;
+}
+
+export interface MpNetworkTestOutcome {
+  targetId: string;
+  ok: boolean;
+  latencyMs: number;
+  summary: string;
+}
+
 export interface MpNetworkCheckItem {
   name: string;
   ok: boolean;
@@ -783,11 +1222,32 @@ export interface MpNetworkCheckItem {
   detail: string;
 }
 
+export interface MpSystemModuleItem {
+  id: string;
+  name: string;
+}
+
+export interface MpSystemModuleTestResult {
+  state: string; // 'ok' | 'failed' | 'disabled'
+  message: string;
+}
+
+export interface MpRecognizeMetaField {
+  label: string;
+  value: string;
+}
+
 export interface MpRecognizeResult {
+  matched?: boolean;
+  headline?: string;
   title: string;
   enTitle: string;
   year: string;
   type: string;
+  mediaSource?: string;
+  mediaId?: string;
+  category?: string;
+  voteAverage?: number;
   season: string;
   episode: string;
   resolution: string;
@@ -796,6 +1256,16 @@ export interface MpRecognizeResult {
   tmdbId: string;
   posterUrl: string;
   overview: string;
+  metaFields?: MpRecognizeMetaField[];
+  applyWords?: string[];
+}
+
+export interface MpRuleTestResult {
+  matched: boolean;
+  priority: number | null;
+  subtitle: string;
+  tags: string[];
+  ruleDetail: string;
 }
 
 /** 规范化后的 V3 媒体数据源与无前缀原生 ID。 */
@@ -974,8 +1444,15 @@ export interface MpMediaServerEpisode {
   episodeNumber: number;
   childCount: number;
   played: boolean;
+  playedKnown?: boolean;
   playedPercentage: number;
   resumePositionMs: number;
+}
+
+/** 单来源媒体评分微标展示模型（如 IMDb / TMDB / 烂番茄新鲜度 / 豆瓣 / Bangumi）。 */
+export interface MpMediaRatingBadge {
+  source: string;
+  label: string;
 }
 
 /** 媒体服务器单个条目完整详情模型（`/api/v1/mediaserver/detail`）。 */
@@ -993,6 +1470,8 @@ export interface MpMediaServerDetail {
   year: string;
   premiereDate: string;
   rating: number;
+  criticRating?: number;
+  ratings?: MpMediaRatingBadge[];
   officialRating: string;
   durationMs: number;
   posterUrl: string;
@@ -1017,6 +1496,7 @@ export interface MpMediaServerDetail {
   seasonCount: number;
   episodeCount: number;
   played: boolean;
+  playedKnown?: boolean;
   playedPercentage: number;
   resumePositionMs: number;
   mediaSources: MpMediaServerSource[];
@@ -1173,6 +1653,24 @@ function boolVal(obj: Record<string, Object> | null, key: string, fallback: bool
   return String(v).toLowerCase() === 'true';
 }
 
+/** 解析后端 `APP_RESOURCE_SEARCH_ENABLE` 全局开关；缺省、空值或旧后端默认返回 `true`，仅显式禁用值返回 `false`。 */
+export function parseResourceSearchEnable(root: Record<string, Object> | null): boolean {
+  if (!root) { return true; }
+  const v = root['APP_RESOURCE_SEARCH_ENABLE'];
+  if (v === null || v === undefined) { return true; }
+  if (typeof v === 'boolean') { return v; }
+  if (typeof v === 'number') { return v !== 0; }
+  if (typeof v === 'string') {
+    const normalized = v.trim().toLowerCase();
+    if (normalized.length === 0) { return true; }
+    if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') {
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
 function parseJsonSafe(raw: string): Object | null {
   try {
     if (!raw || raw.trim().length === 0) { return null; }
@@ -1233,8 +1731,13 @@ export function formatSpeed(bytesPerSec: number): string {
  * 100% 消费真实 MoviePilot V3 REST API，严禁在运行时回退虚假演示数据。
  */
 export class MoviePilotRepository {
+  /** AppStorage 键：后端全局资源搜索开关（默认 `true`，兼容未下发该字段的旧后端）。 */
+  static readonly KEY_APP_RESOURCE_SEARCH_ENABLE: string = 'mp_app_resource_search_enable';
   private static instance: MoviePilotRepository | null = null;
+  private storagePlaybackSequence: number = 0;
   readonly transport: NativeRcpTransport = new NativeRcpTransport();
+  private multiRatingsCache: Map<string, MpMediaRatingBadge[]> = new Map<string, MpMediaRatingBadge[]>();
+  private nativePasskeySessionGeneration: number = 0;
   baseUrl: string = '';
   token: string = '';
   userName: string = '';
@@ -1242,26 +1745,53 @@ export class MoviePilotRepository {
   userAvatar: string = '';
   userLevel: number = 1;
 
-  /** 从 JWT Payload 提取签发时的 `level`（用于重启恢复与 `/user/current` 未返回该字段时回退）。 */
-  static parseJwtLevel(token: string): number | null {
+  /** 从不可变 sub 派生存储归属；无法确认账号时不使用共享桶。 */
+  accountStorageScope(): string {
+    const claims = MoviePilotRepository.jwtClaims(this.token);
+    const subject = claims ? strVal(claims, 'sub') : '';
+    if (!/^[1-9][0-9]*$/.test(subject)) { return ''; }
+    return encodeURIComponent(JSON.stringify([RustCoreBridge.normalizeServerAddress(this.baseUrl), subject]));
+  }
+
+  /** 解码已认证令牌的业务声明，仅用于展示和存储归属，不作为权限验证。 */
+  private static jwtClaims(token: string): Record<string, Object> | null {
     const parts = token.split('.');
     if (parts.length !== 3) { return null; }
     try {
       let payload = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-      const pad = (4 - (payload.length % 4)) % 4;
-      for (let i = 0; i < pad; i++) {
-        payload += '=';
-      }
-      const b64 = new util.Base64Helper();
-      const bytes = b64.decodeSync(payload);
-      const dec = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-      const text = dec.decodeToString(bytes);
-      const rec = asRec(parseJsonSafe(text));
-      if (!rec || rec['level'] === undefined || rec['level'] === null) { return null; }
-      const lv = Number(rec['level']);
-      return Number.isFinite(lv) && lv >= 0 ? Math.trunc(lv) : null;
+      payload += '='.repeat((4 - payload.length % 4) % 4);
+      const bytes = new util.Base64Helper().decodeSync(payload);
+      const text = util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes);
+      return asRec(parseJsonSafe(text));
     } catch {
       return null;
+    }
+  }
+
+  /** 读取签发等级供重启展示，缺失时使用调用方既有回退。 */
+  static parseJwtLevel(token: string): number | null {
+    const claims = MoviePilotRepository.jwtClaims(token);
+    if (!claims || claims['level'] === undefined || claims['level'] === null) { return null; }
+    const level = Number(claims['level']);
+    return Number.isFinite(level) && level >= 0 ? Math.trunc(level) : null;
+  }
+
+  /** 同步资源搜索全局开关到 AppStorage（兼容无 ArkUI 全局对象的单测环境）。 */
+  private static setAppStorageResourceSearchEnable(enabled: boolean): void {
+    try {
+      AppStorage.setOrCreate<boolean>(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE, enabled);
+    } catch {
+      // ignore in non-ArkUI unit test harness
+    }
+  }
+
+  /** 读取当前生效的 `APP_RESOURCE_SEARCH_ENABLE` 状态（默认 `true`）。 */
+  static isResourceSearchEnabled(): boolean {
+    try {
+      const enabled = AppStorage.get<boolean>(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE);
+      return enabled !== false;
+    } catch {
+      return true;
     }
   }
 
@@ -1271,16 +1801,159 @@ export class MoviePilotRepository {
       repo.transport.cfAccessTokenProvider = (requestUrl: string): string => {
         return CloudflareAccessOAuthManager.shared().getAccessTokenForUrl(requestUrl);
       };
+      try {
+        if (AppStorage.get<boolean>(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE) === undefined) {
+          AppStorage.setOrCreate<boolean>(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE, true);
+        }
+      } catch {
+        // ignore in non-ArkUI unit test harness
+      }
       MoviePilotRepository.instance = repo;
     }
     return MoviePilotRepository.instance;
   }
 
   private siteIconCache: Map<number, string> = new Map<number, string>();
+  globalImageCache: boolean = false;
+  tmdbImageDomain: string = 'image.tmdb.org';
+  bangumiProxyEnable: boolean = false;
+  bangumiImageDomain: string = '';
+  private imageContextReadyOrigin: string = '';
+  private imageContextInflight: Promise<void> | null = null;
 
+  private imageConfigStorageKey(origin: string): string {
+    return `mp_global_img_cfg_v1_${encodeURIComponent(origin)}`;
+  }
+
+  private resetImageConfigState(nextOrigin: string): void {
+    this.globalImageCache = false;
+    this.tmdbImageDomain = 'image.tmdb.org';
+    this.bangumiProxyEnable = false;
+    this.bangumiImageDomain = '';
+    this.imageContextReadyOrigin = '';
+    this.imageContextInflight = null;
+    if (nextOrigin.length > 0) {
+      this.restoreCachedImageConfig(nextOrigin).catch(() => {});
+    }
+  }
+
+  private async restoreCachedImageConfig(origin: string): Promise<void> {
+    if (!origin || origin !== this.baseUrl) { return; }
+    try {
+      const raw = await NativeHuksStore.shared().loadString(this.imageConfigStorageKey(origin));
+      if (!raw || origin !== this.baseUrl) { return; }
+      const rec = asRec(parseJsonSafe(raw));
+      if (!rec) { return; }
+      this.applyGlobalImageRecord(rec, false);
+    } catch {
+      // ignore cache load errors
+    }
+  }
+
+  private applyGlobalImageRecord(rec: Record<string, Object>, persist: boolean): void {
+    if (rec['GLOBAL_IMAGE_CACHE'] !== undefined && rec['GLOBAL_IMAGE_CACHE'] !== null) {
+      this.globalImageCache = boolVal(rec, 'GLOBAL_IMAGE_CACHE', false);
+    }
+    const tmdbDom = strVal(rec, 'TMDB_IMAGE_DOMAIN').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    if (tmdbDom.length > 0) {
+      this.tmdbImageDomain = tmdbDom;
+    } else if (rec['TMDB_IMAGE_DOMAIN'] !== undefined) {
+      this.tmdbImageDomain = 'image.tmdb.org';
+    }
+    if (rec['BANGUMI_PROXY_ENABLE'] !== undefined && rec['BANGUMI_PROXY_ENABLE'] !== null) {
+      this.bangumiProxyEnable = boolVal(rec, 'BANGUMI_PROXY_ENABLE', false);
+    }
+    if (rec['BANGUMI_IMAGE_DOMAIN'] !== undefined) {
+      this.bangumiImageDomain = strVal(rec, 'BANGUMI_IMAGE_DOMAIN').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    }
+    if (persist && this.baseUrl.length > 0) {
+      const snap: Record<string, Object> = {};
+      snap['GLOBAL_IMAGE_CACHE'] = this.globalImageCache;
+      snap['TMDB_IMAGE_DOMAIN'] = this.tmdbImageDomain;
+      snap['BANGUMI_PROXY_ENABLE'] = this.bangumiProxyEnable;
+      snap['BANGUMI_IMAGE_DOMAIN'] = this.bangumiImageDomain;
+      NativeHuksStore.shared().saveString(this.imageConfigStorageKey(this.baseUrl), JSON.stringify(snap)).catch(() => {});
+    }
+  }
+
+  /** 拉取后端全局图片缓存与自定义图片域名配置（对齐 Web 端 `/api/v1/system/global?token=moviepilot`）。 */
+  async refreshGlobalImageSettings(): Promise<void> {
+    const origin = this.baseUrl;
+    if (!origin) { return; }
+    try {
+      const url = RustCoreBridge.buildV3EndpointUrl(origin, ['system', 'global'], { 'token': 'moviepilot' });
+      const resp = await this.transport.execute(url, 'GET', '');
+      if (origin !== this.baseUrl) { return; }
+      if (resp.status === 200) {
+        const root = unwrapObject(parseJsonSafe(resp.body));
+        if (root) {
+          this.applyGlobalImageRecord(root, true);
+          return;
+        }
+      }
+    } catch {
+      // fallback below
+    }
+    if (origin === this.baseUrl && this.token.length > 0 && this.isSuperuser) {
+      try {
+        const envResp = await this.get(['system', 'env']);
+        if (origin === this.baseUrl && envResp.status === 200) {
+          const envObj = unwrapObject(parseJsonSafe(envResp.body));
+          if (envObj) {
+            this.applyGlobalImageRecord(envObj, true);
+          }
+        }
+      } catch {
+        // ignore fallback errors
+      }
+    }
+  }
+
+  /** 确保当前实例已同步全局图片缓存开关并持有同源 `MoviePilot` 资源 Cookie（并发去重）。 */
+  async ensureImageContextReady(): Promise<void> {
+    const origin = this.baseUrl;
+    if (!origin) { return; }
+    if (this.imageContextReadyOrigin === origin && (this.token.length === 0 || this.transport.hasCookie('MoviePilot'))) {
+      return;
+    }
+    if (this.imageContextInflight) {
+      await this.imageContextInflight;
+      return;
+    }
+    const task = this.runImageContextBootstrap(origin);
+    this.imageContextInflight = task;
+    try {
+      await task;
+    } finally {
+      if (this.imageContextInflight === task) {
+        this.imageContextInflight = null;
+      }
+    }
+  }
+
+  private async runImageContextBootstrap(origin: string): Promise<void> {
+    await this.restoreCachedImageConfig(origin);
+    const jobs: Promise<void>[] = [this.refreshGlobalImageSettings()];
+    if (this.token.length > 0 && !this.transport.hasCookie('MoviePilot')) {
+      jobs.push(this.get(['media', 'source']).then(() => {}).catch(() => {}));
+    }
+    await Promise.all(jobs);
+    if (origin === this.baseUrl) {
+      this.imageContextReadyOrigin = origin;
+    }
+  }
+
+  /** 以新代次激活实例账号，废弃所有旧原生认证与注册尝试。 */
   configure(baseUrl: string, token: string, userName: string, isSuperuser: boolean, avatar: string = ''): void {
-    this.baseUrl = RustCoreBridge.normalizeServerAddress(baseUrl);
+    this.nativePasskeySessionGeneration++;
+    const normalizedBase = RustCoreBridge.normalizeServerAddress(baseUrl);
+    const originChanged = normalizedBase !== this.baseUrl;
+    this.baseUrl = normalizedBase;
     this.transport.setBaseUrl(this.baseUrl);
+    if (originChanged) {
+      this.resetImageConfigState(this.baseUrl);
+      MoviePilotRepository.setAppStorageResourceSearchEnable(true);
+    }
     CloudflareAccessOAuthManager.shared().hydrateOrigin(this.baseUrl).catch(() => {});
     this.token = token;
     this.userName = userName;
@@ -1292,14 +1965,22 @@ export class MoviePilotRepository {
 
   /** 配置当前实例地址与自签名 HTTPS 证书策略。 */
   configureServer(baseUrl: string, allowSelfSigned: boolean = false): void {
-    this.baseUrl = RustCoreBridge.normalizeServerAddress(baseUrl);
+    this.nativePasskeySessionGeneration++;
+    const normalizedBase = RustCoreBridge.normalizeServerAddress(baseUrl);
+    const originChanged = normalizedBase !== this.baseUrl;
+    this.baseUrl = normalizedBase;
     this.transport.setBaseUrl(this.baseUrl);
     this.transport.setAllowSelfSigned(allowSelfSigned);
+    if (originChanged) {
+      this.resetImageConfigState(this.baseUrl);
+      MoviePilotRepository.setAppStorageResourceSearchEnable(true);
+    }
     CloudflareAccessOAuthManager.shared().hydrateOrigin(this.baseUrl).catch(() => {});
   }
 
   /** 更新当前会话访问令牌。 */
   setAuthToken(token: string): void {
+    this.nativePasskeySessionGeneration++;
     this.token = token;
   }
 
@@ -1308,39 +1989,150 @@ export class MoviePilotRepository {
     this.transport.onAuthExpired = cb;
   }
 
+  /** 清除当前身份，并阻止旧系统认证结果重新激活会话。 */
   clearSession(): void {
+    this.nativePasskeySessionGeneration++;
     this.token = '';
     this.userAvatar = '';
     this.cachedMediaServers = [];
     this.cachedSubscriptions = null;
+    this.subscribeAirSchedules?.invalidate();
     this.siteIconCache.clear();
     this.danmakuCommentsCache.clear();
+    this.imageContextReadyOrigin = '';
+    this.imageContextInflight = null;
     this.transport.clearCookies();
+    MoviePilotRepository.setAppStorageResourceSearchEnable(true);
   }
 
-  /** 将 TMDB/豆瓣/Bangumi/媒体服务器/本地相对路径解析为可靠可加载图片 URL（自动走 MoviePilot 图片代理）。 */
+  private normalizeExternalImageUrl(rawUrl: string): string {
+    const tmdbHost = (this.tmdbImageDomain || 'image.tmdb.org').trim() || 'image.tmdb.org';
+    let out = rawUrl
+      .replace('https://image.tmdb.org/t/p/original/', `https://${tmdbHost}/t/p/w780/`)
+      .replace('http://image.tmdb.org/t/p/original/', `https://${tmdbHost}/t/p/w780/`)
+      .replace('https://image.tmdb.org/', `https://${tmdbHost}/`)
+      .replace('http://image.tmdb.org/', `https://${tmdbHost}/`)
+      .replace('/t/p/original/', '/t/p/w780/');
+    if (this.bangumiImageDomain.length > 0 && out.includes('lain.bgm.tv')) {
+      out = out
+        .replace('https://lain.bgm.tv/', `https://${this.bangumiImageDomain}/`)
+        .replace('http://lain.bgm.tv/', `https://${this.bangumiImageDomain}/`);
+    }
+    return out;
+  }
+
+  private static isDoubanImageUrl(url: string): boolean {
+    return url.toLowerCase().includes('doubanio.com');
+  }
+
+  private static isBangumiDefaultImageUrl(url: string): boolean {
+    return url.toLowerCase().includes('lain.bgm.tv');
+  }
+
+  private static isMediaServerOrPlainHttpImage(url: string): boolean {
+    const lower = url.toLowerCase();
+    if (lower.startsWith('http://')) {
+      return !lower.includes('://127.0.0.1') && !lower.includes('://localhost');
+    }
+    return (lower.includes('/items/') && lower.includes('/images/')) || lower.includes('/photo/:/transcode');
+  }
+
+  /**
+   * 将 TMDB/豆瓣/Bangumi/媒体服务器/本地相对路径解析为与 Web 端一致的图片 URL：
+   * - 开启 `GLOBAL_IMAGE_CACHE` 时统一走 `/api/v1/system/cache/image?url=...` 复用后端代理与全局文件缓存；
+   * - 关闭 `GLOBAL_IMAGE_CACHE` 时，豆瓣/媒体服务器/HTTP 走 `/system/img/0`，Bangumi 代理走 `/system/img/1`，其余公网 HTTPS 直连并在失败时由加载器自动回退 `/system/img/1`。
+   */
   resolveImageUrl(rawPath: string, useCookies: boolean = false): string {
-    const clean = rawPath.trim();
+    const clean = (rawPath ?? '').trim();
     if (!clean || clean.toLowerCase() === 'null' || clean.toLowerCase() === 'none') { return ''; }
     if (clean.startsWith('data:image/')) { return clean; }
     if (!this.baseUrl) { return clean; }
-    if (clean.startsWith(this.baseUrl)) { return clean; }
+    if (this.transport.isSameOriginUrl(clean)) { return clean; }
     if (clean.startsWith('/api/')) {
       return `${this.baseUrl}${clean}`;
     }
-    const normalized = clean.replace('image.tmdb.org/t/p/original/', 'image.tmdb.org/t/p/w780/');
-    const cookieQuery = useCookies ? '&use_cookies=true' : '';
+    const tmdbHost = (this.tmdbImageDomain || 'image.tmdb.org').trim() || 'image.tmdb.org';
+    let normalized = clean;
     if (normalized.startsWith('/')) {
-      const tmdbFull = `https://image.tmdb.org/t/p/w500${normalized}`;
-      return `${this.baseUrl}/api/v1/system/img/0?imgurl=${encodeURIComponent(tmdbFull)}&cache=true${cookieQuery}`;
+      normalized = `https://${tmdbHost}/t/p/w500${normalized}`;
+    } else if (normalized.startsWith('http://') || normalized.startsWith('https://')) {
+      normalized = this.normalizeExternalImageUrl(normalized);
+    } else {
+      return `${this.baseUrl}/${normalized}`;
     }
-    if (normalized.startsWith('http://') || normalized.startsWith('https://')) {
-      if (normalized.includes('127.0.0.1') || normalized.includes('localhost')) {
-        return normalized;
+
+    if (normalized.includes('://127.0.0.1') || normalized.includes('://localhost')) {
+      return normalized;
+    }
+    if (useCookies) {
+      const cacheFlag = this.globalImageCache ? 'true' : 'false';
+      return `${this.baseUrl}/api/v1/system/img/1?imgurl=${encodeURIComponent(normalized)}&cache=${cacheFlag}&use_cookies=true`;
+    }
+    if (this.globalImageCache) {
+      return `${this.baseUrl}/api/v1/system/cache/image?url=${encodeURIComponent(normalized)}`;
+    }
+    if (MoviePilotRepository.isDoubanImageUrl(normalized) || MoviePilotRepository.isMediaServerOrPlainHttpImage(normalized)) {
+      return `${this.baseUrl}/api/v1/system/img/0?imgurl=${encodeURIComponent(normalized)}&cache=false`;
+    }
+    if (this.bangumiProxyEnable && this.bangumiImageDomain.length === 0 && MoviePilotRepository.isBangumiDefaultImageUrl(normalized)) {
+      return `${this.baseUrl}/api/v1/system/img/1?imgurl=${encodeURIComponent(normalized)}&cache=false`;
+    }
+    return normalized;
+  }
+
+  /** 在 `ensureImageContextReady` 完成后按最新 `GLOBAL_IMAGE_CACHE` / 域名配置修正待请求图片 URL。 */
+  upgradeImageUrlForCurrentConfig(url: string): string {
+    const clean = (url ?? '').trim();
+    if (!clean || !this.baseUrl || clean.startsWith('data:image/')) { return clean; }
+    if (this.transport.isSameOriginUrl(clean)) {
+      if (this.globalImageCache && clean.includes('/api/v1/system/img/') && !clean.includes('use_cookies=true')) {
+        const qIdx = clean.indexOf('?');
+        if (qIdx > 0) {
+          const pairs = clean.substring(qIdx + 1).split('&');
+          for (let i = 0; i < pairs.length; i++) {
+            if (pairs[i].startsWith('imgurl=')) {
+              try {
+                const rawTarget = decodeURIComponent(pairs[i].substring('imgurl='.length));
+                if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) {
+                  return `${this.baseUrl}/api/v1/system/cache/image?url=${encodeURIComponent(this.normalizeExternalImageUrl(rawTarget))}`;
+                }
+              } catch {
+                return clean;
+              }
+            }
+          }
+        }
       }
-      return `${this.baseUrl}/api/v1/system/img/0?imgurl=${encodeURIComponent(normalized)}&cache=true${cookieQuery}`;
+      return clean;
     }
-    return `${this.baseUrl}/${normalized}`;
+    if (clean.startsWith('http://') || clean.startsWith('https://')) {
+      return this.resolveImageUrl(clean, false);
+    }
+    return clean;
+  }
+
+  /** 当客户端直连外部图片失败（如无本地代理环境）时，回退至后端带代理图片接口 `/api/v1/system/img/1`。 */
+  buildBackendProxyFallbackUrl(directUrl: string): string {
+    const clean = (directUrl ?? '').trim();
+    if (!clean || !this.baseUrl || this.transport.isSameOriginUrl(clean)) { return ''; }
+    if (!clean.startsWith('http://') && !clean.startsWith('https://')) { return ''; }
+    const cacheFlag = this.globalImageCache ? 'true' : 'false';
+    return `${this.baseUrl}/api/v1/system/img/1?imgurl=${encodeURIComponent(clean)}&cache=${cacheFlag}`;
+  }
+
+  /** 为锁屏播控中心生成始终同源的图片代理/缓存地址。 */
+  private resolveSameOriginArtworkUrl(rawPath: string): string {
+    const resolved = this.resolveImageUrl(rawPath, false);
+    if (!resolved || !this.baseUrl) { return ''; }
+    if (this.transport.isSameOriginUrl(resolved)) { return resolved; }
+    if (resolved.startsWith('http://') || resolved.startsWith('https://')) {
+      if (this.globalImageCache) {
+        return `${this.baseUrl}/api/v1/system/cache/image?url=${encodeURIComponent(resolved)}`;
+      }
+      const routeSeg = MoviePilotRepository.isDoubanImageUrl(resolved) ? '0' : '1';
+      return `${this.baseUrl}/api/v1/system/img/${routeSeg}?imgurl=${encodeURIComponent(resolved)}&cache=false`;
+    }
+    return '';
   }
 
   /** 解析插件图标 URL：兼容绝对地址、`data:image/` 与官方插件仓库相对文件名。 */
@@ -1381,6 +2173,7 @@ export class MoviePilotRepository {
     return RustCoreBridge.buildV3EndpointUrl(this.baseUrl, segments, query, trailingSlash);
   }
 
+  /** 使用当前实例的鉴权边界执行带查询参数的 GET 请求。 */
   async get(
     segments: string[],
     query: Record<string, string> = {},
@@ -1426,6 +2219,7 @@ export class MoviePilotRepository {
     return this.transport.execute(url, 'POST', this.token, payload, 'application/json', extraHeaders);
   }
 
+  /** 将查询参数与 JSON 请求体分别编码，保留存储操作的原始文件定位信息。 */
   async postJsonQuery(segments: string[], query: Record<string, string>, payload: string, trailingSlash: boolean = false): Promise<NativeHttpResponse> {
     const url = this.buildEndpointUrlSafe(segments, query, trailingSlash);
     return this.transport.execute(url, 'POST', this.token, payload, 'application/json');
@@ -1504,6 +2298,412 @@ export class MoviePilotRepository {
     };
   }
 
+  /** 探测当前实例是否已启用系统通行密钥（`GET /api/v1/auth/providers`）。 */
+  async probePasskeyEnabled(serverUrl: string): Promise<boolean> {
+    try {
+      const cleanUrl = RustCoreBridge.normalizeServerAddress(serverUrl);
+      this.transport.setBaseUrl(cleanUrl);
+      await CloudflareAccessOAuthManager.shared().hydrateOrigin(cleanUrl);
+      await CloudflareAccessOAuthManager.shared().refreshIfNeeded(cleanUrl, this.transport.isAllowSelfSigned());
+      const url = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['auth', 'providers']);
+      const resp = await this.transport.execute(url, 'GET', '');
+      if (resp.status !== 200 || !resp.body) {
+        return false;
+      }
+      return RustCoreBridge.parsePasskeyProviderEnabled(resp.body);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 探测当前实例固定 RP 的 HarmonyOS 原生能力，旧后端和无效响应只隐藏入口。 */
+  async probeNativePasskeyEnabled(serverUrl: string): Promise<boolean> {
+    try {
+      const cleanUrl = RustCoreBridge.normalizeServerAddress(serverUrl);
+      await CloudflareAccessOAuthManager.shared().hydrateOrigin(cleanUrl);
+      await CloudflareAccessOAuthManager.shared().refreshIfNeeded(cleanUrl, this.transport.isAllowSelfSigned());
+      const query: Record<string, string> = {};
+      query['platform'] = 'harmony';
+      query['instance_url'] = cleanUrl;
+      const url = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['mfa', 'passkey', 'native', 'status'], query);
+      const response = await this.transport.execute(url, 'GET', '');
+      const root = asRec(parseJsonSafe(response.body));
+      const data = asRec(root?.['data']);
+      return response.status === 200 && boolVal(root, 'success') && boolVal(data, 'available') && boolVal(data, 'enabled');
+    } catch {
+      return false;
+    }
+  }
+
+  /** 通过系统 FIDO2 断言完成固定 RP 登录，系统只接收公开选项，令牌始终送回发起实例。 */
+  async loginWithNativePasskey(
+    serverUrl: string,
+    username: string,
+    authenticate: (optionsJson: string) => Promise<string>,
+    isCurrentAttempt: () => boolean
+  ): Promise<MpLoginResult> {
+    const cleanUrl = RustCoreBridge.normalizeServerAddress(serverUrl);
+    const generation = this.nativePasskeySessionGeneration;
+    // 同实例换账号、退出或外部切换会话，也必须作废系统面板中的旧挑战。
+    const isActive: () => boolean = (): boolean =>
+      generation === this.nativePasskeySessionGeneration && isCurrentAttempt();
+    const failure: MpLoginResult = {
+      success: false, requiresOtp: false, token: '', userName: username,
+      isSuperuser: false, avatar: '', message: '未能完成通行密钥验证，请重新尝试。'
+    };
+    const canceled: MpLoginResult = {
+      success: false, requiresOtp: false, canceled: true, token: '', userName: username,
+      isSuperuser: false, avatar: '', message: ''
+    };
+    await CloudflareAccessOAuthManager.shared().hydrateOrigin(cleanUrl);
+    await CloudflareAccessOAuthManager.shared().refreshIfNeeded(cleanUrl, this.transport.isAllowSelfSigned());
+    if (!isActive()) { return canceled; }
+    const startUrl = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['mfa', 'passkey', 'native', 'authenticate', 'start']);
+    const startResponse = await this.transport.execute(startUrl, 'POST', '', JSON.stringify({
+      username: username.trim(), platform: 'harmony', instance_url: cleanUrl
+    }), 'application/json');
+    if (!isActive()) { return canceled; }
+    if (RustCoreBridge.detectCloudflareAccessChallenge(
+      startResponse.status, startResponse.headers ?? {}, startResponse.body, startUrl
+    ).isChallenge) {
+      failure.message = '检测到 Cloudflare Access 网关拦截，请先完成 Cloudflare Access 认证。';
+      return failure;
+    }
+    const root = asRec(parseJsonSafe(startResponse.body));
+    const data = asRec(root?.['data']);
+    const options = asRec(data?.['options']);
+    const transactionToken = strVal(data, 'transaction_token');
+    if (startResponse.status !== 200 || !boolVal(root, 'success') || !options || !transactionToken
+      || strVal(options, 'rpId') !== 'movie-pilot.org') { return failure; }
+    const nativeRequest = await NativePasskeyProtocol.parse(startResponse.body, cleanUrl);
+    if (!isActive()) { return canceled; }
+    let credentialJson = '';
+    try {
+      credentialJson = await authenticate(nativeRequest.optionsJson);
+    } catch (error) {
+      if ((error as Error).message === 'canceled' || !isActive()) { return canceled; }
+      failure.message = NativePasskeyAuthenticator.errorMessage((error as Error).message);
+      return failure;
+    }
+    if (!isActive()) { return canceled; }
+    if (credentialJson.length > 65536) { return failure; }
+    const credential = asRec(parseJsonSafe(credentialJson));
+    if (!credential) { return failure; }
+    const finishUrl = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['mfa', 'passkey', 'native', 'authenticate', 'finish']);
+    const finishResponse = await this.transport.execute(finishUrl, 'POST', '', JSON.stringify({
+      credential: credential, transaction_token: transactionToken
+    }), 'application/json');
+    if (!isActive()) { return canceled; }
+    const tokenData = unwrapObject(parseJsonSafe(finishResponse.body));
+    const token = strVal(tokenData, 'access_token');
+    if (finishResponse.status !== 200 || !token) { return failure; }
+    const meUrl = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['user', 'current']);
+    const meResponse = await this.transport.execute(meUrl, 'GET', token);
+    if (!isActive()) { return canceled; }
+    const me = unwrapObject(parseJsonSafe(meResponse.body));
+    if (meResponse.status !== 200 || !me || me['is_active'] !== true
+      || numVal(me, 'id') <= 0 || strVal(me, 'name').trim().length === 0) { return failure; }
+    const name = strVal(me, 'name');
+    const superuser = boolVal(me, 'is_superuser');
+    const avatar = strVal(me, 'avatar');
+    this.configure(cleanUrl, token, name, superuser, avatar);
+    this.userLevel = numVal(me, 'level', MoviePilotRepository.parseJwtLevel(token) ?? 1);
+    return {
+      success: true, requiresOtp: false, token: token, userName: name,
+      isSuperuser: superuser, avatar: avatar, userLevel: this.userLevel, message: ''
+    };
+  }
+
+  /** 给管理弹窗绑定一次会话代次；该值不包含账号、令牌或认证资料。 */
+  nativePasskeySession(): number {
+    return this.token ? this.nativePasskeySessionGeneration : -1;
+  }
+
+  /** 查询当前实例和连接地址是否具备原生注册条件，并返回不可用原因。 */
+  async nativePasskeyRegistrationStatus(expectedGeneration: number): Promise<NativePasskeyAvailability> {
+    const generation = expectedGeneration;
+    this.checkNativePasskeySession(generation);
+    const query: Record<string, string> = {};
+    query['platform'] = 'harmony';
+    query['instance_url'] = this.baseUrl;
+    const response = await this.get(['mfa', 'passkey', 'native', 'status'], query);
+    if (generation !== this.nativePasskeySessionGeneration || !this.token) {
+      return { available: false, reason: 'unknown' };
+    }
+    if (response.status === 404) {
+      return { available: false, reason: 'backend_outdated' };
+    }
+    const root = asRec(parseJsonSafe(response.body));
+    const data = asRec(root?.['data']);
+    if (response.status === 200 && boolVal(root, 'success') && boolVal(data, 'available')) {
+      return { available: true, reason: null };
+    }
+    const reason = strVal(data, 'reason');
+    return { available: false, reason: reason ? reason : 'unknown' };
+  }
+
+  /** 管理员明确确认后启用当前地址，配置请求与响应均受原会话代次约束。 */
+  async confirmNativePasskeyInstance(expectedGeneration: number): Promise<void> {
+    this.checkNativePasskeySession(expectedGeneration);
+    if (!this.isSuperuser) { throw new Error('forbidden'); }
+    const response = await this.postJson(['mfa', 'passkey', 'native', 'instance'], JSON.stringify({
+      platform: 'harmony', instance_url: this.baseUrl
+    }));
+    this.checkNativePasskeySession(expectedGeneration);
+    this.checkedNativePasskeyResponse(response);
+  }
+
+  /** 注册允许以 available 为准，实例尚未添加第一把密钥时不能被登录 enabled 状态阻止。 */
+  async nativePasskeyRegistrationAvailable(expectedGeneration: number): Promise<boolean> {
+    return (await this.nativePasskeyRegistrationStatus(expectedGeneration)).available;
+  }
+
+  /** 读取当前账号的全部通行密钥，网页旧凭据继续保留明确的类别标记。 */
+  async fetchPasskeys(expectedGeneration: number): Promise<NativePasskeyInfo[]> {
+    const generation = expectedGeneration;
+    this.checkNativePasskeySession(generation);
+    const response = await this.get(['mfa', 'passkey', 'list']);
+    this.checkNativePasskeySession(generation);
+    const root = this.checkedNativePasskeyResponse(response);
+    const rows = root['data'] as Object[];
+    if (!Array.isArray(rows)) { throw new Error('invalid'); }
+    return rows.map((value: Object): NativePasskeyInfo => {
+      const item = asRec(value);
+      return { id: numVal(item, 'id'), name: strVal(item, 'name', '通行密钥'), native: strVal(item, 'client') === 'native' };
+    });
+  }
+
+  /** 用户明确发起注册；系统返回前后均检查原会话与弹窗生命周期，不能提交迟到结果。 */
+  async registerNativePasskey(
+    name: string,
+    authenticate: (optionsJson: string) => Promise<string>,
+    isCurrentAttempt: () => boolean,
+    expectedGeneration: number
+  ): Promise<void> {
+    const generation = expectedGeneration;
+    const origin = this.baseUrl;
+    this.checkNativePasskeySession(generation);
+    if (!isCurrentAttempt()) { throw new Error('canceled'); }
+    const start = await this.postJson(['mfa', 'passkey', 'native', 'register', 'start'], JSON.stringify({
+      platform: 'harmony', instance_url: origin, name: name.trim().slice(0, 100)
+    }));
+    this.checkNativePasskeySession(generation);
+    if (!isCurrentAttempt() || start.status !== 200) { throw new Error('canceled'); }
+    const request = await NativePasskeyProtocol.parse(start.body, origin, true);
+    this.checkNativePasskeySession(generation);
+    if (!isCurrentAttempt()) { throw new Error('canceled'); }
+    const credentialJson = await authenticate(request.optionsJson);
+    this.checkNativePasskeySession(generation);
+    if (!isCurrentAttempt()) { throw new Error('canceled'); }
+    if (credentialJson.length > 65536) { throw new Error('invalid'); }
+    const credential = asRec(parseJsonSafe(credentialJson));
+    if (!credential) { throw new Error('invalid'); }
+    const finish = await this.postJson(['mfa', 'passkey', 'native', 'register', 'finish'], JSON.stringify({
+      credential: credential, transaction_token: request.transactionToken
+    }));
+    this.checkNativePasskeySession(generation);
+    this.checkedNativePasskeyResponse(finish);
+  }
+
+  /** 使用服务端既有密码确认机制删除当前用户的一条密钥记录。 */
+  async deletePasskey(id: number, password: string, expectedGeneration: number): Promise<void> {
+    const generation = expectedGeneration;
+    this.checkNativePasskeySession(generation);
+    const response = await this.postJson(['mfa', 'passkey', 'delete'], JSON.stringify({ passkey_id: id, password: password }));
+    this.checkNativePasskeySession(generation);
+    this.checkedNativePasskeyResponse(response);
+  }
+
+  /** 同实例重新登录也递增代次，不能把旧系统注册结果写入新的会话。 */
+  private checkNativePasskeySession(generation: number): void {
+    if (!this.token || generation !== this.nativePasskeySessionGeneration) { throw new Error('session_changed'); }
+  }
+
+  /** HTTP 与业务包装均须成功，不将 HTTP 200 的失败结果显示为操作完成。 */
+  private checkedNativePasskeyResponse(response: NativeHttpResponse): Record<string, Object> {
+    const root = asRec(parseJsonSafe(response.body));
+    if (response.status !== 200 || !root || !boolVal(root, 'success')) { throw new Error('failed'); }
+    return root;
+  }
+
+  /** 使用应用内认证页完成通行密钥登录；外部兼容模式须由用户明确选择。 */
+  async loginWithPasskey(
+    serverUrl: string,
+    username: string,
+    launchBrowser: (authorizeUrl: string) => void,
+    externalBrowser: boolean = false,
+    isCurrentAttempt: () => boolean = () => true
+  ): Promise<MpLoginResult> {
+    let cleanUrl = '';
+    try {
+      cleanUrl = RustCoreBridge.normalizeServerAddress(serverUrl);
+    } catch {
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: '服务地址格式无效，请检查后重试。'
+      };
+    }
+    if (!RustCoreBridge.isPasskeySecureOrigin(cleanUrl)) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: '当前连接或系统不支持通行密钥，请使用 HTTPS 地址和支持的系统。'
+      };
+    }
+    this.baseUrl = cleanUrl;
+    this.transport.setBaseUrl(cleanUrl);
+    await CloudflareAccessOAuthManager.shared().hydrateOrigin(cleanUrl);
+    await CloudflareAccessOAuthManager.shared().refreshIfNeeded(cleanUrl, this.transport.isAllowSelfSigned());
+
+    const markerUrl = `${cleanUrl}/native-passkey.json`;
+    const markerResp = await this.transport.execute(markerUrl, 'GET', '');
+    if (RustCoreBridge.detectCloudflareAccessChallenge(
+      markerResp.status, markerResp.headers ?? {}, markerResp.body, markerUrl
+    ).isChallenge) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: '检测到 Cloudflare Access 网关拦截，请先完成 Cloudflare Access 认证。'
+      };
+    }
+    if (markerResp.status !== 200 || !RustCoreBridge.supportsPasskeyFrontendMarker(markerResp.body)) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: '请更新实例的前端资源后，再使用 App 通行密钥登录。'
+      };
+    }
+
+    let stateHex = '';
+    try {
+      stateHex = PasskeyAuthManager.shared().generateStateHex32();
+    } catch {
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: '未能完成通行密钥验证，请重新尝试。'
+      };
+    }
+
+    const trimmedUser = (username ?? '').trim();
+    const startPayload: Record<string, string> = {};
+    if (trimmedUser.length > 0) {
+      startPayload['username'] = trimmedUser;
+    }
+    const startUrl = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['mfa', 'passkey', 'authenticate', 'start']);
+    const startResp = await this.transport.execute(
+      startUrl,
+      'POST',
+      '',
+      JSON.stringify(startPayload),
+      'application/json'
+    );
+    if (RustCoreBridge.detectCloudflareAccessChallenge(
+      startResp.status, startResp.headers ?? {}, startResp.body, startUrl
+    ).isChallenge) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: '检测到 Cloudflare Access 网关拦截，请先完成 Cloudflare Access 认证。'
+      };
+    }
+    if (startResp.status < 200 || startResp.status >= 300) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: '未能完成通行密钥验证，请重新尝试。'
+      };
+    }
+
+    let finishBodyJson = '';
+    try {
+      const prepared = RustCoreBridge.preparePasskeyRequest(startResp.body, cleanUrl, stateHex);
+      const callbackUrl = await PasskeyAuthManager.shared().waitForCallback(
+        prepared.authorizationUrl,
+        prepared.timeoutSecs,
+        launchBrowser,
+        externalBrowser
+      );
+      const verified = RustCoreBridge.verifyPasskeyCallback(
+        callbackUrl,
+        cleanUrl,
+        prepared.state,
+        prepared.challenge,
+        prepared.transactionToken
+      );
+      if (!verified.ok || !verified.finishBodyJson) {
+        if (verified.errorCode === 'canceled') {
+          return {
+            success: false, requiresOtp: false, canceled: true, token: '', userName: username,
+            isSuperuser: false, avatar: '', message: ''
+          };
+        }
+        return {
+          success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+          message: verified.errorMessageZh || '未能完成通行密钥验证，请重新尝试。'
+        };
+      }
+      finishBodyJson = verified.finishBodyJson;
+    } catch (e) {
+      const code = ((e as Error).message ?? '').trim();
+      if (code === 'canceled') {
+        return {
+          success: false, requiresOtp: false, canceled: true, token: '', userName: username,
+          isSuperuser: false, avatar: '', message: ''
+        };
+      }
+      const msg = code === 'expired'
+        ? '通行密钥验证已过期，请重新尝试。'
+        : (code === 'unsupported'
+          ? '当前连接或系统不支持通行密钥，请使用 HTTPS 地址和支持的系统。'
+          : (code === 'invalid'
+            ? '通行密钥验证结果无效，请重新尝试。'
+            : '未能完成通行密钥验证，请重新尝试。'));
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: msg
+      };
+    }
+
+    const finishUrl = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['mfa', 'passkey', 'authenticate', 'finish']);
+    const finishResp = await this.transport.execute(
+      finishUrl,
+      'POST',
+      '',
+      finishBodyJson,
+      'application/json'
+    );
+    if (finishResp.status < 200 || finishResp.status >= 300) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: username, isSuperuser: false, avatar: '',
+        message: '未能完成通行密钥验证，请重新尝试。'
+      };
+    }
+    const parsedFinish = parseJsonSafe(finishResp.body);
+    const rec = unwrapObject(parsedFinish) ?? asRec(parsedFinish);
+    const token = strVal(rec, 'access_token');
+    const name = strVal(rec, 'user_name', trimmedUser);
+    const su = boolVal(rec, 'super_user', true);
+    const avatar = strVal(rec, 'avatar');
+    const rawLevel = rec && rec['level'] !== undefined && rec['level'] !== null ? Number(rec['level']) : NaN;
+    const jwtLevel = MoviePilotRepository.parseJwtLevel(token);
+    const level = Number.isFinite(rawLevel) && rawLevel >= 0 ? Math.trunc(rawLevel) : (jwtLevel ?? 1);
+    if (token.length === 0) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: name, isSuperuser: su, avatar: '', userLevel: 1,
+        message: '未能完成通行密钥验证，请重新尝试。'
+      };
+    }
+    // 页面离开或实例切换后，迟到的完成响应不能重新配置共享仓库。
+    if (!isCurrentAttempt()) {
+      return {
+        success: false, requiresOtp: false, canceled: true,
+        token: '', userName: username, isSuperuser: false, avatar: '', message: ''
+      };
+    }
+    this.configure(cleanUrl, token, name, su, avatar);
+    this.userLevel = level;
+    await this.hydrateSession();
+    return {
+      success: true, requiresOtp: false, token: token, userName: this.userName,
+      isSuperuser: this.isSuperuser, avatar: this.userAvatar, userLevel: this.userLevel, message: ''
+    };
+  }
+
   async hydrateSession(): Promise<void> {
     try {
       const uResp = await this.get(['user', 'current']);
@@ -1532,12 +2732,20 @@ export class MoviePilotRepository {
       // ignore
     }
     try {
-      await this.get(['media', 'source']);
+      await Promise.all([
+        this.get(['media', 'source']).then(() => {}).catch(() => {}),
+        this.refreshGlobalImageSettings(),
+        this.fetchGlobalAgentPolicy().then(() => {}).catch(() => {})
+      ]);
+      if (this.baseUrl.length > 0) {
+        this.imageContextReadyOrigin = this.baseUrl;
+      }
     } catch {
       // ignore
     }
   }
 
+  /** 统一解析卡片展示字段；缺失的用户状态保持 undefined，不从播放百分比推算。 */
   private parseMediaItem(raw: Object, fallbackSource: string = 'themoviedb'): MpMediaItem | null {
     const r = asRec(raw);
     if (!r) { return null; }
@@ -1643,6 +2851,11 @@ export class MoviePilotRepository {
       logoUrl: this.resolveImageUrl(rawLogo, useCookies),
       source: resolvedSource,
       inLibrary: boolVal(r, 'in_library', false) || isMediaServerSrc,
+      serverItemType: strVal(r, 'item_type') || strVal(r, 'type'),
+      played: typeof r['played'] === 'boolean' ? r['played'] as boolean : undefined,
+      unplayedCount: typeof r['unplayed_count'] === 'number' &&
+        Number.isInteger(r['unplayed_count'] as number) && (r['unplayed_count'] as number) >= 0 ?
+        r['unplayed_count'] as number : undefined,
       subtitle: subText,
       percent: Math.round(rawPercent),
       serverName: strVal(r, 'server'),
@@ -1737,6 +2950,7 @@ export class MoviePilotRepository {
     return out;
   }
 
+  /** 拉取继续观看条目，通过统一映射保留媒体服务器图片鉴权需求。 */
   async fetchContinueWatching(): Promise<MpMediaItem[]> {
     const servers = await this.fetchMediaServerClients();
     const out: MpMediaItem[] = [];
@@ -2233,6 +3447,217 @@ export class MoviePilotRepository {
     return { item: mergedItem, cast: cast, seasons: seasons };
   }
 
+  private normalizeRatingSourceKey(raw: string): string {
+    const clean = (raw ?? '').trim().toLowerCase();
+    if (clean === 'imdb') { return 'imdb'; }
+    if (clean === 'themoviedb' || clean === 'tmdb') { return 'tmdb'; }
+    if (clean === 'rottentomatoes' || clean === 'rotten_tomatoes' || clean === 'rt' || clean === 'critic') {
+      return 'rottentomatoes';
+    }
+    if (clean === 'douban' || clean === 'douban_movie') { return 'douban'; }
+    if (clean === 'bangumi' || clean === 'bgm') { return 'bangumi'; }
+    if (clean === 'anilist') { return 'anilist'; }
+    if (clean === 'community') { return 'community'; }
+    return '';
+  }
+
+  private orderRatingBadges(scores: Map<string, string>): MpMediaRatingBadge[] {
+    const order: string[] = ['imdb', 'tmdb', 'rottentomatoes', 'douban', 'bangumi', 'anilist'];
+    const out: MpMediaRatingBadge[] = [];
+    for (let i = 0; i < order.length; i++) {
+      const k = order[i];
+      const v = scores.get(k);
+      if (v && v.length > 0) {
+        out.push({ source: k, label: v });
+      }
+    }
+    const hasNamedTenScale = out.some((b: MpMediaRatingBadge) => b.source !== 'rottentomatoes');
+    if (!hasNamedTenScale) {
+      const comm = scores.get('community');
+      if (comm && comm.length > 0) {
+        out.unshift({ source: 'community', label: comm });
+      }
+    }
+    return out;
+  }
+
+  /** 基于手头已有的媒体或媒体库评分构造零延迟初始多元评分列表。 */
+  seedRatingsForItem(
+    item: MpMediaItem,
+    criticRating: number = 0,
+    serverRatings: MpMediaRatingBadge[] = []
+  ): MpMediaRatingBadge[] {
+    const scores: Map<string, string> = new Map<string, string>();
+    for (let i = 0; i < serverRatings.length; i++) {
+      const norm = this.normalizeRatingSourceKey(serverRatings[i].source);
+      if (norm.length > 0 && serverRatings[i].label.length > 0 && !scores.has(norm)) {
+        scores.set(norm, serverRatings[i].label);
+      }
+    }
+    if (!scores.has('rottentomatoes') && Number.isFinite(criticRating) && criticRating > 0) {
+      scores.set('rottentomatoes', `${Math.max(1, Math.min(100, Math.round(criticRating)))}%`);
+    }
+    if (Number.isFinite(item.vote) && item.vote > 0) {
+      const norm = this.normalizeRatingSourceKey(item.source) || 'community';
+      if (!scores.has(norm)) {
+        scores.set(norm, Math.min(10, item.vote).toFixed(1));
+      }
+    }
+    return this.orderRatingBadges(scores);
+  }
+
+  private async recognizeRatingBySource(
+    title: string,
+    year: string,
+    expectedType: string,
+    mediaSource: string
+  ): Promise<string> {
+    const cleanTitle = title.trim();
+    if (!cleanTitle) { return ''; }
+    const queryTitle = year.trim().length >= 4 ? `${cleanTitle} ${year.trim().substring(0, 4)}` : cleanTitle;
+    const q: Record<string, string> = {
+      'title': queryTitle,
+      'media_source': mediaSource
+    };
+    const resp = await this.get(['media', 'recognize'], q);
+    if (resp.status !== 200) { return ''; }
+    const env = unwrapObject(parseJsonSafe(resp.body));
+    const media = env ? asRec(env['media_info']) : null;
+    if (!media) { return ''; }
+    const vote = numVal(media, 'vote_average', 0);
+    if (vote <= 0) { return ''; }
+    const rawType = strVal(media, 'type');
+    if (rawType.length > 0 && normalizeMediaTypeForV3(rawType) !== expectedType) {
+      return '';
+    }
+    if (year.trim().length >= 4) {
+      const reqY = Number(year.trim().substring(0, 4));
+      const gotYearStr = strVal(media, 'year');
+      const gotY = gotYearStr.length >= 4 ? Number(gotYearStr.substring(0, 4)) : NaN;
+      if (Number.isFinite(reqY) && Number.isFinite(gotY) && Math.abs(reqY - gotY) > 1) {
+        return '';
+      }
+    }
+    return Math.min(10, vote).toFixed(1);
+  }
+
+  /**
+   * 异步并发聚合免配置多元评分（IMDb / TMDB / 烂番茄影评新鲜度 / 豆瓣 / Bangumi），带实例隔离内存缓存。
+   */
+  async fetchMultiSourceRatings(
+    item: MpMediaItem,
+    criticRating: number = 0,
+    serverRatings: MpMediaRatingBadge[] = [],
+    serverItemId: string = '',
+    serverName: string = ''
+  ): Promise<MpMediaRatingBadge[]> {
+    const typeName = normalizeMediaTypeForV3(item.type);
+    const idKey = item.tmdbId.trim().length > 0
+      ? `tmdb:${item.tmdbId.trim()}`
+      : ((item.imdbId && item.imdbId.trim().length > 0)
+        ? `imdb:${item.imdbId.trim()}`
+        : (item.doubanId.trim().length > 0 ? `douban:${item.doubanId.trim()}` : `${item.source}:${item.id}`));
+    const cacheKey = `${this.baseUrl}|${typeName}|${idKey}`;
+    const cached = this.multiRatingsCache.get(cacheKey);
+    if (cached && cached.length > 0) {
+      return cached;
+    }
+
+    const scores: Map<string, string> = new Map<string, string>();
+    const seeded = this.seedRatingsForItem(item, criticRating, serverRatings);
+    for (let i = 0; i < seeded.length; i++) {
+      scores.set(seeded[i].source, seeded[i].label);
+    }
+
+    let tmdbId = stripKnownMediaPrefix(item.tmdbId);
+    if (!tmdbId && normalizeMediaSourceCode(item.source) === 'themoviedb') {
+      tmdbId = stripKnownMediaPrefix(item.mediaId || item.id);
+    }
+    let imdbId = stripKnownMediaPrefix(item.imdbId ?? '');
+    let doubanId = stripKnownMediaPrefix(item.doubanId);
+    if (!doubanId && normalizeMediaSourceCode(item.source) === 'douban') {
+      doubanId = stripKnownMediaPrefix(item.mediaId || item.id);
+    }
+    const isBangumiSrc = normalizeMediaSourceCode(item.source) === 'bangumi';
+    const bangumiId = isBangumiSrc ? stripKnownMediaPrefix(item.mediaId || item.id) : '';
+    let title = item.title.trim();
+    let year = item.year.trim();
+
+    if (tmdbId.length > 0 && (!scores.has('tmdb') || imdbId.length === 0)) {
+      try {
+        const q: Record<string, string> = { 'media_source': 'themoviedb', 'type_name': typeName };
+        const resp = await this.get(['media', tmdbId], q);
+        if (resp.status === 200) {
+          const r = unwrapObject(parseJsonSafe(resp.body));
+          if (r) {
+            const v = numVal(r, 'vote_average', 0);
+            if (v > 0 && !scores.has('tmdb')) {
+              scores.set('tmdb', Math.min(10, v).toFixed(1));
+            }
+            if (!imdbId) { imdbId = stripKnownMediaPrefix(strVal(r, 'imdb_id')); }
+            if (!doubanId) { doubanId = stripKnownMediaPrefix(strVal(r, 'douban_id')); }
+            if (!title) { title = strVal(r, 'title'); }
+            if (!year) { year = strVal(r, 'year'); }
+          }
+        }
+      } catch {
+        // ignore tmdb enrichment failure
+      }
+    }
+
+    const fetchById = async (src: string, rawId: string): Promise<string> => {
+      if (!rawId || rawId === '0') { return ''; }
+      try {
+        const q: Record<string, string> = { 'media_source': src, 'type_name': typeName };
+        const resp = await this.get(['media', rawId], q);
+        if (resp.status !== 200) { return ''; }
+        const r = unwrapObject(parseJsonSafe(resp.body));
+        const v = r ? numVal(r, 'vote_average', 0) : 0;
+        return v > 0 ? Math.min(10, v).toFixed(1) : '';
+      } catch {
+        return '';
+      }
+    };
+
+    const tasks = await Promise.all([
+      (!scores.has('imdb') && imdbId.toLowerCase().startsWith('tt'))
+        ? fetchById('imdb', imdbId)
+        : Promise.resolve(''),
+      !scores.has('douban')
+        ? (doubanId.length > 0 ? fetchById('douban', doubanId) : this.recognizeRatingBySource(title, year, typeName, 'douban'))
+        : Promise.resolve(''),
+      (!scores.has('bangumi') && bangumiId.length > 0)
+        ? fetchById('bangumi', bangumiId)
+        : Promise.resolve(''),
+      (!scores.has('rottentomatoes') && serverItemId.trim().length > 0)
+        ? this.fetchMediaServerDetail(serverItemId.trim(), serverName)
+        : Promise.resolve(null as MpMediaServerDetail | null)
+    ]);
+
+    if (tasks[0].length > 0 && !scores.has('imdb')) { scores.set('imdb', tasks[0]); }
+    if (tasks[1].length > 0 && !scores.has('douban')) { scores.set('douban', tasks[1]); }
+    if (tasks[2].length > 0 && !scores.has('bangumi')) { scores.set('bangumi', tasks[2]); }
+    const srvDetail = tasks[3];
+    if (srvDetail) {
+      const srvRatings = srvDetail.ratings ?? [];
+      for (let i = 0; i < srvRatings.length; i++) {
+        const norm = this.normalizeRatingSourceKey(srvRatings[i].source);
+        if (norm.length > 0 && srvRatings[i].label.length > 0 && !scores.has(norm)) {
+          scores.set(norm, srvRatings[i].label);
+        }
+      }
+      if (!scores.has('rottentomatoes') && srvDetail.criticRating && srvDetail.criticRating > 0) {
+        scores.set('rottentomatoes', `${Math.max(1, Math.min(100, Math.round(srvDetail.criticRating)))}%`);
+      }
+    }
+
+    const ordered = this.orderRatingBadges(scores);
+    if (ordered.length > 0) {
+      this.multiRatingsCache.set(cacheKey, ordered);
+    }
+    return ordered;
+  }
+
   /**
    * 批量查询本地入库与分季订阅状态（`POST /api/v1/media/status`）。
    */
@@ -2316,8 +3741,11 @@ export class MoviePilotRepository {
   /**
    * 新增订阅并返回结构化状态消息（严格遵循 V3 `media_source` + `media_id` + `season` 契约并校验 `parsed.success === true`）。
    */
-  async addSubscribeWithMessage(item: MpMediaItem, season?: number): Promise<MpSubscribeMutationResult> {
+  async addSubscribeWithMessage(item: MpMediaItem, season?: number, options?: MpSubscribeCreateOptions): Promise<MpSubscribeMutationResult> {
     const resolved = this.resolveCanonicalMediaIdentity(item);
+    if (options && (!resolved.mediaSource || !resolved.rawMediaId)) {
+      return { ok: false, message: '缺少可用媒体标识，暂不能添加订阅', id: 0 };
+    }
     const mtype = normalizeMediaTypeForV3(item.type, season !== undefined && season > 0);
     const payload: Record<string, Object> = {};
     payload['name'] = item.title.trim();
@@ -2329,6 +3757,14 @@ export class MoviePilotRepository {
     }
     if (mtype === '电视剧') {
       payload['season'] = (season !== undefined && season >= 0) ? Math.round(season) : 1;
+    }
+    if (options) {
+      payload['best_version'] = options.bestVersion ? 1 : 0;
+      payload['best_version_full'] = options.bestVersion && options.bestVersionFull && mtype === '电视剧' ? 1 : 0;
+      if (options.quality.trim().length > 0) { payload['quality'] = MoviePilotRepository.normalizeSubscribeFilterOption('quality', options.quality); }
+      if (options.resolution.trim().length > 0) { payload['resolution'] = MoviePilotRepository.normalizeSubscribeFilterOption('resolution', options.resolution); }
+      if (options.effect.trim().length > 0) { payload['effect'] = MoviePilotRepository.normalizeSubscribeFilterOption('effect', options.effect); }
+      if (options.keyword.trim().length > 0) { payload['keyword'] = options.keyword.trim(); }
     }
     const resp = await this.postJson(['subscribe'], JSON.stringify(payload), true);
     const parsed = asRec(parseJsonSafe(resp.body));
@@ -2344,6 +3780,21 @@ export class MoviePilotRepository {
       message: msg.length > 0 ? msg : (ok ? '已添加至 MoviePilot 订阅队列' : '订阅添加失败，请检查媒体标识或服务端状态'),
       id: subId
     };
+  }
+
+  /** 从当前媒体库缺失清单判断指定作品或季是否完整，查询失败返回未知。 */
+  async fetchMediaLibraryComplete(item: MpMediaItem, season?: number): Promise<boolean | undefined> {
+    const resolved = this.resolveCanonicalMediaIdentity(item);
+    if (!resolved.mediaSource || !resolved.rawMediaId) { return undefined; }
+    const payload: Record<string, Object> = {
+      'title': item.title, 'year': item.year,
+      'type': season !== undefined ? '电视剧' : '电影',
+      'media_source': resolved.mediaSource, 'media_id': resolved.rawMediaId
+    };
+    if (season !== undefined) { payload['season'] = season; }
+    const resp = await this.postJson(['mediaserver', 'notexists'], JSON.stringify(payload));
+    if (resp.status < 200 || resp.status >= 300) { return undefined; }
+    return mediaSubscriptionIsComplete(parseJsonSafe(resp.body), season);
   }
 
   /** 新增订阅（布尔简写封装）。 */
@@ -2377,7 +3828,11 @@ export class MoviePilotRepository {
     return ok;
   }
 
-  async fetchDashboardStats(): Promise<MpDashboardStats> {
+  /** 拉取仪表盘汇总统计；当资源搜索策略关闭或显式禁用时跳过 `dashboard/downloader` 请求。 */
+  async fetchDashboardStats(includeDownloader?: boolean): Promise<MpDashboardStats> {
+    const shouldFetchDownloader = includeDownloader === undefined
+      ? MoviePilotRepository.isResourceSearchEnabled()
+      : includeDownloader;
     const stats: MpDashboardStats = {
       movieCount: 0, tvCount: 0, episodeCount: 0, userCount: 0, musicCount: 0,
       movieMonthly: 0, tvMonthly: 0, episodeMonthly: 0, musicMonthly: 0,
@@ -2385,10 +3840,11 @@ export class MoviePilotRepository {
       downloadSpeed: 0, uploadSpeed: 0, downloadSize: 0, uploadSize: 0,
       memoryPercent: 0, memoryUsedBytes: 0, transferCounts: [], scheduleCount: 0
     };
+    const emptyDownloaderResp: NativeHttpResponse = { status: 200, body: '{}' };
     const results = await Promise.all([
       this.get(['dashboard', 'statistic']),
       this.get(['dashboard', 'storage']),
-      this.get(['dashboard', 'downloader']),
+      shouldFetchDownloader ? this.get(['dashboard', 'downloader']) : Promise.resolve<NativeHttpResponse>(emptyDownloaderResp),
       this.get(['dashboard', 'memory']),
       this.get(['dashboard', 'transfer']),
       this.get(['dashboard', 'schedule'])
@@ -2410,12 +3866,14 @@ export class MoviePilotRepository {
       stats.storageUsedBytes = numVal(stor, 'used_storage');
       stats.storageTotalBytes = numVal(stor, 'total_storage');
     }
-    const dl = unwrapObject(parseJsonSafe(results[2].body));
-    if (dl) {
-      stats.downloadSpeed = numVal(dl, 'download_speed');
-      stats.uploadSpeed = numVal(dl, 'upload_speed');
-      stats.downloadSize = numVal(dl, 'download_size');
-      stats.uploadSize = numVal(dl, 'upload_size');
+    if (shouldFetchDownloader) {
+      const dl = unwrapObject(parseJsonSafe(results[2].body));
+      if (dl) {
+        stats.downloadSpeed = numVal(dl, 'download_speed');
+        stats.uploadSpeed = numVal(dl, 'upload_speed');
+        stats.downloadSize = numVal(dl, 'download_size');
+        stats.uploadSize = numVal(dl, 'upload_size');
+      }
     }
     const memParsed = parseJsonSafe(results[3].body);
     if (Array.isArray(memParsed) && (memParsed as Object[]).length >= 2) {
@@ -2462,8 +3920,9 @@ export class MoviePilotRepository {
   }
 
   /** 拉取真实 `/api/v1/github/community` 社区勋章并映射解锁条件、贡献记录与佩戴状态。 */
-  async fetchCommunityMedals(): Promise<MpCommunityState> {
-    const resp = await this.get(['github', 'community']);
+  async fetchCommunityMedals(refresh: boolean = false): Promise<MpCommunityState> {
+    const scope = this.accountStorageScope();
+    const resp = await this.get(['github', 'community'], refresh ? { 'refresh': 'true' } : {});
     const out: MpCommunityState = {
       githubLogin: this.userName || 'MoviePilot',
       earnedCount: 0,
@@ -2481,7 +3940,7 @@ export class MoviePilotRepository {
     } else if (userRec) {
       out.githubLogin = strVal(userRec, 'login', out.githubLogin);
     }
-    const globalWorn = strVal(root, 'worn_medal') || strVal(root, 'wearing') || (userRec ? strVal(userRec, 'worn_medal') : '');
+    const globalWorn = scope.length > 0 ? await NativeHuksStore.shared().loadUsagePreference('mp_worn_medal_v2_' + scope) : '';
     if (globalWorn.length > 0) {
       out.wornMedalId = globalWorn;
     }
@@ -2523,7 +3982,7 @@ export class MoviePilotRepository {
       const title = strVal(m, 'name') || strVal(m, 'title') || (titleMap[id] ?? id);
       const sub = strVal(m, 'description') || strVal(m, 'tier_label') || (isTiered ? `Tier ${tier}` : '荣耀勋章');
       const dateStr = strVal(m, 'at') || strVal(m, 'earned_at') || strVal(m, 'date') || '2026-11';
-      const isWorn = boolVal(m, 'worn', boolVal(m, 'is_worn', globalWorn === id));
+      const isWorn = earned && globalWorn === id;
       if (isWorn && (!out.wornMedalId || out.wornMedalId.length === 0)) {
         out.wornMedalId = id;
       }
@@ -2562,22 +4021,26 @@ export class MoviePilotRepository {
     return out;
   }
 
-  /** 佩戴或取消佩戴指定社区勋章（`POST /api/v1/github/medals/wear`）。 */
+  /** 按实例和本地账号隔离偏好，不调用不存在的服务端佩戴接口。 */
   async wearCommunityMedal(medalId: string): Promise<boolean> {
-    const payloadObj: Record<string, string> = {};
-    payloadObj['medal'] = medalId;
-    payloadObj['medal_id'] = medalId;
-    payloadObj['key'] = medalId;
-    const resp = await this.postJson(['github', 'medals', 'wear'], JSON.stringify(payloadObj));
-    return resp.status >= 200 && resp.status < 300;
+    if (this.token.length === 0 || this.userName.length === 0) { return false; }
+    const scope = this.accountStorageScope();
+    if (scope.length === 0) { return false; }
+    const state = await this.fetchCommunityMedals();
+    if (scope !== this.accountStorageScope()) { return false; }
+    if (medalId.length > 0 && !state.medals.some((medal: MpCommunityMedal) => medal.id === medalId && medal.earned)) {
+      return false;
+    }
+    await NativeHuksStore.shared().saveUsagePreference('mp_worn_medal_v2_' + scope, medalId);
+    return true;
   }
 
-  /** 刷新 GitHub 社区勋章同步状态（`POST /api/v1/github/medals/refresh`）。 */
+  /** 当前真实后端通过 refresh 查询参数强制同步社区资料。 */
   async refreshCommunityMedals(): Promise<MpCommunityState> {
-    await this.postJson(['github', 'medals', 'refresh'], '{}');
-    return this.fetchCommunityMedals();
+    return this.fetchCommunityMedals(true);
   }
 
+  /** 保留订阅进度原始事实，缺省完成数继续由 total-lack 计算。 */
   private parseSubscribeRecord(r: Record<string, Object> | null): MpSubscribeItem | null {
     if (!r) { return null; }
     const rawSites = asArr(r['sites']);
@@ -2592,12 +4055,22 @@ export class MoviePilotRepository {
       const g = String(rawGroups[j] ?? '').trim();
       if (g.length > 0) { groups.push(g); }
     }
+    const note = asArr(typeof r['note'] === 'string' ? parseJsonSafe(String(r['note'])) : r['note']);
+    const priorities = asRec(r['episode_priority']);
+    const episodePriority: Record<string, number> = {};
+    if (priorities) {
+      Object.keys(priorities).forEach((key: string) => {
+        const value = Number(priorities[key]);
+        if (Number.isFinite(value)) { episodePriority[key] = value; }
+      });
+    }
     return {
       id: numVal(r, 'id'),
       name: strVal(r, 'name'),
       year: strVal(r, 'year'),
       type: strVal(r, 'type', '电影'),
       season: numVal(r, 'season', 0),
+      hasSeason: r['season'] !== undefined && r['season'] !== null && String(r['season']).trim().length > 0,
       totalEpisode: numVal(r, 'total_episode', 0),
       lackEpisode: numVal(r, 'lack_episode', 0),
       state: strVal(r, 'state', 'R'),
@@ -2609,9 +4082,23 @@ export class MoviePilotRepository {
       quality: strVal(r, 'quality'),
       resolution: strVal(r, 'resolution'),
       effect: strVal(r, 'effect'),
+      audioQuality: strVal(r, 'audio_quality'),
+      audioFormat: strVal(r, 'audio_format'),
+      minBitrate: numVal(r, 'min_bitrate', 0),
+      minBitDepth: numVal(r, 'min_bit_depth', 0),
+      minSampleRate: numVal(r, 'min_sample_rate', 0),
       bestVersion: boolVal(r, 'best_version', false),
+      bestVersionFull: boolVal(r, 'best_version_full', false),
+      keyword: strVal(r, 'keyword'),
+      mediaCategory: strVal(r, 'media_category'),
       startEpisode: numVal(r, 'start_episode', 0),
       episodeGroup: strVal(r, 'episode_group'),
+      mediaSource: strVal(r, 'media_source'),
+      mediaId: strVal(r, 'media_id'),
+      completedEpisode: r['completed_episode'] === undefined || r['completed_episode'] === null ? undefined : numVal(r, 'completed_episode'),
+      note: note.map((value: Object) => Number(value)).filter((value: number) => Number.isInteger(value) && value > 0),
+      currentPriority: numVal(r, 'current_priority', 0),
+      episodePriority: episodePriority,
       downloader: strVal(r, 'downloader'),
       sites: siteIds,
       filterGroups: groups,
@@ -2619,12 +4106,14 @@ export class MoviePilotRepository {
       exclude: strVal(r, 'exclude'),
       customWords: strVal(r, 'custom_words'),
       searchImdbid: boolVal(r, 'search_imdbid', false),
-      interval: numVal(r, 'interval', numVal(r, 'search_interval', 0)),
+      showEditDialog: isEnabledSubscribeFlag(r['show_edit_dialog']),
+      interval: numVal(r, 'search_interval', numVal(r, 'interval', 0)),
       date: strVal(r, 'date'),
       rawJson: JSON.stringify(r)
     };
   }
 
+  /** 拉取订阅列表，供列表、编辑及文件弹窗共用。 */
   async fetchSubscriptions(): Promise<MpSubscribeItem[]> {
     const resp = await this.get(['subscribe'], {}, true);
     if (resp.status !== 200) { return []; }
@@ -2636,6 +4125,168 @@ export class MoviePilotRepository {
     }
     this.cachedSubscriptions = out;
     return out;
+  }
+
+  /** 按订阅 ID 拉取单条订阅完整规则（`GET /api/v1/subscribe/{id}`）。 */
+  async fetchSubscriptionDetail(subId: number): Promise<MpSubscribeItem | null> {
+    if (subId <= 0) { return null; }
+    const resp = await this.get(['subscribe', String(subId)]);
+    if (resp.status < 200 || resp.status >= 300) { return null; }
+    const root = asRec(parseJsonSafe(resp.body));
+    if (!root) { return null; }
+    const dataRec = asRec(root['data']) ?? root;
+    return this.parseSubscribeRecord(dataRec);
+  }
+
+  /** 查询默认订阅配置中是否开启「订阅时弹出更多规则编辑框」（对齐 Web `show_edit_dialog`）。 */
+  async shouldShowEditDialogOnSubscribe(mediaType: string): Promise<boolean> {
+    const key = defaultSubscribeConfigKey(mediaType);
+    if (key.length === 0) { return false; }
+    const resp = await this.get(['system', 'setting', 'public', key]);
+    if (resp.status < 200 || resp.status >= 300) { return false; }
+    return shouldShowEditDialogFromSettingPayload(parseJsonSafe(resp.body));
+  }
+
+  /** 读取指定媒体类型（电影 / 电视剧 / 音乐）的全局默认订阅规则配置。 */
+  async fetchDefaultSubscribeConfig(mediaType: string): Promise<MpSubscribeItem> {
+    const canonical = normalizeMediaTypeForV3(mediaType);
+    const key = defaultSubscribeConfigKey(canonical) || 'DefaultMovieSubscribeConfig';
+    const resp = await this.get(['system', 'setting', 'public', key]);
+    const root = resp.status >= 200 && resp.status < 300 ? asRec(parseJsonSafe(resp.body)) : null;
+    const dataRec = root ? (asRec(root['data']) ?? root) : null;
+    const valRec = dataRec ? (asRec(dataRec['value']) ?? dataRec) : null;
+    const merged: Record<string, Object> = {};
+    if (valRec) {
+      const keys = Object.keys(valRec);
+      for (let i = 0; i < keys.length; i++) {
+        merged[keys[i]] = valRec[keys[i]];
+      }
+    }
+    merged['name'] = canonical;
+    merged['type'] = canonical;
+    const parsed = this.parseSubscribeRecord(merged);
+    if (parsed) {
+      parsed.id = 0;
+      parsed.name = canonical;
+      parsed.type = canonical;
+      parsed.rawJson = '';
+      return parsed;
+    }
+    return {
+      id: 0,
+      name: canonical,
+      year: '',
+      type: canonical,
+      season: 0,
+      totalEpisode: 0,
+      lackEpisode: 0,
+      state: 'R',
+      posterUrl: '',
+      backdropUrl: '',
+      vote: 0,
+      description: '',
+      savePath: '',
+      quality: '',
+      resolution: '',
+      effect: '',
+      showEditDialog: false
+    };
+  }
+
+  /** 保存指定媒体类型（电影 / 电视剧 / 音乐）的全局默认订阅规则。 */
+  async saveDefaultSubscribeConfig(mediaType: string, item: MpSubscribeItem): Promise<MpOperationOutcome> {
+    const canonical = normalizeMediaTypeForV3(mediaType);
+    const key = defaultSubscribeConfigKey(canonical);
+    if (key.length === 0) {
+      return { ok: false, message: '不支持的媒体类型' };
+    }
+    const payload: Record<string, Object | null> = {
+      'type': canonical,
+      'sites': item.sites ?? [],
+      'filter_groups': item.filterGroups ?? [],
+      'best_version': Boolean(item.bestVersion),
+      'best_version_full': Boolean(item.bestVersion && item.bestVersionFull),
+      'search_imdbid': Boolean(item.searchImdbid),
+      'show_edit_dialog': Boolean(item.showEditDialog),
+      'downloader': (item.downloader ?? '').trim(),
+      'save_path': (item.savePath ?? '').trim().length > 0 ? (item.savePath ?? '').trim() : null,
+      'search_interval': (item.interval ?? 0) > 0 ? (item.interval ?? 0) : null,
+      'include': (item.include ?? '').trim(),
+      'exclude': (item.exclude ?? '').trim()
+    };
+    if (canonical === '音乐') {
+      payload['audio_quality'] = (item.audioQuality ?? '').trim().length > 0 ? (item.audioQuality ?? '').trim() : null;
+      payload['audio_format'] = (item.audioFormat ?? '').trim().length > 0 ? (item.audioFormat ?? '').trim() : null;
+      payload['min_bitrate'] = (item.minBitrate ?? 0) > 0 ? (item.minBitrate ?? 0) : null;
+      payload['min_bit_depth'] = (item.minBitDepth ?? 0) > 0 ? (item.minBitDepth ?? 0) : null;
+      payload['min_sample_rate'] = (item.minSampleRate ?? 0) > 0 ? (item.minSampleRate ?? 0) : null;
+    } else {
+      payload['quality'] = MoviePilotRepository.normalizeSubscribeFilterOption('quality', item.quality ?? '');
+      payload['resolution'] = MoviePilotRepository.normalizeSubscribeFilterOption('resolution', item.resolution ?? '');
+      payload['effect'] = MoviePilotRepository.normalizeSubscribeFilterOption('effect', item.effect ?? '');
+    }
+    const resp = await this.postJson(['system', 'setting', key], JSON.stringify(payload));
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec === null || rec['success'] !== false);
+    const msg = strVal(rec, 'message') || (ok ? `${canonical}默认订阅规则已保存` : `保存默认订阅规则失败（HTTP ${resp.status}）`);
+    return { ok: ok, message: msg };
+  }
+
+  /** 会话内共享排期查询与并发槽。 */
+  private subscribeAirSchedules: SubscribeAirScheduleCache | null = null;
+
+  /** 首次需要排期时创建，避免其它业务初始化订阅专用状态。 */
+  private airScheduleStore(): SubscribeAirScheduleCache {
+    if (this.subscribeAirSchedules === null) { this.subscribeAirSchedules = new SubscribeAirScheduleCache(); }
+    return this.subscribeAirSchedules;
+  }
+
+  /** 手动刷新时清空排期，旧回执不能再次填入缓存。 */
+  invalidateSubscribeAirSchedules(): void { this.subscribeAirSchedules?.invalidate(); }
+
+  /** 排期键按实例、认证代次与媒体身份隔离，不包含随进度变化的目标集。 */
+  private subscribeAirScheduleKey(sub: MpSubscribeItem): string {
+    return JSON.stringify([this.baseUrl, this.nativePasskeySessionGeneration, sub.mediaSource ?? '', sub.mediaId ?? '',
+      sub.type, sub.season, sub.episodeGroup ?? '']);
+  }
+
+  /** 读取已有排期，不发请求。 */
+  cachedSubscribeAirSchedule(sub: MpSubscribeItem): SubscribeAirSnapshot | null {
+    return this.airScheduleStore().cached(this.subscribeAirScheduleKey(sub));
+  }
+
+  /** 电影查上映日期；其它来源的剧集先换取 TMDB 身份，再按季和剧集组读取分集日期。 */
+  async fetchSubscribeAirSchedule(sub: MpSubscribeItem): Promise<SubscribeAirSnapshot | null> {
+    if (!sub.mediaId || !sub.mediaSource || (sub.type !== '电影' && sub.type !== '电视剧')) { return null; }
+    if (sub.type === '电视剧' && (sub.hasSeason === false || sub.season < 0)) { return null; }
+    const key = this.subscribeAirScheduleKey(sub);
+    return this.airScheduleStore().load(key, async (): Promise<SubscribeAirSnapshot | null> => {
+      if (this.subscribeAirScheduleKey(sub) !== key) { return null; }
+      let tmdbId = stripKnownMediaPrefix(sub.mediaId ?? '');
+      const normalizedSource = (sub.mediaSource ?? '').trim().toLowerCase();
+      if (sub.type === '电影' || (normalizedSource !== 'themoviedb' && normalizedSource !== 'tmdb')) {
+        const response = await this.get(['media', sub.mediaId ?? ''], { 'media_source': sub.mediaSource ?? '', 'type_name': sub.type });
+        if (response.status !== 200 || this.subscribeAirScheduleKey(sub) !== key) { return null; }
+        const media = unwrapObject(parseJsonSafe(response.body));
+        if (!media) { return null; }
+        if (sub.type === '电影') { return { releaseDate: strVal(media, 'release_date'), episodeAirDates: {} }; }
+        tmdbId = strVal(media, 'tmdb_id');
+      }
+      if (!tmdbId || this.subscribeAirScheduleKey(sub) !== key) { return null; }
+      const query: Record<string, string> = {};
+      if (sub.episodeGroup) { query['episode_group'] = sub.episodeGroup; }
+      const response = await this.get(['tmdb', tmdbId, String(sub.season)], query);
+      if (response.status !== 200 || this.subscribeAirScheduleKey(sub) !== key) { return null; }
+      const episodes = unwrapArray(parseJsonSafe(response.body));
+      const dates: Record<string, string> = {};
+      for (let i = 0; i < episodes.length; i++) {
+        const episode = asRec(episodes[i]);
+        if (!episode) { continue; }
+        const number = numVal(episode, 'episode_number');
+        if (number > 0) { dates[String(number)] = strVal(episode, 'air_date'); }
+      }
+      return { episodeAirDates: dates };
+    });
   }
 
   /**
@@ -2739,34 +4390,79 @@ export class MoviePilotRepository {
     return this.toggleSubscribeStatus(sub);
   }
 
-  /** 拉取真实追剧日历排期（`GET /api/v1/subscribe/calendar`）。 */
-  async fetchSubscribeCalendar(): Promise<MpCalendarEpisodeItem[]> {
-    const resp = await this.get(['subscribe', 'calendar']);
-    if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
-    const out: MpCalendarEpisodeItem[] = [];
-    for (let i = 0; i < arr.length; i++) {
-      const r = asRec(arr[i]);
-      if (!r) { continue; }
-      const showTitle = strVal(r, 'show_name') || strVal(r, 'title') || strVal(r, 'name');
-      const epTitle = strVal(r, 'episode_name') || strVal(r, 'subtitle') || '';
-      const airDate = strVal(r, 'air_date') || strVal(r, 'release_date') || '';
-      const sn = Math.round(numVal(r, 'season_number', numVal(r, 'season', 1)));
-      const en = Math.round(numVal(r, 'episode_number', numVal(r, 'episode', 1)));
-      const posterRaw = strVal(r, 'poster_path') || strVal(r, 'poster') || strVal(r, 'still_path') || strVal(r, 'backdrop');
-      out.push({
-        id: `${showTitle}_${sn}_${en}_${i}`,
-        title: showTitle,
-        episodeTitle: epTitle,
-        airDate: airDate,
-        seasonNumber: sn,
-        episodeNumber: en,
-        posterUrl: this.resolveImageUrl(posterRaw),
-        overview: strVal(r, 'overview') || strVal(r, 'description'),
-        tmdbId: strVal(r, 'tmdb_id') || strVal(r, 'tmdbid')
-      });
+  /** 触发单条订阅立即搜索（对齐 Web `POST /api/v1/subscribe/search/{id}`）。 */
+  async searchSubscription(subId: number, subName: string): Promise<MpSubscribeMutationResult> {
+    const resp = await this.postJson(['subscribe', 'search', String(subId)], '{}');
+    const root = parseJsonSafe(resp.body);
+    const rec = asRec(root);
+    if (resp.status < 200 || resp.status >= 300 || (rec && rec['success'] === false)) {
+      const errMsg = rec ? (strVal(rec, 'message') || strVal(rec, 'detail')) : '';
+      return {
+        ok: false,
+        message: errMsg.length > 0 ? errMsg : '触发订阅搜索失败，请稍后重试',
+        id: subId
+      };
     }
-    out.sort((a: MpCalendarEpisodeItem, b: MpCalendarEpisodeItem) => a.airDate.localeCompare(b.airDate));
+    const dataRec = rec ? asRec(rec['data']) : null;
+    const queuedCount = dataRec && dataRec['queued_count'] !== undefined ? numVal(dataRec, 'queued_count', -1) : -1;
+    const ongoingCount = dataRec ? numVal(dataRec, 'ongoing_count', 0) : 0;
+    const alreadyRunning = queuedCount === 0 && ongoingCount > 0;
+    const displayName = subName.trim().length > 0 ? subName.trim() : `订阅 #${subId}`;
+    return {
+      ok: true,
+      message: alreadyRunning
+        ? `${displayName} 已经在搜索中，请稍候`
+        : `${displayName} 已安排搜索，很快开始`,
+      id: subId
+    };
+  }
+
+  /** 使用本地日期格式，避免 UTC 转换令日历窗口偏移一天。 */
+  private calendarDate(date: Date): string {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  }
+
+  /** 读取未来 31 天的分页日历，按真实嵌套订阅和分集响应展开。 */
+  async fetchSubscribeCalendar(): Promise<MpCalendarEpisodeItem[]> {
+    const start = new Date();
+    const end = new Date(start.getTime());
+    end.setDate(end.getDate() + 31);
+    const subscriptions = await this.fetchSubscriptions();
+    const out: MpCalendarEpisodeItem[] = [];
+    let page = 1;
+    let consumed = 0;
+    while (true) {
+      const query: Record<string, string> = {
+        'start': this.calendarDate(start), 'end': this.calendarDate(end), 'page': String(page), 'count': '200'
+      };
+      const resp = await this.get(['subscribe', 'calendar'], query);
+      if (resp.status !== 200) { throw new Error(`加载日历失败（HTTP ${resp.status}）`); }
+      const root = unwrapObject(parseJsonSafe(resp.body));
+      if (!root) { throw new Error('日历响应格式无效'); }
+      const events = asArr(root['items']);
+      for (let i = 0; i < events.length; i++) {
+        const event = asRec(events[i]);
+        const sub = event ? asRec(event['subscribe']) : null;
+        if (!sub) { continue; }
+        const details = subscriptions.find((item: MpSubscribeItem) => item.id === numVal(sub, 'id'));
+        const episodes = event ? asArr(event['episodes']) : [];
+        const count = Math.max(1, episodes.length);
+        for (let j = 0; j < count; j++) {
+          const ep = j < episodes.length ? asRec(episodes[j]) : null;
+          const episodeNumber = numVal(ep, 'episode_number', 0);
+          out.push({
+            id: `${numVal(sub, 'id')}_${strVal(event, 'date')}_${episodeNumber}`, subscribeId: numVal(sub, 'id'),
+            title: strVal(sub, 'name'), episodeTitle: strVal(ep, 'name'),
+            airDate: strVal(event, 'date'), seasonNumber: numVal(sub, 'season', 1),
+            episodeNumber: episodeNumber, posterUrl: this.resolveImageUrl(strVal(sub, 'poster')),
+            overview: details ? details.description : '', tmdbId: details ? strVal(asRec(parseJsonSafe(details.rawJson ?? '{}')), 'tmdbid') : ''
+          });
+        }
+      }
+      consumed += events.length;
+      if (events.length === 0 || consumed >= numVal(root, 'total')) { break; }
+      page++;
+    }
     return out;
   }
 
@@ -2926,16 +4622,16 @@ export class MoviePilotRepository {
   }
 
   /** 浏览指定存储目录（使用 `JSON.stringify` 安全序列化特殊字符与引号路径）。 */
-  async fetchStorageFiles(storage: string = 'local', path: string = '/'): Promise<MpStorageFile[]> {
+  async fetchStorageFiles(storage: string = 'local', path: string = '/', directory?: MpStorageFile): Promise<MpStorageFile[]> {
     const reqObj: Record<string, string> = {};
     reqObj['storage'] = storage;
     reqObj['type'] = 'dir';
     reqObj['path'] = path;
     reqObj['name'] = '';
-    const payload = JSON.stringify(reqObj);
+    const payload = directory ? stringifyStorageRequest(storageFileRequestItem(directory, storage)) : JSON.stringify(reqObj);
     const resp = await this.postJson(['storage', 'list'], payload);
     if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const arr = unwrapArray(parseStorageJson(resp.body));
     const out: MpStorageFile[] = [];
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
@@ -2947,10 +4643,216 @@ export class MoviePilotRepository {
         sizeBytes: Math.round(numVal(r, 'size', 0)),
         modifyTime: numVal(r, 'modify_time', 0),
         extension: strVal(r, 'extension'),
-        storage: strVal(r, 'storage', storage)
+        storage: storage,
+        fileId: strVal(r, 'fileid'),
+        parentFileId: strVal(r, 'parent_fileid'),
+        basename: strVal(r, 'basename'),
+        rawJson: StorageJSON.stringify(r)
       });
     }
     return out;
+  }
+
+  /** 重命名存储文件或目录（`POST /api/v1/storage/rename`）。 */
+  async renameStorageItem(
+    file: MpStorageFile,
+    newName: string,
+    recursive: boolean = false,
+    sourceStorage: string = ''
+  ): Promise<MpStorageActionResult> {
+    const clean = newName.trim();
+    if (clean.length === 0) { return { ok: false, message: '新名称不能为空' }; }
+    if (clean.indexOf('/') >= 0 || clean.indexOf('\\') >= 0) {
+      return { ok: false, message: '名称不能包含路径分隔符' };
+    }
+    const reference = sourceStorage.length > 0 ? sourceStorage : (file.storage || 'local');
+    const query: Record<string, string> = {};
+    query['new_name'] = clean;
+    if (recursive) { query['recursive'] = 'true'; }
+    const payload = stringifyStorageRequest(storageFileRequestItem(file, reference));
+    const resp = await this.postJsonQuery(['storage', 'rename'], query, payload);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const rawMsg = root ? strVal(root, 'message') : '';
+    return {
+      ok,
+      message: rawMsg.length > 0 ? rawMsg : (ok ? `已重命名为「${clean}」` : `重命名失败（HTTP ${resp.status}）`)
+    };
+  }
+
+  /** 在指定目录创建子文件夹（`POST /api/v1/storage/mkdir`）。 */
+  async createStorageFolder(
+    directory: MpStorageFile,
+    name: string,
+    sourceStorage: string = ''
+  ): Promise<MpStorageActionResult> {
+    const clean = name.trim();
+    if (clean.length === 0) { return { ok: false, message: '文件夹名称不能为空' }; }
+    if (clean.indexOf('/') >= 0 || clean.indexOf('\\') >= 0) {
+      return { ok: false, message: '名称不能包含路径分隔符' };
+    }
+    const reference = sourceStorage.length > 0 ? sourceStorage : (directory.storage || 'local');
+    const payload = stringifyStorageRequest(storageFileRequestItem(directory, reference));
+    const query: Record<string, string> = {};
+    query['name'] = clean;
+    const resp = await this.postJsonQuery(['storage', 'mkdir'], query, payload);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const rawMsg = root ? strVal(root, 'message') : '';
+    return {
+      ok,
+      message: rawMsg.length > 0 ? rawMsg : (ok ? `已创建文件夹「${clean}」` : `创建文件夹失败（HTTP ${resp.status}）`)
+    };
+  }
+
+  /** 删除存储文件或目录（`POST /api/v1/storage/delete`）。 */
+  async deleteStorageItem(
+    file: MpStorageFile,
+    sourceStorage: string = ''
+  ): Promise<MpStorageActionResult> {
+    const reference = sourceStorage.length > 0 ? sourceStorage : (file.storage || 'local');
+    const payload = stringifyStorageRequest(storageFileRequestItem(file, reference));
+    const resp = await this.postJson(['storage', 'delete'], payload);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const rawMsg = root ? strVal(root, 'message') : '';
+    return {
+      ok,
+      message: rawMsg.length > 0 ? rawMsg : (ok ? `已删除「${file.name}」` : `删除失败（HTTP ${resp.status}）`)
+    };
+  }
+
+  /** 识别存储路径对应的媒体身份（`GET /api/v1/media/recognize_file`）。 */
+  async recognizeStoragePath(path: string): Promise<MpStorageRecognizeResult | null> {
+    const cleaned = path.trim();
+    if (cleaned.length === 0) { return null; }
+    const query: Record<string, string> = {};
+    query['path'] = cleaned;
+    const resp = await this.get(['media', 'recognize_file'], query);
+    if (resp.status < 200 || resp.status >= 300) { return null; }
+    // 统一响应封装为 `{success, message, data}`，识别实体位于 `data` 内。
+    const root = unwrapObject(parseJsonSafe(resp.body));
+    if (!root) { return null; }
+    const metaRaw: Object | undefined = root['meta_info'];
+    const mediaRaw: Object | undefined = root['media_info'];
+    const meta = asRec(metaRaw);
+    const media = asRec(mediaRaw);
+    const title = strVal(media, 'title') || strVal(media, 'name') || strVal(meta, 'name') || strVal(meta, 'title');
+    if (title.length === 0) { return null; }
+
+    /** 季集数字不足两位时补零，保持识别结果的规范显示。 */
+    const pad2 = (value: number): string => {
+      const text = String(Math.round(value));
+      return text.length >= 2 ? text : `0${text}`;
+    };
+    const beginSeason = numVal(meta, 'begin_season', -1);
+    const beginEpisode = numVal(meta, 'begin_episode', -1);
+    const endEpisode = numVal(meta, 'end_episode', -1);
+    let itemEpisode = '';
+    if (beginSeason >= 0 && beginEpisode >= 0) {
+      itemEpisode = `S${pad2(beginSeason)}E${pad2(beginEpisode)}`;
+      if (endEpisode > beginEpisode) { itemEpisode += `-E${pad2(endEpisode)}`; }
+    } else {
+      itemEpisode = strVal(meta, 'season_episode');
+    }
+
+    const seasonsRec: Object | undefined = media ? media['seasons'] : undefined;
+    const seasons = asRec(seasonsRec);
+    let seasonsEpisodes = 0;
+    let seasonsCount = 0;
+    if (seasons) {
+      const keys = Object.keys(seasons);
+      seasonsCount = keys.length;
+      for (let i = 0; i < keys.length; i++) {
+        const list = seasons[keys[i]];
+        if (Array.isArray(list)) { seasonsEpisodes += (list as Object[]).length; }
+      }
+    }
+    const episodeCount = numVal(media, 'number_of_episodes', 0) > 0
+      ? Math.round(numVal(media, 'number_of_episodes', 0)) : seasonsEpisodes;
+    const seasonCount = numVal(media, 'number_of_seasons', 0) > 0
+      ? Math.round(numVal(media, 'number_of_seasons', 0)) : seasonsCount;
+
+    return {
+      title,
+      originalTitle: strVal(media, 'original_title') || strVal(media, 'en_title'),
+      type: strVal(media, 'type') || strVal(meta, 'type'),
+      year: strVal(media, 'year') || strVal(meta, 'year'),
+      seasonEpisode: itemEpisode,
+      category: strVal(media, 'library_category') || strVal(media, 'category') || strVal(meta, 'category'),
+      resolution: strVal(meta, 'resource_pix'),
+      resourceType: strVal(meta, 'resource_type'),
+      resourceTeam: strVal(meta, 'resource_team'),
+      videoEncode: strVal(meta, 'video_encode'),
+      audioEncode: strVal(meta, 'audio_encode'),
+      webSource: strVal(meta, 'web_source'),
+      mediaSource: strVal(media, 'media_source') || strVal(meta, 'media_source'),
+      mediaId: strVal(media, 'media_id') || strVal(meta, 'media_id'),
+      overview: strVal(media, 'overview'),
+      posterPath: strVal(media, 'poster_path'),
+      episodeCount,
+      seasonCount,
+      itemEpisode
+    };
+  }
+
+  /** 获取智能识别推荐的新名称（`GET /api/v1/transfer/name`）。 */
+  async recommendStorageName(
+    path: string,
+    isDirectory: boolean = false
+  ): Promise<MpStorageNameRecommendation> {
+    const cleanPath = path.trim();
+    if (cleanPath.length === 0) { return { ok: false, name: '', message: '文件路径为空' }; }
+    const query: Record<string, string> = {};
+    query['path'] = cleanPath;
+    query['filetype'] = isDirectory ? 'dir' : 'file';
+    const resp = await this.get(['transfer', 'name'], query);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const data = root ? asRec(root['data']) : null;
+    const name = data ? strVal(data, 'name').trim() : '';
+    const message = root ? strVal(root, 'message') : '';
+    if (!ok || name.length === 0) {
+      return { ok: false, name: '', message: message.length > 0 ? message : '未识别到可用推荐名称' };
+    }
+    return { ok: true, name, message: message.length > 0 ? message : '已填充智能识别名称' };
+  }
+
+  /** 按路径自动识别并刮削存储项目（`POST /api/v1/media/scrape/{storage}`）。 */
+  async scrapeStorageItem(
+    file: MpStorageFile,
+    sourceStorage: string = ''
+  ): Promise<MpStorageActionResult> {
+    if (file.path.trim().length === 0) { return { ok: false, message: '刮削路径无效' }; }
+    const reference = sourceStorage.length > 0 ? sourceStorage : (file.storage || 'local');
+    const payload = stringifyStorageRequest(storageFileRequestItem(file, reference));
+    const resp = await this.postJsonQuery(['media', 'scrape', reference], {}, payload);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const rawMsg = root ? strVal(root, 'message') : '';
+    return {
+      ok,
+      message: rawMsg.length > 0 ? rawMsg : (ok ? `「${file.name}」刮削完成` : `刮削失败（HTTP ${resp.status}）`)
+    };
+  }
+
+  /** 订阅系统处理进度 SSE；返回取消函数，操作结束后必须调用以释放连接。 */
+  startSystemProgressStream(
+    processType: string,
+    onProgress: (percent: number, text: string) => void
+  ): () => void {
+    if (processType.length === 0) { return () => {}; }
+    const url = this.buildEndpointUrlSafe(['system', 'progress', processType], {}, false);
+    return this.transport.startSseGet(url, this.token, {}, (ev: SseEventChunk) => {
+      const rec = asRec(parseJsonSafe(ev.data));
+      if (!rec) { return; }
+      onProgress(numVal(rec, 'value', 0), strVal(rec, 'text'));
+    });
   }
 
   async fetchTransferHistory(page: number = 1, count: number = 30): Promise<MpTransferHistoryItem[]> {
@@ -3007,6 +4909,118 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
+  private parseWorkflowRecord(r: Record<string, Object>): MpWorkflowItem {
+    const rawActions = asArr(r['actions']);
+    const parsedActions: MpWorkflowActionNode[] = [];
+    for (let a = 0; a < rawActions.length; a++) {
+      const ar = asRec(rawActions[a]);
+      if (!ar) { continue; }
+      const dataRec = asRec(ar['data']);
+      const posRec = asRec(ar['position']);
+      const rawTimeout = ar['timeout'];
+      const timeoutNum = typeof rawTimeout === 'number' ? rawTimeout : undefined;
+      const failPol = strVal(ar, 'fail_policy');
+      parsedActions.push({
+        id: strVal(ar, 'id', `n_${a}`),
+        name: strVal(ar, 'name') || (dataRec ? strVal(dataRec, 'label') || strVal(dataRec, 'name') : '') || `节点 ${a + 1}`,
+        type: strVal(ar, 'type') || (dataRec ? strVal(dataRec, 'action') : 'Action'),
+        description: strVal(ar, 'description'),
+        posX: posRec ? numVal(posRec, 'x', 24 + (a % 2) * 220) : (24 + (a % 2) * 220),
+        posY: posRec ? numVal(posRec, 'y', 32 + Math.floor(a / 2) * 116) : (32 + Math.floor(a / 2) * 116),
+        dataJson: dataRec ? JSON.stringify(dataRec) : '{}',
+        timeout: timeoutNum,
+        failPolicy: failPol.length > 0 ? failPol : undefined
+      });
+    }
+    const rawFlows = asArr(r['flows']);
+    const parsedFlows: MpWorkflowFlowEdge[] = [];
+    for (let f = 0; f < rawFlows.length; f++) {
+      const fr = asRec(rawFlows[f]);
+      if (!fr) { continue; }
+      const srcId = strVal(fr, 'source');
+      const dstId = strVal(fr, 'target');
+      if (srcId.length > 0 && dstId.length > 0) {
+        const cond = strVal(fr, 'condition');
+        parsedFlows.push({
+          id: strVal(fr, 'id', `e_${f}`),
+          source: srcId,
+          target: dstId,
+          animated: boolVal(fr, 'animated', true),
+          condition: cond.length > 0 ? cond : undefined
+        });
+      }
+    }
+    const eventType = strVal(r, 'event_type');
+    const triggerType = strVal(r, 'trigger_type') || (eventType.length > 0 ? 'event' : 'timer');
+    return {
+      id: numVal(r, 'id'),
+      name: strVal(r, 'name'),
+      description: strVal(r, 'description'),
+      timer: strVal(r, 'timer'),
+      triggerType,
+      eventType,
+      state: strVal(r, 'state', 'W'),
+      result: strVal(r, 'result'),
+      runCount: numVal(r, 'run_count', 0),
+      actionCount: rawActions.length,
+      actions: parsedActions,
+      flows: parsedFlows,
+      rawJson: JSON.stringify(r)
+    };
+  }
+
+  private serializeWorkflowPayload(wf: MpWorkflowItem): string {
+    const actionsOut: Record<string, Object>[] = [];
+    const actions = wf.actions ?? [];
+    for (let i = 0; i < actions.length; i++) {
+      const a = actions[i];
+      const posObj: Record<string, number> = {};
+      posObj['x'] = a.posX;
+      posObj['y'] = a.posY;
+      const dataParsed = a.dataJson && a.dataJson.length > 0 ? asRec(parseJsonSafe(a.dataJson)) : null;
+      const dataObj: Record<string, Object> = dataParsed ?? {};
+      const actRec: Record<string, Object> = {};
+      actRec['id'] = a.id;
+      actRec['type'] = a.type;
+      actRec['name'] = a.name;
+      actRec['description'] = a.description ?? '';
+      actRec['position'] = posObj;
+      actRec['data'] = dataObj;
+      if (a.timeout !== undefined && a.timeout > 0) {
+        actRec['timeout'] = a.timeout;
+      }
+      if (a.failPolicy && a.failPolicy.length > 0) {
+        actRec['fail_policy'] = a.failPolicy;
+      }
+      actionsOut.push(actRec);
+    }
+    const flowsOut: Record<string, Object>[] = [];
+    const flows = wf.flows ?? [];
+    for (let i = 0; i < flows.length; i++) {
+      const e = flows[i];
+      const edgeRec: Record<string, Object> = {};
+      edgeRec['id'] = e.id.length > 0 ? e.id : `edge_${e.source}_${e.target}`;
+      edgeRec['source'] = e.source;
+      edgeRec['target'] = e.target;
+      edgeRec['animated'] = e.animated !== false;
+      if (e.condition && e.condition.length > 0) {
+        edgeRec['condition'] = e.condition;
+      }
+      flowsOut.push(edgeRec);
+    }
+    const root: Record<string, Object> = {};
+    if (wf.id > 0) { root['id'] = wf.id; }
+    root['name'] = wf.name.trim();
+    root['description'] = wf.description.trim();
+    root['trigger_type'] = (wf.triggerType && wf.triggerType.length > 0) ? wf.triggerType : 'timer';
+    root['timer'] = wf.timer.trim();
+    root['event_type'] = (wf.eventType ?? '').trim();
+    root['state'] = wf.state.length > 0 ? wf.state : 'W';
+    root['actions'] = actionsOut;
+    root['flows'] = flowsOut;
+    return JSON.stringify(root);
+  }
+
   async fetchWorkflows(): Promise<MpWorkflowItem[]> {
     const resp = await this.get(['workflow'], {}, true);
     if (resp.status !== 200) { return []; }
@@ -3015,56 +5029,113 @@ export class MoviePilotRepository {
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
       if (!r) { continue; }
-      const rawActions = asArr(r['actions']);
-      const parsedActions: MpWorkflowActionNode[] = [];
-      for (let a = 0; a < rawActions.length; a++) {
-        const ar = asRec(rawActions[a]);
-        if (!ar) { continue; }
-        const dataRec = asRec(ar['data']);
-        const posRec = asRec(ar['position']);
-        parsedActions.push({
-          id: strVal(ar, 'id', `n_${a}`),
-          name: (dataRec ? strVal(dataRec, 'label') || strVal(dataRec, 'name') : '') || strVal(ar, 'name', `节点 ${a + 1}`),
-          type: strVal(ar, 'type') || (dataRec ? strVal(dataRec, 'action') : 'Action'),
-          posX: posRec ? numVal(posRec, 'x', 16 + (a % 2) * 162) : (16 + (a % 2) * 162),
-          posY: posRec ? numVal(posRec, 'y', 24 + Math.floor(a / 2) * 74) : (24 + Math.floor(a / 2) * 74)
-        });
-      }
-      const rawFlows = asArr(r['flows']);
-      const parsedFlows: MpWorkflowFlowEdge[] = [];
-      for (let f = 0; f < rawFlows.length; f++) {
-        const fr = asRec(rawFlows[f]);
-        if (!fr) { continue; }
-        const srcId = strVal(fr, 'source');
-        const dstId = strVal(fr, 'target');
-        if (srcId.length > 0 && dstId.length > 0) {
-          parsedFlows.push({
-            id: strVal(fr, 'id', `e_${f}`),
-            source: srcId,
-            target: dstId
-          });
-        }
-      }
+      out.push(this.parseWorkflowRecord(r));
+    }
+    return out;
+  }
+
+  /** 拉取单个工作流详情（`GET /api/v1/workflow/{id}`）。 */
+  async fetchWorkflowDetail(workflowId: number): Promise<MpWorkflowItem | null> {
+    const resp = await this.get(['workflow', String(workflowId)]);
+    if (resp.status !== 200) { return null; }
+    const root = asRec(parseJsonSafe(resp.body));
+    if (!root) { return null; }
+    const inner = asRec(root['data']) ?? root;
+    return this.parseWorkflowRecord(inner);
+  }
+
+  /** 拉取工作流可用动作节点目录（`GET /api/v1/workflow/actions`）。 */
+  async fetchWorkflowActionCatalog(): Promise<MpWorkflowActionDef[]> {
+    const resp = await this.get(['workflow', 'actions']);
+    if (resp.status !== 200) { return []; }
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const out: MpWorkflowActionDef[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const r = asRec(arr[i]);
+      if (!r) { continue; }
+      const t = strVal(r, 'type');
+      if (t.length === 0) { continue; }
+      const d = asRec(r['data']);
       out.push({
-        id: numVal(r, 'id'),
-        name: strVal(r, 'name'),
+        type: t,
+        name: strVal(r, 'name') || t,
         description: strVal(r, 'description'),
-        timer: strVal(r, 'timer'),
-        state: strVal(r, 'state', 'W'),
-        runCount: numVal(r, 'run_count', 0),
-        actionCount: rawActions.length,
-        actions: parsedActions,
-        flows: parsedFlows,
-        rawJson: JSON.stringify(r)
+        dataJson: d ? JSON.stringify(d) : '{}'
       });
     }
     return out;
   }
 
-  /** 手动立即执行工作流（`POST /api/v1/workflow/{id}/run`）。 */
-  async runWorkflow(workflowId: number): Promise<boolean> {
-    const resp = await this.postJson(['workflow', String(workflowId), 'run'], '{}');
+  /** 新增工作流（`POST /api/v1/workflow/`）。 */
+  async createWorkflow(
+    name: string,
+    description: string,
+    triggerType: string,
+    timer: string,
+    eventType: string
+  ): Promise<MpOperationOutcome> {
+    const root: Record<string, Object> = {};
+    root['name'] = name.trim();
+    root['description'] = description.trim();
+    root['trigger_type'] = triggerType.length > 0 ? triggerType : 'timer';
+    root['timer'] = triggerType === 'timer' ? timer.trim() : '';
+    root['event_type'] = triggerType === 'event' ? eventType.trim() : '';
+    root['state'] = 'W';
+    root['actions'] = [];
+    root['flows'] = [];
+    const resp = await this.postJson(['workflow'], JSON.stringify(root), true);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    return {
+      ok,
+      message: ok ? `已创建工作流「${name.trim()}」` : (strVal(rec, 'message') || '创建工作流失败')
+    };
+  }
+
+  /** 更新工作流定义、节点与连线（`PUT /api/v1/workflow/{id}`）。 */
+  async updateWorkflow(wf: MpWorkflowItem): Promise<MpOperationOutcome> {
+    const body = this.serializeWorkflowPayload(wf);
+    const resp = await this.putJson(['workflow', String(wf.id)], body);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    return {
+      ok,
+      message: ok ? `已保存工作流「${wf.name.trim()}」` : (strVal(rec, 'message') || '保存工作流失败')
+    };
+  }
+
+  /** 手动立即执行工作流（`POST /api/v1/workflow/{id}/run?from_begin=...`）。 */
+  async runWorkflow(workflowId: number, fromBegin: boolean = true): Promise<boolean> {
+    const q: Record<string, string> = {};
+    q['from_begin'] = fromBegin ? 'true' : 'false';
+    const resp = await this.postJsonQuery(['workflow', String(workflowId), 'run'], q, '{}');
     return resp.status >= 200 && resp.status < 300;
+  }
+
+  /** 重置工作流状态（`POST /api/v1/workflow/{id}/reset`）。 */
+  async resetWorkflow(workflowId: number): Promise<MpOperationOutcome> {
+    const resp = await this.postJson(['workflow', String(workflowId), 'reset'], '{}');
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    return {
+      ok,
+      message: ok ? '工作流状态已重置' : (strVal(rec, 'message') || '重置工作流失败')
+    };
+  }
+
+  /** 分享工作流到社区（`POST /api/v1/workflow/share`）。 */
+  async shareWorkflow(wf: MpWorkflowItem): Promise<MpOperationOutcome> {
+    const body: Record<string, Object> = {};
+    body['workflow_id'] = wf.id;
+    body['share_title'] = wf.name;
+    body['share_comment'] = wf.description;
+    const resp = await this.postJson(['workflow', 'share'], JSON.stringify(body));
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    return {
+      ok,
+      message: ok ? `已分享「${wf.name}」到社区` : (strVal(rec, 'message') || '分享失败')
+    };
   }
 
   /** 启用工作流（`POST /api/v1/workflow/{id}/start`）。 */
@@ -3118,6 +5189,12 @@ export class MoviePilotRepository {
   }
 
   async fetchPlugins(state: string = 'installed'): Promise<MpPluginItem[]> {
+    const res = await this.fetchPluginsOrNull(state);
+    return res ?? [];
+  }
+
+  /** 查询插件列表；网络错误或非 200 时返回 `null`，避免调用方把拉取失败当作空市场覆盖更新状态。 */
+  async fetchPluginsOrNull(state: string = 'installed'): Promise<MpPluginItem[] | null> {
     const q: Record<string, string> = {};
     q['state'] = state;
     const remotesPromise: Promise<Set<string>> = state === 'installed'
@@ -3139,23 +5216,77 @@ export class MoviePilotRepository {
         })
         .catch(() => new Set<string>())
       : Promise.resolve(new Set<string>());
-    const pair = await Promise.all([this.get(['plugin'], q, true), remotesPromise]);
-    const resp = pair[0];
-    const remoteVueIds = pair[1];
-    if (resp.status !== 200) { return []; }
+    // 已安装与市场页统一拉取安装量统计与评分快照，对齐 Web `PluginCardListView.vue`。
+    const statsPromise: Promise<Map<string, number>> = this.get(['plugin', 'statistic'])
+      .then((stResp) => {
+        const counts = new Map<string, number>();
+        if (stResp.status === 200) {
+          const stObj = unwrapObject(parseJsonSafe(stResp.body));
+          if (stObj) {
+            const keys = Object.keys(stObj);
+            for (let j = 0; j < keys.length; j++) {
+              const k = keys[j];
+              const cnt = numVal(stObj, k, 0);
+              if (cnt > 0) { counts.set(k.toLowerCase(), Math.round(cnt)); }
+            }
+          }
+        }
+        return counts;
+      })
+      .catch(() => new Map<string, number>());
+    const ratingsPromise: Promise<Map<string, [number, number]>> = this.get(['plugin', 'rating'])
+      .then((rtResp) => {
+        const avgMap = new Map<string, [number, number]>();
+        if (rtResp.status === 200) {
+          const rtObj = unwrapObject(parseJsonSafe(rtResp.body));
+          if (rtObj) {
+            const keys = Object.keys(rtObj);
+            for (let j = 0; j < keys.length; j++) {
+              const k = keys[j];
+              const entry = asRec(rtObj[k]);
+              if (entry) {
+                const avg = numVal(entry, 'average_rating', 0);
+                const rCnt = Math.round(numVal(entry, 'rating_count', 0));
+                if (avg > 0 || rCnt > 0) { avgMap.set(k.toLowerCase(), [avg, rCnt]); }
+              }
+            }
+          }
+        }
+        return avgMap;
+      })
+      .catch(() => new Map<string, [number, number]>());
+
+    const resp = await this.get(['plugin'], q, true);
+    const remoteVueIds = await remotesPromise;
+    const statsMap = await statsPromise;
+    const ratingsMap = await ratingsPromise;
+    if (resp.status !== 200) { return null; }
     const arr = unwrapArray(parseJsonSafe(resp.body));
     const out: MpPluginItem[] = [];
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
       if (!r) { continue; }
       const pid = strVal(r, 'id');
-      const srcId = strVal(r, 'source_plugin_id').toLowerCase();
+      if (!pid) { continue; }
+      const lowerId = pid.toLowerCase();
+      const candidateSrc = strVal(r, 'source_plugin_id').trim();
+      const rawSrcId = (candidateSrc.length > 0 && candidateSrc.toLowerCase() !== 'none' && candidateSrc.toLowerCase() !== 'null')
+        ? candidateSrc
+        : '';
+      const srcId = rawSrcId.toLowerCase();
       const rawMode = strVal(r, 'render_mode', 'vuetify');
       const resolvedMode = (rawMode.toLowerCase() === 'vue'
-        || remoteVueIds.has(pid.toLowerCase())
+        || remoteVueIds.has(lowerId)
         || (srcId.length > 0 && remoteVueIds.has(srcId)))
         ? 'vue'
         : rawMode;
+      const rawInstalls = Math.round(numVal(r, 'install_count', 0));
+      const statInstalls = Math.max(statsMap.get(lowerId) ?? 0, srcId.length > 0 ? (statsMap.get(srcId) ?? 0) : 0);
+      const rawRating = numVal(r, 'average_rating', 0);
+      const rawRatingCount = Math.round(numVal(r, 'rating_count', 0));
+      const ratingPair = ratingsMap.get(lowerId) ?? (srcId.length > 0 ? ratingsMap.get(srcId) : undefined);
+      const mergedRating = rawRating > 0 ? rawRating : (ratingPair ? ratingPair[0] : 0);
+      const mergedRatingCount = Math.max(rawRatingCount, ratingPair ? ratingPair[1] : 0);
       out.push({
         id: pid,
         pluginName: strVal(r, 'plugin_name') || pid,
@@ -3167,17 +5298,25 @@ export class MoviePilotRepository {
         hasPage: boolVal(r, 'has_page', false),
         iconUrl: this.resolvePluginIconUrl(strVal(r, 'plugin_icon')),
         renderMode: resolvedMode,
-        repoUrl: strVal(r, 'repo_url')
+        repoUrl: strVal(r, 'repo_url'),
+        sourcePluginId: rawSrcId,
+        hasUpdate: boolVal(r, 'has_update', false),
+        installCount: Math.max(rawInstalls, statInstalls),
+        addTime: Math.round(numVal(r, 'add_time', 0)),
+        averageRating: mergedRating,
+        ratingCount: mergedRatingCount,
+        pluginLabel: strVal(r, 'plugin_label'),
+        pluginColor: strVal(r, 'plugin_color')
       });
     }
     return out;
   }
 
-  /** 从插件市场安装插件（`GET /api/v1/plugin/install/{pluginId}`）。 */
-  async installPlugin(pluginId: string, repoUrl: string = ''): Promise<boolean> {
+  /** 从插件市场安装或更新/重装插件（`GET /api/v1/plugin/install/{pluginId}`）。 */
+  async installPlugin(pluginId: string, repoUrl: string = '', force: boolean = false): Promise<boolean> {
     const q: Record<string, string> = {};
     if (repoUrl.length > 0) { q['repo_url'] = repoUrl; }
-    q['force'] = 'false';
+    q['force'] = force ? 'true' : 'false';
     const resp = await this.get(['plugin', 'install', pluginId], q);
     return resp.status >= 200 && resp.status < 300;
   }
@@ -3192,6 +5331,203 @@ export class MoviePilotRepository {
   async resetPlugin(pluginId: string): Promise<boolean> {
     const resp = await this.get(['plugin', 'reset', pluginId]);
     return resp.status >= 200 && resp.status < 300;
+  }
+
+  /** 重新加载插件运行时（`POST /api/v1/plugin/reload/{pluginId}`）。 */
+  async reloadPlugin(pluginId: string): Promise<MpOperationOutcome> {
+    const resp = await this.postJson(['plugin', 'reload', pluginId], '{}');
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = rec && rec['success'] !== undefined
+      ? boolVal(rec, 'success', false)
+      : (resp.status >= 200 && resp.status < 300);
+    const msg = strVal(rec, 'message') || (ok ? '插件已重新加载' : '重新加载插件失败，请查看插件日志');
+    return { ok: ok, message: msg };
+  }
+
+  /** 读取有限插件日志快照；正数 length 会开启持续 SSE，使用 -1 后在本地截取最新行。 */
+  async fetchPluginLogs(pluginId: string, length: number = 200): Promise<string[]> {
+    const cleanId = (pluginId ?? '').trim().toLowerCase();
+    if (!cleanId || cleanId.includes('..') || cleanId.includes('/')) {
+      return [];
+    }
+    const q: Record<string, string> = {};
+    q['length'] = '-1';
+    q['logfile'] = `plugins/${cleanId}.log`;
+    const resp = await this.get(['system', 'logging'], q);
+    if (resp.status < 200 || resp.status >= 300) {
+      return [];
+    }
+    const raw = (resp.body ?? '').trim();
+    if (!raw) {
+      return [];
+    }
+    let textContent = raw;
+    const parsed = parseJsonSafe(raw);
+    if (typeof parsed === 'string') {
+      textContent = parsed;
+    } else {
+      const rec = asRec(parsed);
+      if (rec && typeof rec['data'] === 'string') {
+        textContent = rec['data'] as string;
+      }
+    }
+    return textContent
+      .split(/\r?\n/)
+      .map((ln: string) => ln.trimEnd())
+      .filter((ln: string) => ln.trim().length > 0)
+      .slice(0, Math.max(20, Math.min(500, Math.trunc(length))));
+  }
+
+  /** 拉取插件动态注册的推荐榜单来源列表（`GET /api/v1/recommend/source`）。 */
+  async fetchRecommendSources(): Promise<MpRecommendSource[]> {
+    const resp = await this.get(['recommend', 'source']);
+    if (resp.status < 200 || resp.status >= 300) {
+      return [];
+    }
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const seen = new Set<string>();
+    const out: MpRecommendSource[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const r = asRec(arr[i]);
+      if (!r) { continue; }
+      const name = strVal(r, 'name').trim();
+      const safePath = this.sanitizeRelativeRecommendApiPath(strVal(r, 'api_path'));
+      if (!name || !safePath || seen.has(safePath)) { continue; }
+      seen.add(safePath);
+      out.push({
+        name: name,
+        apiPath: safePath,
+        type: strVal(r, 'type').trim()
+      });
+    }
+    return out;
+  }
+
+  /** 按受控相对 `api_path` 拉取插件推荐榜单媒体条目（严禁外部 URL 与 `..` 路径穿越）。 */
+  async fetchRecommendByApiPath(apiPath: string, page: number = 1): Promise<MpMediaItem[]> {
+    const safe = this.sanitizeRelativeRecommendApiPath(apiPath);
+    if (!safe) { return []; }
+    const qIdx = safe.indexOf('?');
+    const pathPart = qIdx >= 0 ? safe.substring(0, qIdx) : safe;
+    const queryPart = qIdx >= 0 ? safe.substring(qIdx + 1) : '';
+    const segments: string[] = [];
+    const rawSegs = pathPart.split('/');
+    for (let i = 0; i < rawSegs.length; i++) {
+      if (!rawSegs[i]) { continue; }
+      let dec = rawSegs[i];
+      try { dec = decodeURIComponent(rawSegs[i]); } catch { /* keep raw */ }
+      if (!dec || dec === '.' || dec === '..' || dec.includes('/') || dec.includes('\\')) {
+        return [];
+      }
+      segments.push(dec);
+    }
+    if (segments.length === 0) { return []; }
+    const pairs: string[][] = [];
+    if (queryPart.length > 0) {
+      const rawPairs = queryPart.split('&');
+      for (let i = 0; i < rawPairs.length; i++) {
+        const kv = rawPairs[i];
+        if (!kv) { continue; }
+        const eqIdx = kv.indexOf('=');
+        const kRaw = eqIdx >= 0 ? kv.substring(0, eqIdx) : kv;
+        const vRaw = eqIdx >= 0 ? kv.substring(eqIdx + 1) : '';
+        let k = kRaw;
+        let v = vRaw;
+        try { k = decodeURIComponent(kRaw); } catch { /* keep */ }
+        try { v = decodeURIComponent(vRaw); } catch { /* keep */ }
+        if (k.length > 0 && (page <= 1 || k !== 'page')) {
+          pairs.push([k, v]);
+        }
+      }
+    }
+    if (page > 1) {
+      pairs.push(['page', String(Math.trunc(page))]);
+    }
+    const resp = await this.getMultiQuery(segments, pairs);
+    if (resp.status < 200 || resp.status >= 300) {
+      return [];
+    }
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const lowerPath = pathPart.toLowerCase();
+    const fallbackSrc = lowerPath.includes('douban')
+      ? 'douban'
+      : (lowerPath.includes('bangumi') ? 'bangumi' : (lowerPath.includes('imdb') ? 'imdb' : 'themoviedb'));
+    const out: MpMediaItem[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const it = this.parseMediaItem(arr[i], fallbackSrc);
+      if (it) { out.push(it); }
+    }
+    return out;
+  }
+
+  /** 从海报卡片快捷订阅影视/音乐条目（`POST /api/v1/subscribe/`），并返回新建订阅 ID。 */
+  async quickSubscribeMediaWithId(item: MpMediaItem): Promise<MpSubscribeMutationResult> {
+    const ident = this.resolveCanonicalMediaIdentity(item);
+    const mtype = normalizeMediaTypeForV3(item.type);
+    const payload: Record<string, Object> = {};
+    payload['name'] = item.title;
+    payload['type'] = mtype;
+    if (item.year.trim().length > 0) {
+      payload['year'] = item.year.trim();
+    }
+    if (ident.mediaSource.length > 0 && ident.rawMediaId.length > 0) {
+      payload['media_source'] = ident.mediaSource;
+      payload['media_id'] = ident.rawMediaId;
+      if (ident.mediaSource === 'themoviedb') {
+        const numId = Number(ident.rawMediaId);
+        if (Number.isFinite(numId) && numId > 0) {
+          payload['tmdbid'] = Math.trunc(numId);
+        }
+      } else if (ident.mediaSource === 'douban' || ident.mediaSource === 'doubanmusic') {
+        payload['doubanid'] = ident.rawMediaId;
+      }
+    }
+    if (mtype === '电视剧') {
+      payload['season'] = 1;
+    }
+    const resp = await this.postJson(['subscribe'], JSON.stringify(payload), true);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = rec && rec['success'] !== undefined
+      ? boolVal(rec, 'success', false)
+      : (resp.status >= 200 && resp.status < 300);
+    const dataRec = rec ? asRec(rec['data']) : null;
+    const subId = numVal(dataRec, 'id', 0);
+    if (ok) {
+      this.cachedSubscriptions = null;
+    }
+    const msg = strVal(rec, 'message') || (ok ? `已添加订阅「${item.title}」` : `添加订阅失败（HTTP ${resp.status}）`);
+    return { ok: ok, message: msg, id: subId };
+  }
+
+  /** 从海报卡片快捷订阅影视/音乐条目（`POST /api/v1/subscribe/`）。 */
+  async quickSubscribeMedia(item: MpMediaItem): Promise<MpOperationOutcome> {
+    const res = await this.quickSubscribeMediaWithId(item);
+    return { ok: res.ok, message: res.message };
+  }
+
+  private sanitizeRelativeRecommendApiPath(raw: string): string {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed || trimmed.length > 4096) { return ''; }
+    if (trimmed.includes('://') || trimmed.startsWith('//') || trimmed.includes('\\') || trimmed.includes('#')) {
+      return '';
+    }
+    const qIdx = trimmed.indexOf('?');
+    let pathPart = (qIdx >= 0 ? trimmed.substring(0, qIdx) : trimmed).replace(/^\/+/, '');
+    if (pathPart.startsWith('api/v1/')) {
+      pathPart = pathPart.substring('api/v1/'.length);
+    }
+    const queryPart = qIdx >= 0 ? trimmed.substring(qIdx + 1) : '';
+    if (!pathPart || pathPart.includes('//')) { return ''; }
+    const segs = pathPart.split('/').filter((s: string) => s.length > 0);
+    if (segs.length === 0) { return ''; }
+    for (let i = 0; i < segs.length; i++) {
+      let dec = segs[i];
+      try { dec = decodeURIComponent(segs[i]); } catch { /* keep */ }
+      if (dec === '.' || dec === '..' || dec.includes('/') || dec.includes('\\')) {
+        return '';
+      }
+    }
+    return queryPart.length > 0 ? `${segs.join('/')}?${queryPart}` : segs.join('/');
   }
 
   async fetchPluginFormJson(pluginId: string): Promise<string> {
@@ -3209,6 +5545,7 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
+  /** 聚合媒体库封面，兼容 image_list 并保留各媒体库的 Cookie 代理标记。 */
   async fetchMediaServerLibraries(): Promise<MpMediaServerLibrary[]> {
     const res = await Promise.all([
       this.fetchMediaServerClients(),
@@ -3252,31 +5589,19 @@ export class MoviePilotRepository {
 
   /** 浏览媒体服务器条目（严格采用 V3 `start_index` 与 `limit` 分页参数，保留 `serverItemId` 与 `serverName`）。 */
   async browseMediaServerLibrary(serverName: string, libraryId: string, startIndex: number = 0, limit: number = 36): Promise<MpMediaItem[]> {
-    const q: Record<string, string> = {};
-    if (serverName.length > 0) { q['server'] = serverName; }
-    if (libraryId.length > 0) { q['library_id'] = libraryId; }
-    q['start_index'] = String(Math.max(0, startIndex));
-    q['limit'] = String(Math.max(1, limit));
-    const resp = await this.get(['mediaserver', 'browse'], q);
-    if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
-    const out: MpMediaItem[] = [];
-    for (let i = 0; i < arr.length; i++) {
-      const it = this.parseMediaItem(arr[i], 'mediaserver');
-      if (it) {
-        it.inLibrary = true;
-        if (!it.serverName) { it.serverName = serverName; }
-        if (!it.serverItemId && it.id.length > 0) { it.serverItemId = it.id; }
-        out.push(it);
-      }
+    try {
+      return (await this.fetchMediaServerLibraryPage(serverName, libraryId, '', '', 'date_created', '', startIndex, limit)).items;
+    } catch {
+      return [];
     }
-    return out;
   }
 
+  /** 兼容旧调用方的媒体库首屏入口，不复用其他分库的内容。 */
   async fetchMediaServerBrowse(serverName: string, libraryId: string): Promise<MpMediaItem[]> {
     return this.browseMediaServerLibrary(serverName, libraryId, 0, 36);
   }
 
+  /** 兼容以一基页码调用的媒体库列表，底层统一换算为服务端原始偏移。 */
   async fetchMediaServerItems(serverName: string, libraryId: string, page: number = 1): Promise<MpMediaItem[]> {
     return this.fetchMediaServerBrowseFiltered(serverName, libraryId, '', 'DateCreated', '', page);
   }
@@ -3385,16 +5710,107 @@ export class MoviePilotRepository {
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
       if (!r) { continue; }
+      const perms = asRec(r['permissions']);
+      const rawAvatar = strVal(r, 'avatar');
       out.push({
         id: numVal(r, 'id'),
         name: strVal(r, 'name'),
         email: strVal(r, 'email'),
         isActive: boolVal(r, 'is_active', true),
         isSuperuser: boolVal(r, 'is_superuser', false),
-        avatar: strVal(r, 'avatar')
+        avatar: rawAvatar.startsWith('data:') ? rawAvatar : this.resolveImageUrl(rawAvatar),
+        isOtp: boolVal(r, 'is_otp', false),
+        permDiscovery: boolVal(perms, 'discovery', true),
+        permSearch: boolVal(perms, 'search', true),
+        permSubscribe: boolVal(perms, 'subscribe', true),
+        permManage: boolVal(perms, 'manage', false),
+        rawJson: JSON.stringify(r)
       });
     }
     return out;
+  }
+
+  private buildMergedUserPayload(payload: MpUserSavePayload, originalRawJson: string): string {
+    const merged: Record<string, Object | null> = {};
+    const orig = originalRawJson.length > 0 ? asRec(parseJsonSafe(originalRawJson)) : null;
+    if (orig) {
+      const keys = Object.keys(orig);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === 'password' && payload.password.length === 0) {
+          continue;
+        }
+        const v = orig[k];
+        merged[k] = v === undefined ? null : v;
+      }
+    }
+    const mergedPerms: Record<string, Object | null> = {};
+    const origPerms = orig ? asRec(orig['permissions']) : null;
+    if (origPerms) {
+      const pKeys = Object.keys(origPerms);
+      for (let i = 0; i < pKeys.length; i++) {
+        const pk = pKeys[i];
+        const pv = origPerms[pk];
+        mergedPerms[pk] = pv === undefined ? null : pv;
+      }
+    }
+    mergedPerms['discovery'] = payload.isSuperuser || payload.permDiscovery;
+    mergedPerms['search'] = payload.isSuperuser || payload.permSearch;
+    mergedPerms['subscribe'] = payload.isSuperuser || payload.permSubscribe;
+    mergedPerms['manage'] = payload.isSuperuser || payload.permManage;
+
+    const trimmedName = payload.name.trim();
+    const trimmedEmail = payload.email.trim();
+    merged['name'] = trimmedName;
+    merged['email'] = trimmedEmail.length > 0 ? trimmedEmail : null;
+    merged['is_active'] = payload.isActive;
+    merged['is_superuser'] = payload.isSuperuser;
+    merged['permissions'] = mergedPerms;
+    if (payload.id !== undefined && payload.id > 0) {
+      merged['id'] = payload.id;
+    }
+    if (payload.password.length > 0) {
+      merged['password'] = payload.password;
+    }
+    return JSON.stringify(merged);
+  }
+
+  /** 新增用户（`POST /api/v1/user/`，对齐 iOS `NativeUsersPage`）。 */
+  async createUser(payload: MpUserSavePayload): Promise<MpOperationOutcome> {
+    const body = this.buildMergedUserPayload(payload, '');
+    const resp = await this.postJson(['user'], body, true);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    const msg = strVal(rec, 'message') || strVal(rec, 'detail');
+    return {
+      ok,
+      message: ok ? `已新增用户「${payload.name.trim()}」` : (msg || '新增用户失败，请检查用户名是否重复后重试')
+    };
+  }
+
+  /** 更新用户资料与权限（`PUT /api/v1/user/`，合并原始快照以保留服务端细粒度字段）。 */
+  async updateUser(payload: MpUserSavePayload, originalRawJson: string = ''): Promise<MpOperationOutcome> {
+    const body = this.buildMergedUserPayload(payload, originalRawJson);
+    const resp = await this.putJson(['user'], body, true);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    const msg = strVal(rec, 'message') || strVal(rec, 'detail');
+    return {
+      ok,
+      message: ok ? `已更新用户「${payload.name.trim()}」` : (msg || '保存用户失败，请检查用户名是否重复后重试')
+    };
+  }
+
+  /** 删除普通用户（`DELETE /api/v1/user/id/{id}`，与 iOS 一致）。 */
+  async deleteUser(userId: number): Promise<MpOperationOutcome> {
+    const resp = await this.deleteReq(['user', 'id', String(userId)]);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    const msg = strVal(rec, 'message') || strVal(rec, 'detail');
+    return {
+      ok,
+      message: ok ? '已删除用户' : (msg || '删除用户失败，请稍后重试')
+    };
   }
 
   /** 拉取消息中心通知列表（严格使用 V3 `count=25` 参数）。 */
@@ -3453,12 +5869,58 @@ export class MoviePilotRepository {
     return out;
   }
 
-  async fetchLiveLogs(): Promise<string[]> {
+  /** 读取系统日志快照；后端已按新到旧返回，取最新 limit 行后按时间正序返回供结构化解析器归并多行日志。 */
+  async fetchLiveLogs(limit: number = 400, logfile: string = 'moviepilot.log'): Promise<string[]> {
     const q: Record<string, string> = {};
-    q['length'] = '60';
+    q['length'] = '-1';
+    if (logfile.trim().length > 0) { q['logfile'] = logfile.trim(); }
     const resp = await this.get(['system', 'logging'], q);
     if (resp.status !== 200) { return []; }
-    return resp.body.split('\n').filter((line: string) => line.trim().length > 0).slice(-50);
+    const lines = resp.body.split(/\r?\n/).filter((line: string) => line.trim().length > 0);
+    return lines.slice(0, Math.max(1, limit)).reverse();
+  }
+
+  /** 拉取后端系统健康检查模块清单（`GET /api/v1/system/modulelist`）。 */
+  async fetchSystemModuleList(): Promise<MpSystemModuleItem[]> {
+    const resp = await this.get(['system', 'modulelist']);
+    if (resp.status !== 200) { return []; }
+    const root = unwrapObject(parseJsonSafe(resp.body));
+    const arr = root ? asArr(root['modules']) : [];
+    const out: MpSystemModuleItem[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const r = asRec(arr[i]);
+      if (!r) { continue; }
+      const id = strVal(r, 'id').trim();
+      if (id.length === 0) { continue; }
+      const nameI18n = strVal(r, 'name_i18n').trim();
+      const name = strVal(r, 'name').trim();
+      out.push({ id: id, name: nameI18n.length > 0 ? nameI18n : (name.length > 0 ? name : id) });
+    }
+    return out;
+  }
+
+  /** 对单个后端模块执行健康检查（`GET /api/v1/system/moduletest/{id}`），语义对齐 Web/iOS。 */
+  async testSystemModule(moduleId: string): Promise<MpSystemModuleTestResult> {
+    try {
+      const resp = await this.get(['system', 'moduletest', moduleId]);
+      if (resp.status < 200 || resp.status >= 300) {
+        return { state: 'failed', message: `模块检测请求失败 (HTTP ${resp.status})` };
+      }
+      const raw = asRec(parseJsonSafe(resp.body));
+      if (!raw) {
+        return { state: 'failed', message: '模块检测响应解析失败' };
+      }
+      if (boolVal(raw, 'success', false)) {
+        return { state: 'ok', message: '' };
+      }
+      const msg = strVal(raw, 'message').trim();
+      if (msg.length > 0) {
+        return { state: 'failed', message: msg };
+      }
+      return { state: 'disabled', message: '' };
+    } catch {
+      return { state: 'failed', message: '模块检测请求失败' };
+    }
   }
 
   async fetchSystemSettingList(key: string): Promise<MpSimpleSettingItem[]> {
@@ -3714,10 +6176,10 @@ export class MoviePilotRepository {
     return boolVal(first, 'subscribed', false);
   }
 
-  /** 添加音乐专辑订阅（`POST /api/v1/subscribe/`）。 */
-  async subscribeMusicAlbum(album: MpMusicAlbumDetail): Promise<boolean> {
+  /** 添加音乐专辑订阅（`POST /api/v1/subscribe/`），并返回新建订阅 ID。 */
+  async subscribeMusicAlbumWithId(album: MpMusicAlbumDetail): Promise<MpSubscribeMutationResult> {
     const cleanId = stripKnownMediaPrefix(album.mediaId || album.id);
-    if (!cleanId) { return false; }
+    if (!cleanId) { return { ok: false, message: '专辑缺少有效媒体标识', id: 0 }; }
     const payload: Record<string, Object> = {
       'name': album.title,
       'type': '音乐',
@@ -3732,11 +6194,21 @@ export class MoviePilotRepository {
       payload['total_tracks'] = album.totalTracks;
     }
     const resp = await this.postJson(['subscribe'], JSON.stringify(payload), true);
-    if (resp.status >= 200 && resp.status < 300) {
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec === null || rec['success'] !== false);
+    const dataRec = rec ? asRec(rec['data']) : null;
+    const subId = numVal(dataRec, 'id', 0);
+    if (ok) {
       this.invalidateSubscriptionsCache();
-      return true;
     }
-    return false;
+    const msg = strVal(rec, 'message') || (ok ? '已添加音乐专辑订阅' : '订阅专辑失败');
+    return { ok: ok, message: msg, id: subId };
+  }
+
+  /** 添加音乐专辑订阅（`POST /api/v1/subscribe/`）。 */
+  async subscribeMusicAlbum(album: MpMusicAlbumDetail): Promise<boolean> {
+    const res = await this.subscribeMusicAlbumWithId(album);
+    return res.ok;
   }
 
   /** 取消音乐专辑订阅（`DELETE /api/v1/subscribe/media/{id}`）。 */
@@ -3765,17 +6237,50 @@ export class MoviePilotRepository {
     page: number = 1
   ): Promise<MpMediaItem[]> {
     const limit = 48;
+    try {
+      return (await this.fetchMediaServerLibraryPage(
+        serverName, libraryId, '', keyword, sortBy, genre, Math.max(0, (page - 1) * limit), limit
+      )).items;
+    } catch {
+      return [];
+    }
+  }
+
+  /** 完整分页浏览媒体库，首屏与续页均显式传递库类型、排序、搜索和风格。 */
+  async fetchMediaServerLibraryPage(
+    serverName: string,
+    libraryId: string,
+    libraryType: string = '',
+    keyword: string = '',
+    sortBy: string = 'date_created',
+    genre: string = '',
+    startIndex: number = 0,
+    limit: number = 48
+  ): Promise<MpMediaServerBrowsePage> {
+    const start = Math.max(0, Math.floor(startIndex));
+    const pageSize = Math.max(1, Math.min(100, Math.floor(limit)));
     const q: Record<string, string> = {};
     if (serverName.length > 0) { q['server'] = serverName; }
     if (libraryId.length > 0) { q['library_id'] = libraryId; }
     if (keyword.trim().length > 0) { q['keyword'] = keyword.trim(); }
-    if (sortBy.length > 0) { q['sort_by'] = sortBy; }
+    const sortAliases: Record<string, string> = {
+      'datecreated': 'date_created', 'premieredate': 'premiere_date',
+      'communityrating': 'rating', 'sortname': 'name'
+    };
+    const normalizedSort = sortBy.trim().toLowerCase();
+    q['sort_by'] = sortAliases[normalizedSort] || normalizedSort || 'date_created';
+    q['sort_order'] = q['sort_by'] === 'name' ? 'asc' : 'desc';
+    q['item_type'] = mediaServerLibraryItemType(libraryType);
     if (genre.length > 0) { q['genre'] = genre; }
-    q['start_index'] = String(Math.max(0, (page - 1) * limit));
-    q['limit'] = String(limit);
+    q['start_index'] = String(start);
+    q['limit'] = String(pageSize);
     const resp = await this.get(['mediaserver', 'browse'], q);
-    if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
+    if (resp.status !== 200) { throw new Error(`媒体库加载失败（HTTP ${resp.status}）`); }
+    const parsed = parseJsonSafe(resp.body);
+    const root = asRec(parsed);
+    if (root && root['success'] === false) { throw new Error('媒体库请求未成功'); }
+    const data = (root ? asRec(root['data']) : null) ?? root;
+    const arr = unwrapArray(parsed);
     const out: MpMediaItem[] = [];
     for (let i = 0; i < arr.length; i++) {
       const it = this.parseMediaItem(arr[i], 'mediaserver');
@@ -3786,18 +6291,29 @@ export class MoviePilotRepository {
         out.push(it);
       }
     }
-    return out;
+    const nextStartIndex = start + arr.length;
+    const total = data ? numVal(data, 'total_count', numVal(data, 'total', nextStartIndex)) : nextStartIndex;
+    const explicitMore = data ? data['has_more'] : undefined;
+    return {
+      items: out,
+      totalCount: Math.max(0, total),
+      nextStartIndex,
+      hasMore: typeof explicitMore === 'boolean' ? explicitMore : nextStartIndex < total
+    };
   }
 
-  /** 将相对路径规范化为同源绝对地址并执行 `RustCoreBridge.serverAddressContains` 严格同源守卫。 */
+  /** 将相对路径或反代协议失配的 `/api/v1/...` 绝对地址安全对齐至当前实例根地址，并执行严格同源守卫。 */
   private resolveTrustedSameOriginUrl(rawUrl: string): string {
     const trimmed = (rawUrl ?? '').trim();
     if (!trimmed || !this.baseUrl) {
       return '';
     }
-    const candidate = (trimmed.startsWith('http://') || trimmed.startsWith('https://'))
-      ? trimmed
-      : `${this.baseUrl}${trimmed.startsWith('/') ? '' : '/'}${trimmed}`;
+    const rebased = RustCoreBridge.rebaseInstanceApiUrl(this.baseUrl, trimmed);
+    const candidate = rebased.length > 0
+      ? rebased
+      : ((trimmed.startsWith('http://') || trimmed.startsWith('https://'))
+        ? trimmed
+        : `${this.baseUrl}${trimmed.startsWith('/') ? '' : '/'}${trimmed}`);
     if (!RustCoreBridge.serverAddressContains(this.baseUrl, candidate)) {
       return '';
     }
@@ -3972,6 +6488,21 @@ export class MoviePilotRepository {
       });
     }
 
+    const chapters: MpPlaybackChapter[] = [];
+    const rawChapters = asArr(r['chapters']);
+    for (let i = 0; i < rawChapters.length; i++) {
+      const chapter = asRec(rawChapters[i]);
+      if (!chapter) { continue; }
+      const start = numVal(chapter, 'start_ms', -1);
+      if (!Number.isFinite(start) || start < 0 || chapters.some((value: MpPlaybackChapter) => value.startMs === start)) { continue; }
+      const chapterImage = strVal(chapter, 'image_url');
+      chapters.push({
+        startMs: Math.floor(start),
+        title: strVal(chapter, 'title'),
+        imageUrl: chapterImage.length > 0 ? this.resolveTrustedSameOriginUrl(chapterImage) : undefined
+      });
+    }
+    chapters.sort((a: MpPlaybackChapter, b: MpPlaybackChapter) => a.startMs - b.startMs);
     const rawLyrics = strVal(r, 'lyrics_url');
     const lyricsUrl = rawLyrics.length > 0 ? this.resolveTrustedSameOriginUrl(rawLyrics) : '';
     const artworkRaw = strVal(r, 'poster') || strVal(r, 'thumb') || strVal(r, 'artwork_url') || strVal(r, 'image');
@@ -4002,6 +6533,7 @@ export class MoviePilotRepository {
       resumePositionMs: Math.max(0, Math.round(numVal(r, 'resume_position_ms', numVal(r, 'position_ms', 0)))),
       durationMs: Math.max(0, Math.round(numVal(r, 'duration_ms', 0))),
       subtitles: subtitles,
+      chapters: chapters,
       lyricsUrl: lyricsUrl,
       danmakuEnabled: boolVal(r, 'danmaku_enabled', false),
       seriesName: strVal(r, 'series_name').trim() || undefined,
@@ -4099,8 +6631,12 @@ export class MoviePilotRepository {
     durationMs: number,
     isPaused: boolean,
     state: string,
-    options?: MpProgressReportOptions
+    options?: MpProgressReportOptions,
+    requestBase: string = this.baseUrl,
+    requestToken: string = this.token
   ): Promise<boolean> {
+    // 串行队列等待期间若已切换会话，只保留原桶记录，不用新会话发起旧上报。
+    if (requestBase !== this.baseUrl || requestToken !== this.token) { return false; }
     const cleanItem = itemId.trim();
     const cleanSrv = server.trim();
     if (
@@ -4159,7 +6695,8 @@ export class MoviePilotRepository {
       payload['seq'] = Math.round(options.seq);
     }
     try {
-      const resp = await this.postJson(['mediaserver', 'progress'], JSON.stringify(payload));
+      const url = RustCoreBridge.buildV3EndpointUrl(requestBase, ['mediaserver', 'progress'], {});
+      const resp = await this.transport.execute(url, 'POST', requestToken, JSON.stringify(payload), 'application/json');
       return resp.status >= 200 && resp.status < 300;
     } catch {
       return false;
@@ -4269,37 +6806,61 @@ export class MoviePilotRepository {
   }
 
   /**
-   * 拉取同源外挂字幕（上限 16MB）或 LRC 歌词文本（上限 2MB），自动兼容 UTF-8 与 UTF-16 BOM 解码。
+   * 拉取同源外挂字幕（上限 64MB、超时 90 秒，兼容实时字体子集化大体积 ASS）或 LRC 歌词文本（上限 2MB），
+   * 支持 UTF-8 BOM、UTF-16 LE/BE、严格 UTF-8 与 GB18030 / GBK 中文回退解码。
    */
   async fetchSubtitleOrLyricsText(url: string, isLyrics: boolean = false): Promise<string> {
     const trusted = this.resolveTrustedSameOriginUrl(url);
     if (!trusted) {
       return '';
     }
-    const maxBytes = isLyrics ? (2 * 1024 * 1024) : (16 * 1024 * 1024);
-    const buf = await this.transport.fetchBytesBounded(trusted, this.token, maxBytes);
+    const maxBytes = isLyrics ? (2 * 1024 * 1024) : (64 * 1024 * 1024);
+    const readTimeoutMs = isLyrics ? 30000 : 90000;
+    const buf = await this.transport.fetchBytesBounded(trusted, this.token, maxBytes, readTimeoutMs);
     if (!buf || buf.byteLength === 0) {
       return '';
     }
     const bytes = new Uint8Array(buf);
-    try {
-      if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-        const dec16Le = util.TextDecoder.create('utf-16le', { ignoreBOM: true });
-        return dec16Le.decodeToString(bytes);
-      }
-      if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-        const dec16Be = util.TextDecoder.create('utf-16be', { ignoreBOM: true });
-        return dec16Be.decodeToString(bytes);
-      }
-      const dec8 = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-      return dec8.decodeToString(bytes);
-    } catch {
+    if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
       try {
-        const fallbackDec = util.TextDecoder.create('utf-16le', { ignoreBOM: true });
-        return fallbackDec.decodeToString(bytes);
+        return util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes);
       } catch {
-        return '';
+        // continue
       }
+    }
+    if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+      try {
+        return util.TextDecoder.create('utf-16le', { ignoreBOM: true }).decodeToString(bytes);
+      } catch {
+        // continue
+      }
+    }
+    if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+      try {
+        return util.TextDecoder.create('utf-16be', { ignoreBOM: true }).decodeToString(bytes);
+      } catch {
+        // continue
+      }
+    }
+    try {
+      return util.TextDecoder.create('utf-8', { fatal: true, ignoreBOM: true }).decodeToString(bytes);
+    } catch {
+      // 非 UTF-8 字节流回退 GB18030 / GBK 中文编码解码
+    }
+    try {
+      return util.TextDecoder.create('gb18030', { ignoreBOM: true }).decodeToString(bytes);
+    } catch {
+      // continue
+    }
+    try {
+      return util.TextDecoder.create('gbk', { ignoreBOM: true }).decodeToString(bytes);
+    } catch {
+      // continue
+    }
+    try {
+      return util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes);
+    } catch {
+      return '';
     }
   }
 
@@ -4388,7 +6949,8 @@ export class MoviePilotRepository {
     }
     const safeExt = cleanExt.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() ||
       (RustCoreBridge.detectPlayableMediaKind(resolvedName, false) === 'audio' ? 'mp3' : 'mp4');
-    const destPath = `${cleanDir}/mp_play_${Date.now()}.${safeExt}`;
+    this.storagePlaybackSequence += 1;
+    const destPath = `${cleanDir}/mp_play_${Date.now()}_${this.storagePlaybackSequence}.${safeExt}`;
     const payload: Record<string, string> = {
       'storage': storage.trim() || 'local',
       'type': 'file',
@@ -4412,19 +6974,20 @@ export class MoviePilotRepository {
   }
 
   /**
-   * 通过当前实例受信任图片代理（`/api/v1/system/img/0?imgurl=...&cache=true`）拉取并降采样解码 `<= 512px` 封面 `PixelMap`，供 `AVSession` 锁屏播控中心展示。
+   * 通过当前实例受信任图片代理/全局缓存接口拉取并降采样解码 `<= 512px` 封面 `PixelMap`，供 `AVSession` 锁屏播控中心展示。
    */
   async fetchArtworkPixelMap(artworkUrl: string): Promise<image.PixelMap | null> {
     const raw = (artworkUrl ?? '').trim();
     if (!raw || !this.baseUrl) {
       return null;
     }
-    const proxied = this.resolveImageUrl(raw);
+    await this.ensureImageContextReady();
+    const proxied = this.resolveSameOriginArtworkUrl(raw);
     const trusted = this.resolveTrustedSameOriginUrl(proxied);
     if (!trusted) {
       return null;
     }
-    const bytes = await this.transport.fetchBytesBounded(trusted, this.token, 8 * 1024 * 1024);
+    const bytes = await this.transport.fetchBinary(trusted, this.token);
     if (!bytes || bytes.byteLength === 0) {
       return null;
     }
@@ -4549,9 +7112,30 @@ export class MoviePilotRepository {
       episodeNumber: Math.round(numVal(r, 'episode_number', 0)),
       childCount: Math.round(numVal(r, 'child_count', 0)),
       played: boolVal(r, 'played', false),
+      playedKnown: typeof r['played'] === 'boolean',
       playedPercentage: numVal(r, 'played_percentage', 0),
       resumePositionMs: Math.round(numVal(r, 'resume_position_ms', 0))
     };
+  }
+
+  /** 仅在服务端明确确认目标状态后返回成功，取消时 data=false 也是有效回执。 */
+  async setMediaServerPlayed(server: string, itemId: string, played: boolean): Promise<MpMediaServerPlayedResult> {
+    const origin = this.baseUrl;
+    const token = this.token;
+    try {
+      const payload: Record<string, Object> = { 'server': server, 'item_id': itemId, 'played': played };
+      const resp = await this.postJson(['mediaserver', 'played'], JSON.stringify(payload));
+      if (origin !== this.baseUrl || token !== this.token) {
+        return { success: false, message: '请求所属会话已切换' };
+      }
+      const receipt = asRec(parseJsonSafe(resp.body));
+      if (resp.status < 200 || resp.status >= 300 || !receipt || receipt['success'] !== true || receipt['data'] !== played) {
+        return { success: false, message: this.extractErrorDetail(resp.body, '服务器未确认修改已播放状态') };
+      }
+      return { success: true, message: played ? '已标记为已播放' : '已取消已播放' };
+    } catch {
+      return { success: false, message: '修改失败，请检查网络与媒体账号权限' };
+    }
   }
 
   /**
@@ -4689,6 +7273,21 @@ export class MoviePilotRepository {
       doubanId = rawMediaIdVal;
     }
 
+    const parsedRatings: MpMediaRatingBadge[] = [];
+    const ratingsRaw = asArr(r['ratings']);
+    for (let i = 0; i < ratingsRaw.length; i++) {
+      const rr = asRec(ratingsRaw[i]);
+      if (!rr) { continue; }
+      const normSrc = this.normalizeRatingSourceKey(strVal(rr, 'source'));
+      const val = numVal(rr, 'value', 0);
+      if (!normSrc || val <= 0) { continue; }
+      const scale = strVal(rr, 'scale', 'ten').toLowerCase();
+      const label = scale === 'percent'
+        ? `${Math.max(1, Math.min(100, Math.round(val)))}%`
+        : Math.min(10, val).toFixed(1);
+      parsedRatings.push({ source: normSrc, label: label });
+    }
+
     return {
       itemId: strVal(r, 'item_id', cleanId),
       server: strVal(r, 'server', server),
@@ -4703,6 +7302,8 @@ export class MoviePilotRepository {
       year: strVal(r, 'year'),
       premiereDate: strVal(r, 'premiere_date'),
       rating: numVal(r, 'rating', 0),
+      criticRating: numVal(r, 'critic_rating', 0),
+      ratings: parsedRatings,
       officialRating: strVal(r, 'official_rating'),
       durationMs: Math.round(numVal(r, 'duration_ms', 0)),
       posterUrl: this.resolveImageUrl(strVal(r, 'poster') || strVal(r, 'image'), useCookies),
@@ -4727,6 +7328,7 @@ export class MoviePilotRepository {
       seasonCount: Math.round(numVal(r, 'season_count', 0)),
       episodeCount: Math.round(numVal(r, 'episode_count', 0)),
       played: boolVal(r, 'played', false),
+      playedKnown: typeof r['played'] === 'boolean',
       playedPercentage: numVal(r, 'played_percentage', 0),
       resumePositionMs: Math.round(numVal(r, 'resume_position_ms', 0)),
       mediaSources: mediaSources,
@@ -4963,6 +7565,45 @@ export class MoviePilotRepository {
     return out.slice(0, 18);
   }
 
+  /** 将订阅质量、分辨率、特效的界面短标签展开为与 Web `constants.ts` 一致的正则，保留自定义正则。 */
+  static normalizeSubscribeFilterOption(field: string, raw: string): string {
+    const trimmed = (raw ?? '').trim();
+    if (trimmed.length === 0) { return ''; }
+    const lower = trimmed.toLowerCase();
+    if (lower === '全部' || lower === 'all') { return ''; }
+    if (field === 'quality') {
+      if (lower === '蓝光原盘' || lower === '藍光原盤' || lower === 'blu-ray original' || lower === 'bluray original') {
+        return 'Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|MiniBD';
+      }
+      if (lower === 'remux') { return 'Remux'; }
+      if (lower === 'bluray' || lower === 'blu-ray') { return 'Blu-?Ray'; }
+      if (lower === 'uhd') { return 'UHD|UltraHD'; }
+      if (lower === 'web-dl' || lower === 'webdl') { return 'WEB-?DL|WEB-?RIP'; }
+      if (lower === 'hdtv') { return 'HDTV'; }
+      if (lower === 'h265' || lower === 'h.265' || lower === 'hevc') { return '[Hx].?265|HEVC'; }
+      if (lower === 'h264' || lower === 'h.264' || lower === 'avc') { return '[Hx].?264|AVC'; }
+      return raw;
+    }
+    if (field === 'resolution') {
+      if (lower === '4k') { return '4K|2160p|x2160'; }
+      if (lower === '1080p') { return '1080[pi]|x1080'; }
+      if (lower === '720p') { return '720[pi]|x720'; }
+      return raw;
+    }
+    if (field === 'effect') {
+      if (lower === '杜比视界' || lower === '杜比視界' || lower === 'dolby vision' || lower === 'dovi' || lower === 'dv') {
+        return 'Dolby[\\s.]+Vision|DOVI|[\\s.]+DV[\\s.]+';
+      }
+      if (lower === '杜比全景声' || lower === '杜比全景聲' || lower === 'dolby atmos' || lower === 'atmos') {
+        return 'Dolby[\\s.]*\\+?Atmos|Atmos';
+      }
+      if (lower === 'hdr') { return '[\\s.]+HDR[\\s.]+|HDR10|HDR10\\+'; }
+      if (lower === 'sdr') { return '[\\s.]+SDR[\\s.]+'; }
+      return raw;
+    }
+    return raw;
+  }
+
   /** 无损保存/更新订阅规则（保留未编辑服务端字段）。 */
   async saveSubscription(sub: MpSubscribeItem): Promise<boolean> {
     let payloadObj: Record<string, Object> = {};
@@ -4975,14 +7616,26 @@ export class MoviePilotRepository {
     payloadObj['year'] = sub.year;
     payloadObj['type'] = sub.type;
     payloadObj['state'] = sub.state;
-    payloadObj['quality'] = sub.quality;
-    payloadObj['resolution'] = sub.resolution;
-    payloadObj['effect'] = sub.effect ?? '';
+    payloadObj['quality'] = MoviePilotRepository.normalizeSubscribeFilterOption('quality', sub.quality);
+    payloadObj['resolution'] = MoviePilotRepository.normalizeSubscribeFilterOption('resolution', sub.resolution);
+    payloadObj['effect'] = MoviePilotRepository.normalizeSubscribeFilterOption('effect', sub.effect ?? '');
     payloadObj['best_version'] = sub.bestVersion ? 1 : 0;
+    payloadObj['best_version_full'] = (sub.bestVersion && sub.bestVersionFull) ? 1 : 0;
     payloadObj['save_path'] = sub.savePath;
-    if (sub.season > 0) { payloadObj['season'] = sub.season; }
-    if (sub.totalEpisode > 0) { payloadObj['total_episode'] = sub.totalEpisode; }
-    if ((sub.startEpisode ?? 0) > 0) { payloadObj['start_episode'] = sub.startEpisode ?? 0; }
+    if (sub.keyword !== undefined) { payloadObj['keyword'] = sub.keyword; }
+    if (sub.mediaCategory !== undefined) { payloadObj['media_category'] = sub.mediaCategory; }
+    if (sub.type === '电视剧') {
+      payloadObj['season'] = sub.season >= 0 ? sub.season : 1;
+      payloadObj['total_episode'] = Math.max(0, sub.totalEpisode);
+      payloadObj['start_episode'] = Math.max(0, sub.startEpisode ?? 0);
+    }
+    if (sub.type === '音乐') {
+      payloadObj['audio_quality'] = sub.audioQuality || '';
+      payloadObj['audio_format'] = sub.audioFormat || '';
+      payloadObj['min_bitrate'] = (sub.minBitrate ?? 0) > 0 ? (sub.minBitrate ?? 0) : '';
+      payloadObj['min_bit_depth'] = (sub.minBitDepth ?? 0) > 0 ? (sub.minBitDepth ?? 0) : '';
+      payloadObj['min_sample_rate'] = (sub.minSampleRate ?? 0) > 0 ? (sub.minSampleRate ?? 0) : '';
+    }
     if (sub.episodeGroup !== undefined) { payloadObj['episode_group'] = sub.episodeGroup; }
     if (sub.downloader !== undefined) { payloadObj['downloader'] = sub.downloader; }
     if (sub.sites !== undefined) { payloadObj['sites'] = sub.sites; }
@@ -4991,15 +7644,23 @@ export class MoviePilotRepository {
     if (sub.exclude !== undefined) { payloadObj['exclude'] = sub.exclude; }
     if (sub.customWords !== undefined) { payloadObj['custom_words'] = sub.customWords; }
     if (sub.searchImdbid !== undefined) { payloadObj['search_imdbid'] = sub.searchImdbid ? 1 : 0; }
-    if ((sub.interval ?? 0) > 0) { payloadObj['interval'] = sub.interval ?? 0; }
+    payloadObj['search_interval'] = (sub.interval ?? 0) > 0 ? (sub.interval ?? 0) : '';
     const resp = await this.putJson(['subscribe'], JSON.stringify(payloadObj), true);
-    return resp.status >= 200 && resp.status < 300;
+    const ok = resp.status >= 200 && resp.status < 300;
+    if (ok) {
+      this.invalidateSubscriptionsCache();
+    }
+    return ok;
   }
 
   /** 删除指定订阅。 */
   async deleteSubscribe(subId: number): Promise<boolean> {
     const resp = await this.deleteReq(['subscribe', String(subId)]);
-    return resp.status >= 200 && resp.status < 300;
+    const ok = resp.status >= 200 && resp.status < 300;
+    if (ok) {
+      this.invalidateSubscriptionsCache();
+    }
+    return ok;
   }
 
   /** 分页拉取订阅历史记录（`GET /api/v1/subscribe/history/{mtype}?page=&count=`）。 */
@@ -5105,8 +7766,75 @@ export class MoviePilotRepository {
     };
   }
 
-  /** 获取用户优先级规则组列表。 */
+  /** 读取可选规则及三个独立选择；失败返回未知，防止空草稿覆盖服务端。 */
+  async fetchSubscribeRuleSettings(): Promise<MpSubscribeRuleSettings | null> {
+    const query: Record<string, string> = {};
+    query['include_usage'] = 'false';
+    const responses = await Promise.all([
+      this.get(['rule', 'groups'], query),
+      this.get(['system', 'setting', 'SubscribeFilterRuleGroups']),
+      this.get(['system', 'setting', 'BestVersionFilterRuleGroups']),
+      this.get(['system', 'setting', 'SearchFilterRuleGroups'])
+    ]);
+    if (responses.some((response: NativeHttpResponse) => response.status < 200 || response.status >= 300)) { return null; }
+    const roots = responses.map((response: NativeHttpResponse) => unwrapObject(parseJsonSafe(response.body)));
+    const groups = roots[0];
+    if (!groups || !Array.isArray(groups['rule_groups'])) { return null; }
+    const options: string[] = [];
+    for (const value of asArr(groups['rule_groups'])) {
+      const name = strVal(asRec(value), 'name');
+      if (name.length > 0 && !options.includes(name)) { options.push(name); }
+    }
+    const selections: string[][] = [];
+    for (let i = 1; i < roots.length; i++) {
+      const record = roots[i];
+      if (!record || record['success'] === false || record['value'] === undefined) { return null; }
+      const value = record['value'];
+      if (value === null) { selections.push([]); continue; }
+      if (!Array.isArray(value)) { return null; }
+      const selected: string[] = [];
+      for (const item of asArr(value)) {
+        if (typeof item !== 'string') { return null; }
+        if (!selected.includes(item)) { selected.push(item); }
+      }
+      selections.push(selected);
+    }
+    return { options: options, subscribeGroups: selections[0], bestVersionGroups: selections[1], searchGroups: selections[2] };
+  }
+
+  /** 三种用途分别保存为名称数组，不覆盖用户自定义规则内容。 */
+  async saveSubscribeRuleSettings(settings: MpSubscribeRuleSettings): Promise<boolean> {
+    const results = await Promise.all([
+      this.saveSystemSettingScalar('SubscribeFilterRuleGroups', JSON.stringify(settings.subscribeGroups)),
+      this.saveSystemSettingScalar('BestVersionFilterRuleGroups', JSON.stringify(settings.bestVersionGroups)),
+      this.saveSystemSettingScalar('SearchFilterRuleGroups', JSON.stringify(settings.searchGroups))
+    ]);
+    return results.every((ok: boolean) => ok);
+  }
+
+  /** 获取用户优先级规则组列表：优先走 V3 `GET /api/v1/rule/groups?include_usage=false`，兼容回退旧设置项。 */
   async fetchFilterRuleGroups(): Promise<MpFilterRuleGroup[]> {
+    try {
+      const v3Query: Record<string, string> = {};
+      v3Query['include_usage'] = 'false';
+      const v3Resp = await this.get(['rule', 'groups'], v3Query);
+      if (v3Resp.status === 200) {
+        const v3Root = unwrapObject(parseJsonSafe(v3Resp.body));
+        const v3Arr = v3Root ? asArr(v3Root['rule_groups']) : [];
+        const v3Out: MpFilterRuleGroup[] = [];
+        for (let i = 0; i < v3Arr.length; i++) {
+          const r = asRec(v3Arr[i]);
+          if (!r) { continue; }
+          const name = strVal(r, 'name').trim();
+          if (name.length > 0) {
+            v3Out.push({ name: name, ruleString: strVal(r, 'rule_string') });
+          }
+        }
+        if (v3Out.length > 0) { return v3Out; }
+      }
+    } catch {
+      // 回退到旧接口
+    }
     const resp = await this.get(['system', 'setting', 'UserFilterRuleGroups']);
     if (resp.status !== 200) { return []; }
     const root = unwrapObject(parseJsonSafe(resp.body));
@@ -5115,7 +7843,7 @@ export class MoviePilotRepository {
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
       if (!r) { continue; }
-      const name = strVal(r, 'name');
+      const name = strVal(r, 'name').trim();
       if (name.length > 0) {
         out.push({ name: name, ruleString: strVal(r, 'rule_string') });
       }
@@ -5231,10 +7959,14 @@ export class MoviePilotRepository {
   }
 
   /** 读取并无损维护系统数组配置（Downloaders / MediaServers / Directories）。 */
-  private async fetchRawSettingArray(key: string): Promise<Record<string, Object>[]> {
+  private async fetchRawSettingArray(key: string, preserveIntegers: boolean = false): Promise<Record<string, Object>[]> {
     const resp = await this.get(['system', 'setting', key]);
-    if (resp.status !== 200) { return []; }
-    const root = unwrapObject(parseJsonSafe(resp.body));
+    if (resp.status !== 200) {
+      if (preserveIntegers) { throw new Error('无法读取整理目录配置'); }
+      return [];
+    }
+    const root = unwrapObject(preserveIntegers ? parseStorageJson(resp.body) : parseJsonSafe(resp.body));
+    if (preserveIntegers && (!root || !Array.isArray(root['value']))) { throw new Error('整理目录配置格式无效'); }
     const arr = root ? asArr(root['value']) : [];
     const out: Record<string, Object>[] = [];
     for (let i = 0; i < arr.length; i++) {
@@ -5244,8 +7976,10 @@ export class MoviePilotRepository {
     return out;
   }
 
-  private async saveRawSettingArray(key: string, items: Record<string, Object>[]): Promise<boolean> {
-    const resp = await this.postJson(['system', 'setting', key], JSON.stringify(items));
+  /** 目录写回使用原生大整数 JSON，其他既有设置保持原序列化契约。 */
+  private async saveRawSettingArray(key: string, items: Record<string, Object>[], preserveIntegers: boolean = false): Promise<boolean> {
+    const payload = preserveIntegers ? StorageJSON.stringify(items) : JSON.stringify(items);
+    const resp = await this.postJson(['system', 'setting', key], payload);
     return resp.status >= 200 && resp.status < 300;
   }
 
@@ -5366,8 +8100,9 @@ export class MoviePilotRepository {
     return this.saveRawSettingArray('MediaServers', next);
   }
 
+  /** 读取目录保留旧引用和扩展字段，身份转换仅发生在编辑副本。 */
   async fetchDirectories(): Promise<MpDirectoryConfig[]> {
-    const raw = await this.fetchRawSettingArray('Directories');
+    const raw = await this.fetchRawSettingArray('Directories', true);
     return raw.map((r: Record<string, Object>, i: number): MpDirectoryConfig => ({
       name: strVal(r, 'name', `目录 ${i + 1}`),
       priority: Math.round(numVal(r, 'priority', i + 1)),
@@ -5380,15 +8115,17 @@ export class MoviePilotRepository {
       renaming: boolVal(r, 'renaming', true),
       scraping: boolVal(r, 'scraping', true),
       notify: boolVal(r, 'notify', true),
-      rawJson: JSON.stringify(r)
+      rawJson: StorageJSON.stringify(r)
     }));
   }
 
+  /** 将已编辑字段合并到最新目录，保留未知字段和其他账号的原始记录。 */
   async saveDirectory(item: MpDirectoryConfig, originalName: string | null): Promise<boolean> {
-    const list = await this.fetchRawSettingArray('Directories');
-    let obj: Record<string, Object> = {};
-    if (item.rawJson.length > 2) {
-      const p = asRec(parseJsonSafe(item.rawJson));
+    const list = await this.fetchRawSettingArray('Directories', true);
+    const latest = list.find((entry: Record<string, Object>) => originalName !== null && strVal(entry, 'name') === originalName);
+    let obj: Record<string, Object> = latest ?? {};
+    if (!latest && item.rawJson.length > 2) {
+      const p = asRec(parseStorageJson(item.rawJson));
       if (p) { obj = p; }
     }
     obj['name'] = item.name.trim();
@@ -5414,25 +8151,27 @@ export class MoviePilotRepository {
       }
     }
     if (!replaced) { next.push(obj); }
-    return this.saveRawSettingArray('Directories', next);
+    return this.saveRawSettingArray('Directories', next, true);
   }
 
+  /** 删除单个目录时同样保留其他目录的扩展字段和原始整数。 */
   async deleteDirectory(name: string): Promise<boolean> {
-    const list = await this.fetchRawSettingArray('Directories');
+    const list = await this.fetchRawSettingArray('Directories', true);
     const next = list.filter((r: Record<string, Object>) => strVal(r, 'name') !== name);
-    return this.saveRawSettingArray('Directories', next);
+    return this.saveRawSettingArray('Directories', next, true);
   }
 
+  /** 读取普通用户可用的公开脱敏选项，保留实例顺序且不读取存储凭据设置。 */
   async fetchStorages(): Promise<MpStorageConfig[]> {
-    const raw = await this.fetchRawSettingArray('Storages');
+    const response = await this.get(['storage', 'options']);
+    if (response.status !== 200) { return []; }
+    const raw = unwrapArray(parseJsonSafe(response.body));
     const out: MpStorageConfig[] = [];
     for (let i = 0; i < raw.length; i++) {
-      const t = strVal(raw[i], 'type');
-      const n = strVal(raw[i], 'name') || t;
-      if (t.length > 0) { out.push({ name: n, type: t }); }
-    }
-    if (out.length === 0) {
-      out.push({ name: '本地存储', type: 'local' });
+      const item = asRec(raw[i]);
+      const t = strVal(item, 'type');
+      const n = strVal(item, 'name') || t;
+      if (t.length > 0) { out.push({ name: n, type: t, id: strVal(item, 'id') || undefined }); }
     }
     return out;
   }
@@ -5465,22 +8204,65 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
-  /** 在线识别种子/文件名。 */
-  async recognizeTitle(title: string, subtitle: string = ''): Promise<MpRecognizeResult | null> {
+  /** 在线识别种子/文件名（对标 Web `NameTestView.vue` / iOS：支持指定数据源与临时自定义识别词及完整元信息链路）。 */
+  async recognizeTitle(
+    title: string,
+    subtitle: string = '',
+    mediaSource: string = '',
+    customWords: string = ''
+  ): Promise<MpRecognizeResult | null> {
     const q: Record<string, string> = {};
     q['title'] = title.trim();
     if (subtitle.trim().length > 0) { q['subtitle'] = subtitle.trim(); }
+    if (mediaSource.trim().length > 0) { q['media_source'] = mediaSource.trim(); }
+    if (customWords.trim().length > 0) { q['custom_words'] = customWords.trim(); }
     const resp = await this.get(['media', 'recognize'], q);
     if (resp.status !== 200) { return null; }
     const root = unwrapObject(parseJsonSafe(resp.body));
     if (!root) { return null; }
     const meta = asRec(root['meta_info']);
     const media = asRec(root['media_info']);
+    const mediaTitle = strVal(media, 'title').trim();
+    const mediaTitleYear = strVal(media, 'title_year').trim();
+    const matched = media !== null && (mediaTitle.length > 0 || mediaTitleYear.length > 0);
+    const headline = mediaTitleYear || mediaTitle || strVal(meta, 'name').trim()
+      || strVal(meta, 'cn_name').trim() || strVal(meta, 'en_name').trim() || '未识别到匹配媒体';
+    const metaFields: MpRecognizeMetaField[] = [];
+    const addField = (label: string, val: string): void => {
+      const clean = val.trim();
+      if (clean.length > 0 && clean.toLowerCase() !== 'none' && clean.toLowerCase() !== 'null') {
+        metaFields.push({ label: label, value: clean });
+      }
+    };
+    addField('提取名称', strVal(meta, 'name'));
+    addField('中文名', strVal(meta, 'cn_name'));
+    addField('英文名', strVal(meta, 'en_name'));
+    addField('年份', strVal(meta, 'year'));
+    addField('季 / 集', strVal(meta, 'season_episode'));
+    addField('分辨率', strVal(meta, 'resource_pix'));
+    addField('质量版本', strVal(meta, 'edition') || strVal(meta, 'resource_type'));
+    addField('视频编码', strVal(meta, 'video_encode'));
+    addField('音频编码', strVal(meta, 'audio_encode'));
+    addField('制作组', strVal(meta, 'resource_team'));
+
+    const rawWords = meta ? asArr(meta['apply_words']) : [];
+    const applyWords: string[] = [];
+    for (let i = 0; i < rawWords.length; i++) {
+      const w = String(rawWords[i] ?? '').trim();
+      if (w.length > 0) { applyWords.push(w); }
+    }
+    const rawMediaId = strVal(media, 'media_id').trim() || strVal(media, 'tmdb_id').trim();
     return {
-      title: strVal(media, 'title') || strVal(meta, 'cn_name') || strVal(meta, 'name'),
+      matched: matched,
+      headline: headline,
+      title: mediaTitle || strVal(meta, 'cn_name') || strVal(meta, 'name'),
       enTitle: strVal(media, 'en_title') || strVal(meta, 'en_name'),
       year: strVal(media, 'year') || strVal(meta, 'year'),
       type: strVal(media, 'type') || strVal(meta, 'type', '未知'),
+      mediaSource: strVal(media, 'media_source').trim(),
+      mediaId: rawMediaId,
+      category: strVal(media, 'category').trim(),
+      voteAverage: numVal(media, 'vote_average', 0),
       season: strVal(meta, 'season'),
       episode: strVal(meta, 'episode'),
       resolution: strVal(meta, 'resource_pix'),
@@ -5488,36 +8270,114 @@ export class MoviePilotRepository {
       releaseGroup: strVal(meta, 'resource_team'),
       tmdbId: strVal(media, 'tmdb_id'),
       posterUrl: this.resolveImageUrl(strVal(media, 'poster_path')),
-      overview: strVal(media, 'overview')
+      overview: strVal(media, 'overview'),
+      metaFields: metaFields,
+      applyWords: applyWords
     };
   }
 
-  /** 网络连通性检测（多目标并发测试）。 */
+  /** 执行优先级过滤规则测试（`GET /api/v1/system/ruletest`），对标 Web `RuleTestView.vue` / iOS。 */
+  async testFilterRule(title: string, ruleGroupName: string, subtitle: string = ''): Promise<MpRuleTestResult | null> {
+    const q: Record<string, string> = {};
+    q['title'] = title.trim();
+    q['rulegroup_name'] = ruleGroupName.trim();
+    if (subtitle.trim().length > 0) { q['subtitle'] = subtitle.trim(); }
+    const resp = await this.get(['system', 'ruletest'], q);
+    if (resp.status < 200 || resp.status >= 300) { return null; }
+    const raw = asRec(parseJsonSafe(resp.body));
+    if (!raw) { return null; }
+    const data = asRec(raw['data']);
+    const isMatched = boolVal(raw, 'success', false) && boolVal(data, 'matched', false);
+    const meta = asRec(data ? data['meta_info'] : undefined);
+    const media = asRec(data ? data['media_info'] : undefined);
+    const ruleGroup = asRec(data ? data['rulegroup'] : undefined);
+    const tags: string[] = [];
+    const rgName = strVal(data, 'rulegroup_name').trim();
+    if (rgName.length > 0) { tags.push(`规则组：${rgName}`); }
+    const metaType = strVal(meta, 'type').trim();
+    if (metaType.length > 0) { tags.push(metaType); }
+    const se = strVal(meta, 'season_episode').trim();
+    if (se.length > 0) { tags.push(se); }
+    const pix = strVal(meta, 'resource_pix').trim();
+    if (pix.length > 0) { tags.push(pix); }
+    const edition = strVal(meta, 'edition').trim();
+    if (edition.length > 0) { tags.push(edition); }
+    const team = strVal(meta, 'resource_team').trim();
+    if (team.length > 0) { tags.push(team); }
+    const rawPriority = data ? data['priority'] : undefined;
+    const priorityNum = (rawPriority !== null && rawPriority !== undefined && Number.isFinite(Number(rawPriority)))
+      ? Math.round(Number(rawPriority))
+      : null;
+    const msg = strVal(raw, 'message').trim();
+    const matchedSubtitle = strVal(media, 'title_year').trim()
+      || strVal(media, 'title').trim()
+      || strVal(meta, 'name').trim()
+      || title.trim();
+    return {
+      matched: isMatched,
+      priority: priorityNum,
+      subtitle: isMatched ? matchedSubtitle : (msg.length > 0 ? msg : '当前标题未通过所选优先级规则组'),
+      tags: tags,
+      ruleDetail: strVal(ruleGroup, 'rule_string').trim()
+    };
+  }
+
+  /** 拉取服务端预置网络测试目标清单（`GET /api/v1/system/nettest/targets`），对齐 Web/iOS。 */
+  async fetchNetworkTestTargets(): Promise<MpNetworkTestTarget[]> {
+    const resp = await this.get(['system', 'nettest', 'targets']);
+    if (resp.status !== 200) { return []; }
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const out: MpNetworkTestTarget[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const r = asRec(arr[i]);
+      if (!r) { continue; }
+      const id = strVal(r, 'id').trim();
+      if (id.length === 0) { continue; }
+      const name = strVal(r, 'name').trim() || id;
+      out.push({
+        id: id,
+        name: name,
+        address: strVal(r, 'address').trim(),
+        icon: strVal(r, 'icon').trim()
+      });
+    }
+    return out;
+  }
+
+  /** 按 `target_id` 执行单个服务端网络连通测速（`GET /api/v1/system/nettest?target_id=...`），对齐 iOS `runNetTest`。 */
+  async runNetworkTestTarget(targetId: string): Promise<MpNetworkTestOutcome> {
+    const q: Record<string, string> = {};
+    q['target_id'] = targetId;
+    const start = Date.now();
+    try {
+      const resp = await this.get(['system', 'nettest'], q);
+      if (resp.status < 200 || resp.status >= 300) {
+        return { targetId: targetId, ok: false, latencyMs: 0, summary: '连接失败或超时' };
+      }
+      const root = asRec(parseJsonSafe(resp.body));
+      const ok = boolVal(root, 'success', true);
+      const dataRec = asRec(root ? root['data'] : undefined) ?? root;
+      const ms = Math.max(0, Math.round(numVal(dataRec, 'time', Date.now() - start)));
+      const msg = strVal(root, 'message').trim();
+      return {
+        targetId: targetId,
+        ok: ok,
+        latencyMs: ok ? ms : 0,
+        summary: ok ? `连通正常 · ${ms} ms` : (msg.length > 0 ? msg : '连接失败或超时')
+      };
+    } catch {
+      return { targetId: targetId, ok: false, latencyMs: 0, summary: '连接失败或超时' };
+    }
+  }
+
+  /** 网络连通性检测（复用服务端 `/system/nettest/targets` 与 `target_id` 协议）。 */
   async testNetworkConnectivity(): Promise<MpNetworkCheckItem[]> {
-    const targets: string[][] = [
-      ['TheMovieDB API', 'https://api.themoviedb.org'],
-      ['TheMovieDB 图片', 'https://image.tmdb.org'],
-      ['豆瓣', 'https://movie.douban.com'],
-      ['GitHub', 'https://github.com'],
-      ['Fanart', 'https://webservice.fanart.tv']
-    ];
+    const targets = await this.fetchNetworkTestTargets();
     const results: MpNetworkCheckItem[] = [];
     for (let i = 0; i < targets.length; i++) {
-      const tName = targets[i][0];
-      const tUrl = targets[i][1];
-      const q: Record<string, string> = {};
-      q['url'] = tUrl;
-      const start = Date.now();
-      try {
-        const resp = await this.get(['system', 'nettest'], q);
-        const root = asRec(parseJsonSafe(resp.body));
-        const ok = boolVal(root, 'success', resp.status === 200);
-        const dataRec = asRec(root ? root['data'] : undefined);
-        const ms = Math.round(numVal(dataRec, 'time', Date.now() - start));
-        results.push({ name: tName, ok: ok, latencyMs: ms, detail: strVal(root, 'message') || (ok ? '连通正常' : '超时或不可达') });
-      } catch {
-        results.push({ name: tName, ok: false, latencyMs: Date.now() - start, detail: '请求异常' });
-      }
+      const t = targets[i];
+      const outcome = await this.runNetworkTestTarget(t.id);
+      results.push({ name: t.name, ok: outcome.ok, latencyMs: outcome.latencyMs, detail: outcome.summary });
     }
     return results;
   }
@@ -5717,6 +8577,129 @@ export class MoviePilotRepository {
     );
   }
 
+  /** 拉取全部已启用插件声明的 Agent 助手形象（`GET /api/v1/plugin/agent_pets`）。 */
+  async fetchAgentPets(): Promise<MpAgentPetDeclaration[]> {
+    const resp = await this.get(['plugin', 'agent_pets']);
+    if (resp.status < 200 || resp.status >= 300) {
+      return [];
+    }
+    const items = unwrapArray(parseJsonSafe(resp.body));
+    const out: MpAgentPetDeclaration[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const rec = items[i] as Record<string, Object>;
+      if (!rec) { continue; }
+      const pid = strVal(rec, 'plugin_id');
+      const key = strVal(rec, 'key');
+      const mode = strVal(rec, 'mode');
+      const apiVer = numVal(rec, 'api_version', 1);
+      if (!pid || !key || (mode !== 'stage' && mode !== 'renderer') || apiVer !== 1) {
+        continue;
+      }
+      const rawComp = strVal(rec, 'component', 'AgentPet').trim();
+      const comp = rawComp.startsWith('./') ? rawComp.substring(2) : (rawComp.length > 0 ? rawComp : 'AgentPet');
+      const rawPreview = strVal(rec, 'preview_url');
+      const rawAvatar = strVal(rec, 'avatar_url');
+      const rawRandom = rec['random_actions'];
+      const randomActions: string[] = [];
+      if (Array.isArray(rawRandom)) {
+        for (let j = 0; j < rawRandom.length; j++) {
+          const s = String(rawRandom[j] ?? '').trim();
+          if (s.length > 0) { randomActions.push(s); }
+        }
+      }
+      out.push({
+        id: `${pid}:${key}`,
+        pluginId: pid,
+        sourcePluginId: strVal(rec, 'source_plugin_id') || pid,
+        pluginName: strVal(rec, 'plugin_name') || pid,
+        key: key,
+        name: strVal(rec, 'name') || key,
+        description: strVal(rec, 'description'),
+        mode: mode,
+        component: comp,
+        apiVersion: apiVer,
+        previewUrl: rawPreview.length > 0 ? this.resolveImageUrl(rawPreview) : '',
+        avatarUrl: rawAvatar.length > 0 ? this.resolveImageUrl(rawAvatar) : '',
+        remoteUrl: strVal(rec, 'remote_url'),
+        pluginVersion: strVal(rec, 'plugin_version'),
+        bubbles: strVal(rec, 'bubbles', 'host'),
+        randomActions: randomActions
+      });
+    }
+    return out;
+  }
+
+  /** 读取当前用户在 `user/config/AgentPet` 中保存的助手形象选择。 */
+  async fetchAgentPetSelection(): Promise<MpAgentPetSelection> {
+    const resp = await this.get(['user', 'config', 'AgentPet']);
+    if (resp.status < 200 || resp.status >= 300) {
+      return { kind: 'default', pluginId: '', key: '' };
+    }
+    const root = unwrapObject(parseJsonSafe(resp.body));
+    const val = root ? root['value'] : undefined;
+    if (typeof val === 'string' && val === 'builtin') {
+      return { kind: 'builtin', pluginId: '', key: '' };
+    }
+    if (val && typeof val === 'object') {
+      const rec = val as Record<string, Object>;
+      const pid = strVal(rec, 'plugin_id');
+      const key = strVal(rec, 'key');
+      if (pid.length > 0 && key.length > 0) {
+        return { kind: 'plugin', pluginId: pid, key: key };
+      }
+    }
+    return { kind: 'default', pluginId: '', key: '' };
+  }
+
+  /** 保存用户助手形象选择至 `user/config/AgentPet`（与 Web/iOS/Android 互通）。 */
+  async saveAgentPetSelection(sel: MpAgentPetSelection): Promise<boolean> {
+    let body = 'null';
+    if (sel.kind === 'builtin') {
+      body = '"builtin"';
+    } else if (sel.kind === 'plugin' && sel.pluginId.length > 0 && sel.key.length > 0) {
+      body = JSON.stringify({ 'plugin_id': sel.pluginId, 'key': sel.key });
+    }
+    const resp = await this.postJson(['user', 'config', 'AgentPet'], body);
+    return resp.status >= 200 && resp.status < 300;
+  }
+
+  /** 读取后端全局用户设置中的 Agent 与 App 资源搜索策略，并同步到 `AppStorage`。 */
+  async fetchGlobalAgentPolicy(): Promise<MpAgentGlobalPolicy | null> {
+    const requestGeneration = this.nativePasskeySessionGeneration;
+    const requestOrigin = this.baseUrl;
+    const requestToken = this.token;
+    const resp = await this.get(['system', 'global', 'user']);
+    if (
+      requestGeneration !== this.nativePasskeySessionGeneration ||
+      requestOrigin !== this.baseUrl ||
+      requestToken !== this.token
+    ) {
+      return null;
+    }
+    if (resp.status < 200 || resp.status >= 300) {
+      return null;
+    }
+    const root = unwrapObject(parseJsonSafe(resp.body));
+    if (!root) {
+      MoviePilotRepository.setAppStorageResourceSearchEnable(true);
+      return { enabled: false, hideEntry: false, defaultPetId: '', resourceSearchEnable: true };
+    }
+    const resourceSearchEnable = parseResourceSearchEnable(root);
+    MoviePilotRepository.setAppStorageResourceSearchEnable(resourceSearchEnable);
+    return {
+      enabled: boolVal(root, 'AI_AGENT_ENABLE', false),
+      hideEntry: boolVal(root, 'AI_AGENT_HIDE_ENTRY', false),
+      defaultPetId: strVal(root, 'AI_AGENT_PET').trim(),
+      resourceSearchEnable: resourceSearchEnable
+    };
+  }
+
+  /** 读取全局默认助手形象配置 `AI_AGENT_PET`。 */
+  async fetchGlobalAgentPetDefault(): Promise<string> {
+    const policy = await this.fetchGlobalAgentPolicy();
+    return policy ? policy.defaultPetId : '';
+  }
+
   /** 读取单值系统设置（如 `RECOGNIZE_SOURCE` / `SCRAP_SOURCE` / `SEARCH_SOURCE` / `SUBSCRIBE_MODE`）。 */
   async fetchSystemSettingString(key: string, fallback: string = ''): Promise<string> {
     const resp = await this.get(['system', 'setting', key]);
@@ -5739,7 +8722,19 @@ export class MoviePilotRepository {
   /** 保存单值系统设置（自动序列化字符串或布尔值）。 */
   async saveSystemSettingScalar(key: string, rawJsonLiteral: string): Promise<boolean> {
     const resp = await this.postJson(['system', 'setting', key], rawJsonLiteral);
-    return resp.status >= 200 && resp.status < 300;
+    const parsed = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (!parsed || parsed['success'] !== false);
+    if (
+      ok && (
+        key === 'GLOBAL_IMAGE_CACHE' ||
+        key === 'TMDB_IMAGE_DOMAIN' ||
+        key === 'BANGUMI_PROXY_ENABLE' ||
+        key === 'BANGUMI_IMAGE_DOMAIN'
+      )
+    ) {
+      await this.refreshGlobalImageSettings();
+    }
+    return ok;
   }
 
   /** 新增或编辑通知渠道配置（无损维护 `Notifications` 系统数组）。 */
@@ -5787,68 +8782,182 @@ export class MoviePilotRepository {
     return this.saveRawSettingArray('Notifications', next);
   }
 
-  /** 查询真实渠道授权与待审批列表（`GET /api/v1/authorization`）。 */
+  /** 读取当前后端 `data.members`，尾斜杠避免认证请求重定向。 */
+  private async authorizationMembers(): Promise<Object[]> {
+    const resp = await this.get(['authorization'], {}, true);
+    if (resp.status !== 200) { throw new Error(`加载渠道授权失败（HTTP ${resp.status}）`); }
+    const root = unwrapObject(parseJsonSafe(resp.body));
+    return root ? asArr(root['members']) : [];
+  }
+
+  /** 展示渠道真实发送者和审批状态，不将拒绝或停用记录归为已授权。 */
   async fetchAuthorizations(): Promise<MpAuthorizationItem[]> {
-    let resp = await this.get(['authorization']);
-    if (resp.status === 404) {
-      resp = await this.get(['authorization', 'sessions']);
-    }
-    if (resp.status !== 200) { return []; }
-    const parsed = parseJsonSafe(resp.body);
-    let arr = unwrapArray(parsed);
-    if (arr.length === 0) {
-      const root = unwrapObject(parsed);
-      if (root) {
-        arr = asArr(root['sessions']).concat(asArr(root['pending'])).concat(asArr(root['authorizations']));
-      }
-    }
+    const arr = await this.authorizationMembers();
     const out: MpAuthorizationItem[] = [];
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
       if (!r) { continue; }
-      const st = strVal(r, 'status', boolVal(r, 'approved', true) ? 'authorized' : 'pending');
+      const st = strVal(r, 'status');
       out.push({
-        id: strVal(r, 'id') || strVal(r, 'session_id') || strVal(r, 'code', `auth_${i}`),
-        channel: strVal(r, 'channel') || strVal(r, 'source') || strVal(r, 'type', 'telegram'),
-        name: strVal(r, 'name') || strVal(r, 'username') || strVal(r, 'user_id') || strVal(r, 'title', '外部会话'),
+        id: strVal(r, 'id'),
+        channel: strVal(r, 'channel'),
+        name: strVal(r, 'display_name') || strVal(r, 'sender_id'),
         status: st,
-        createdAt: strVal(r, 'created_at') || strVal(r, 'time'),
-        expiresAt: strVal(r, 'expires_at'),
-        approved: st === 'authorized' || st === 'approved' || st === 'active' || boolVal(r, 'approved', false)
+        createdAt: new Date(numVal(r, 'created_at') * 1000).toISOString(),
+        expiresAt: '',
+        approved: st === 'approved'
       });
     }
     return out;
   }
 
-  /** 生成 5 分钟渠道关联绑定码（`POST /api/v1/authorization/code` / `POST /api/v1/authorization`）。 */
+  /** 从一次性关联码接口读取绝对到期时间，保留失败状态供界面展示。 */
   async generateAuthorizationCode(): Promise<MpAuthorizationCode> {
-    let resp = await this.postJson(['authorization', 'code'], '{}');
-    if (resp.status === 404 || resp.status === 405) {
-      resp = await this.postJson(['authorization'], '{}');
-    }
+    const resp = await this.postJson(['authorization', 'binding'], '{}');
     const root = unwrapObject(parseJsonSafe(resp.body));
-    const code = root ? (strVal(root, 'code') || strVal(root, 'bind_code') || strVal(root, 'token')) : '';
-    const expires = root ? Math.round(numVal(root, 'expires_in', 300)) : 300;
-    const rawRoot = asRec(parseJsonSafe(resp.body));
-    const msg = strVal(rawRoot, 'message') || (code.length > 0 ? '已生成渠道授权绑定码' : '当前实例暂未启用绑定码接口或无待绑定请求');
+    const code = strVal(root, 'code');
+    if (resp.status < 200 || resp.status >= 300 || code.length === 0) {
+      throw new Error(`生成渠道关联码失败（HTTP ${resp.status}）`);
+    }
     return {
       code: code,
-      expiresIn: expires,
-      message: msg
+      expiresIn: Math.max(0, Math.floor(numVal(root, 'expires_at') - Date.now() / 1000)),
+      message: '请在本人渠道私聊中发送 /bind ' + code
     };
   }
 
-  /** 审批通过待授权渠道请求（`POST /api/v1/authorization/approve`）。 */
-  async approveAuthorization(idOrCode: string): Promise<boolean> {
-    const payloadObj: Record<string, string> = {};
-    payloadObj['id'] = idOrCode;
-    payloadObj['code'] = idOrCode;
-    payloadObj['session_id'] = idOrCode;
-    let resp = await this.postJson(['authorization', 'approve'], JSON.stringify(payloadObj));
-    if (resp.status === 404) {
-      resp = await this.postJson(['authorization', idOrCode, 'approve'], '{}');
+  /** 仅更新成员状态，保留原角色与能力，避免审批或停用时重置授权。 */
+  private async updateAuthorizationStatus(id: string, status: string): Promise<boolean> {
+    const requestBase = this.baseUrl;
+    const requestToken = this.token;
+    const members = await this.authorizationMembers();
+    if (requestBase !== this.baseUrl || requestToken !== this.token) { return false; }
+    for (let i = 0; i < members.length; i++) {
+      const member = asRec(members[i]);
+      if (member && strVal(member, 'id') === id) {
+        const payload: Record<string, Object> = {};
+        payload['status'] = status;
+        payload['role'] = member['role'];
+        payload['scopes'] = member['scopes'];
+        const resp = await this.putJson(['authorization', id], JSON.stringify(payload));
+        const root = asRec(parseJsonSafe(resp.body));
+        return resp.status >= 200 && resp.status < 300 && boolVal(root, 'success', false);
+      }
     }
-    return resp.status >= 200 && resp.status < 300;
+    return false;
+  }
+
+  /** 通过当前成员状态更新契约批准申请。 */
+  async approveAuthorization(idOrCode: string): Promise<boolean> {
+    return this.updateAuthorizationStatus(idOrCode, 'approved');
+  }
+
+  /** 读取服务端后台更新状态；状态由服务端自动检查维护，客户端只做展示。 */
+  async fetchSystemUpdateStatus(): Promise<MpSystemUpdateStatus> {
+    const resp = await this.get(['system', 'update', 'status']);
+    const data = unwrapObject(parseJsonSafe(resp.body));
+    if (resp.status < 200 || resp.status >= 300 || !data) {
+      throw new Error(`读取更新状态失败（HTTP ${resp.status}）`);
+    }
+    return this.parseSystemUpdateStatus(data);
+  }
+
+  /** 请求服务端立即检查更新，客户端不直接访问 GitHub。 */
+  async checkSystemUpdate(): Promise<MpSystemUpdateStatus> {
+    const resp = await this.postJson(['system', 'update', 'check'], '{}');
+    const data = unwrapObject(parseJsonSafe(resp.body));
+    if (resp.status < 200 || resp.status >= 300 || !data) {
+      throw new Error(`检查更新失败（HTTP ${resp.status}）`);
+    }
+    return this.parseSystemUpdateStatus(data);
+  }
+
+  /** 请求服务端后台下载指定类型更新，返回最新状态快照。 */
+  async downloadSystemUpdate(target: string = 'application'): Promise<MpSystemUpdateStatus> {
+    const payload: MpSystemUpdateTargetPayload = { target: target };
+    const resp = await this.postJson(
+      ['system', 'update', 'download'],
+      JSON.stringify(payload)
+    );
+    const data = unwrapObject(parseJsonSafe(resp.body));
+    if (resp.status < 200 || resp.status >= 300 || !data) {
+      const message = strVal(data, 'message', '');
+      throw new Error(message.length > 0 ? message : `启动下载失败（HTTP ${resp.status}）`);
+    }
+    return this.parseSystemUpdateStatus(data);
+  }
+
+  /** 确认安装并触发服务端重启；返回服务端提示文案。 */
+  async installSystemUpdate(target: string = 'application'): Promise<string> {
+    const payload: MpSystemUpdateTargetPayload = { target: target };
+    const resp = await this.postJson(
+      ['system', 'update', 'install'],
+      JSON.stringify(payload)
+    );
+    const data = unwrapObject(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && boolVal(data, 'success', true);
+    const message = strVal(data, 'message', '');
+    if (!ok) {
+      throw new Error(message.length > 0 ? message : `安装失败（HTTP ${resp.status}）`);
+    }
+    return message.length > 0 ? message : '已触发重启安装';
+  }
+
+  /** 宽松解析服务端更新聚合状态，字段缺失时保留安全默认值。 */
+  private parseSystemUpdateStatus(data: Record<string, Object>): MpSystemUpdateStatus {
+    const rawItems = asArr(data['updates']);
+    const updates: MpSystemUpdateItem[] = [];
+    for (let i = 0; i < rawItems.length; i++) {
+      const item = asRec(rawItems[i]);
+      if (item) {
+        updates.push(this.parseSystemUpdateItem(item));
+      }
+    }
+    return {
+      supportsBatchUpdate: boolVal(data, 'supports_batch_update', false),
+      autoUpdate: boolVal(data, 'auto_update', false),
+      autoUpdateResource: boolVal(data, 'auto_update_resource', true),
+      state: strVal(data, 'state', 'idle'),
+      currentVersion: strVal(data, 'current_version', ''),
+      version: strVal(data, 'version', ''),
+      frontendVersion: strVal(data, 'frontend_version', ''),
+      releaseName: strVal(data, 'release_name', ''),
+      releaseNotes: strVal(data, 'release_notes', ''),
+      publishedAt: strVal(data, 'published_at', ''),
+      checkedAt: strVal(data, 'checked_at', ''),
+      downloadedBytes: numVal(data, 'downloaded_bytes', 0),
+      totalBytes: numVal(data, 'total_bytes', 0),
+      progress: numVal(data, 'progress', 0),
+      error: strVal(data, 'error', ''),
+      canUpdate: boolVal(data, 'can_update', false),
+      canInstall: boolVal(data, 'can_install', false),
+      updates: updates
+    };
+  }
+
+  /** 解析单类更新项，保留服务端版本与进度。 */
+  private parseSystemUpdateItem(data: Record<string, Object>): MpSystemUpdateItem {
+    return {
+      type: strVal(data, 'type', ''),
+      state: strVal(data, 'state', 'idle'),
+      currentVersion: strVal(data, 'current_version', ''),
+      version: strVal(data, 'version', ''),
+      frontendVersion: strVal(data, 'frontend_version', ''),
+      currentAuthVersion: strVal(data, 'current_auth_version', ''),
+      authVersion: strVal(data, 'auth_version', ''),
+      currentIndexerVersion: strVal(data, 'current_indexer_version', ''),
+      indexerVersion: strVal(data, 'indexer_version', ''),
+      releaseName: strVal(data, 'release_name', ''),
+      releaseNotes: strVal(data, 'release_notes', ''),
+      publishedAt: strVal(data, 'published_at', ''),
+      checkedAt: strVal(data, 'checked_at', ''),
+      downloadedBytes: numVal(data, 'downloaded_bytes', 0),
+      totalBytes: numVal(data, 'total_bytes', 0),
+      progress: numVal(data, 'progress', 0),
+      error: strVal(data, 'error', ''),
+      canUpdate: boolVal(data, 'can_update', false),
+      canInstall: boolVal(data, 'can_install', false)
+    };
   }
 
   /** 读取当前实例的匿名版本统计开关与统计服务地址（`GET /api/v1/system/env`）。 */
@@ -5877,10 +8986,9 @@ export class MoviePilotRepository {
     }
   }
 
-  /** 撤销已授权的渠道绑定（`DELETE /api/v1/authorization/{id}`）。 */
+  /** 撤销对应停用不可变成员记录，后端不提供 DELETE。 */
   async revokeAuthorization(sessionId: string): Promise<boolean> {
-    const resp = await this.deleteReq(['authorization', sessionId]);
-    return resp.status >= 200 && resp.status < 300;
+    return this.updateAuthorizationStatus(sessionId, 'disabled');
   }
 
   private danmakuCommentsCache: Map<number, MpDanmakuCachedEntry> = new Map<number, MpDanmakuCachedEntry>();

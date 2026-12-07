@@ -20,8 +20,8 @@ settings:
     SWIFT_VERSION: "6.0"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: 2.0.7
-    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: 2.1.2
+    CURRENT_PROJECT_VERSION: 48
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
     MOVIEPILOT_APNS_ENVIRONMENT: production
@@ -54,6 +54,8 @@ targets:
       - package: VLCKit
       - target: MoviePilotWidgets
         embed: true
+      - target: MoviePilotNotificationService
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.moviepilot.app
@@ -80,6 +82,23 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.moviepilot.app.widgets
         INFOPLIST_FILE: MoviePilotWidgets/Info.plist
         GENERATE_INFOPLIST_FILE: false
+        CODE_SIGN_ENTITLEMENTS: MoviePilotWidgets/Widgets.entitlements
+        APPLICATION_EXTENSION_API_ONLY: true
+        SKIP_INSTALL: true
+  MoviePilotNotificationService:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: MoviePilotNotificationService
+        excludes: [Info.plist]
+    dependencies:
+      - package: MoviePilotCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.moviepilot.app.notifications
+        INFOPLIST_FILE: MoviePilotNotificationService/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        # 通知扩展只需要与小组件相同的共享组，复用同一份权限文件，避免两处组名不一致。
         CODE_SIGN_ENTITLEMENTS: MoviePilotWidgets/Widgets.entitlements
         APPLICATION_EXTENSION_API_ONLY: true
         SKIP_INSTALL: true

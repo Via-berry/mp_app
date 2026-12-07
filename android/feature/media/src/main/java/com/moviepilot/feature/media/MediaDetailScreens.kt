@@ -64,6 +64,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -75,6 +76,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.TransformOrigin
+import com.moviepilot.designsystem.MediaDetailHeroMotion
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -89,7 +93,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.moviepilot.designsystem.NativeAsyncImage as AsyncImage
 import com.moviepilot.designsystem.AdaptiveDeviceLayout
 import com.moviepilot.designsystem.CinematicCircleButton
 import com.moviepilot.designsystem.CinematicGlassSurface
@@ -98,6 +102,8 @@ import com.moviepilot.designsystem.ExpressiveHeaderActionButton
 import com.moviepilot.designsystem.ExpressiveTintedScaffold
 import com.moviepilot.designsystem.LocalBottomOverlayInset
 import com.moviepilot.designsystem.LocalMoviePilotColors
+import com.moviepilot.feature.subscribe.SubscribeEditorSheet
+import com.moviepilot.designsystem.MultiSourceRatingsRow
 import com.moviepilot.designsystem.NativeAdaptiveBadge
 import com.moviepilot.designsystem.NativeAdaptivePill
 import com.moviepilot.designsystem.NativeCardListSkeleton
@@ -115,6 +121,7 @@ import com.moviepilot.designsystem.ProvideSkeletonShimmer
 import com.moviepilot.designsystem.SkeletonCardStyle
 import com.moviepilot.designsystem.SkeletonSurfaceRole
 import com.moviepilot.designsystem.nativePosterGridSkeletonItems
+import com.moviepilot.designsystem.remoteFocusHighlight
 import com.moviepilot.feature.subscribe.SubscribeFilesSheet
 import com.moviepilot.media.MediaPlaybackRequest
 import com.moviepilot.media.QueueTrackSpec
@@ -123,11 +130,10 @@ import com.moviepilot.rustbridge.MediaCardItem
 import com.moviepilot.rustbridge.MediaEpisodeDto
 import com.moviepilot.rustbridge.MediaLibraryStatusDto
 import com.moviepilot.rustbridge.MediaPersonDto
+import com.moviepilot.rustbridge.MediaRatingBadgeDto
 import com.moviepilot.rustbridge.MediaSeasonDto
 import com.moviepilot.rustbridge.MoviePilotRepository
 import com.moviepilot.rustbridge.SubscribeItemDto
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -151,6 +157,7 @@ fun MediaDetailScreen(
     onOpenMedia: (MediaCardItem) -> Unit = {},
     onOpenServerDetail: ((itemId: String, server: String, title: String) -> Unit)? = null,
     onOpenSeasonDetail: ((seriesItem: MediaCardItem, season: MediaSeasonDto, seriesItemId: String, server: String) -> Unit)? = null,
+    remoteFocusActive: Boolean = true,
 ) {
     val colors = LocalMoviePilotColors.current
     val bottomOverlayInset = LocalBottomOverlayInset.current
@@ -170,10 +177,11 @@ fun MediaDetailScreen(
     val density = LocalDensity.current
     val heroHeightPx = with(density) { heroHeight.toPx().coerceAtLeast(1f) }
     val scope = rememberCoroutineScope()
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
     val listState = rememberLazyListState()
-    val localHaze = remember { HazeState() }
 
     var detail by remember(item.resolvedId) { mutableStateOf(item) }
+    var multiRatings by remember(item.resolvedId) { mutableStateOf(repository.seedRatingsForCard(item)) }
     var credits by remember(item.resolvedId) { mutableStateOf<List<MediaPersonDto>>(emptyList()) }
     var seasons by remember(item.resolvedId) { mutableStateOf<List<MediaSeasonDto>>(emptyList()) }
     val episodesBySeason = remember(item.resolvedId) { mutableStateMapOf<Int, List<MediaEpisodeDto>>() }
@@ -188,6 +196,8 @@ fun MediaDetailScreen(
     var pendingUnsubscribeSeason by remember(item.resolvedId) { mutableStateOf<Int?>(null) }
     var showUnsubscribeDialog by remember(item.resolvedId) { mutableStateOf(false) }
     var activeSubscribeFilesId by remember(item.resolvedId) { mutableStateOf<Int?>(null) }
+    var activeSubscribeEditor by remember(item.resolvedId) { mutableStateOf<SubscribeItemDto?>(null) }
+    var isSavingSubscribeEditor by remember(item.resolvedId) { mutableStateOf(false) }
     var isMutatingSubscribe by remember(item.resolvedId) { mutableStateOf(false) }
     var libraryStatus by remember(item.resolvedId) { mutableStateOf(MediaLibraryStatusDto(inLibrary = item.inLibrary)) }
     var playableEpisodesBySeason by remember(item.resolvedId) { mutableStateOf<Map<Int, Map<Int, String>>>(emptyMap()) }
@@ -196,6 +206,7 @@ fun MediaDetailScreen(
     var feedback by remember(item.resolvedId) { mutableStateOf<String?>(null) }
     var feedbackIsError by remember(item.resolvedId) { mutableStateOf(false) }
     var isDetailLoading by remember(item.resolvedId) { mutableStateOf(true) }
+    var isLibraryStatusReady by remember(item.resolvedId) { mutableStateOf(false) }
     var loadingSeasons by remember(item.resolvedId) { mutableStateOf<Set<Int>>(emptySet()) }
     var isRefreshing by remember { mutableStateOf(false) }
 
@@ -244,6 +255,7 @@ fun MediaDetailScreen(
             val querySeason = if (resolvedIsTv) (detail.season ?: item.season ?: seasons.firstOrNull()?.seasonNumber ?: 1) else null
             val libStatus = repository.checkMediaInLibraryStatus(detail, season = querySeason)
             libraryStatus = libStatus
+            isLibraryStatusReady = true
             if (resolvedIsTv) {
                 subscribedSeasons = libStatus.subscribedSeasons.keys +
                     (if (libStatus.subscribed && querySeason != null) setOf(querySeason) else emptySet())
@@ -271,23 +283,39 @@ fun MediaDetailScreen(
             if (libStatus.inLibrary && !detail.inLibrary) {
                 detail = detail.copy(inLibrary = true)
             }
+            multiRatings = repository.seedRatingsForCard(detail)
+            launch {
+                val enrichedRatings = repository.fetchMultiSourceRatings(
+                    item = detail,
+                    serverItemId = libStatus.itemId,
+                    serverName = libStatus.server,
+                )
+                if (enrichedRatings.isNotEmpty()) {
+                    multiRatings = enrichedRatings
+                }
+            }
             isRefreshing = false
         }
     }
 
     LaunchedEffect(item.resolvedId) { loadDetail(clearUserOverrides = false) }
 
-    val scrollUpPx by remember {
-        derivedStateOf {
-            if (listState.firstVisibleItemIndex == 0) {
-                listState.firstVisibleItemScrollOffset.toFloat().coerceAtLeast(0f)
-            } else {
-                heroHeightPx
-            }
+    val scrollUpPxProvider: () -> Float = {
+        if (listState.firstVisibleItemIndex == 0) {
+            listState.firstVisibleItemScrollOffset.toFloat().coerceAtLeast(0f)
+        } else {
+            heroHeightPx
         }
     }
-    val progress = (scrollUpPx / (heroHeightPx * 0.62f)).coerceIn(0f, 1f)
-    val eased = progress * progress * (3f - 2f * progress)
+    val easedProvider: () -> Float = {
+        val p = (scrollUpPxProvider() / (heroHeightPx * 0.62f)).coerceIn(0f, 1f)
+        p * p * (3f - 2f * p)
+    }
+    val isHeroScrolledAway by remember(heroHeightPx) {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset >= (heroHeightPx * 0.62f).toInt()
+        }
+    }
 
     val isTv = MoviePilotRepository.isTvType(detail.type) || MoviePilotRepository.isTvType(item.type) || seasons.isNotEmpty()
     val effectiveSubscribedSeasons = remember(subscribedSeasons, userSeasonOverrides.toMap()) {
@@ -324,17 +352,17 @@ fun MediaDetailScreen(
             imdbId = detail.imdbId,
             tvdbId = detail.tvdbId,
         )
-        val (ok, msg, subId) = repository.createOrUpdateSubscriptionFull(
-            SubscribeItemDto(
-                name = detail.title,
-                year = detail.year,
-                type = if (isTv) "电视剧" else "电影",
-                season = if (isTv) (targetSeason ?: 1) else null,
-                totalEpisode = totalEps,
-                mediaSource = canonicalIdentity?.first ?: "themoviedb",
-                mediaId = canonicalIdentity?.second.orEmpty(),
-            ),
+        val mediaType = if (isTv) "电视剧" else "电影"
+        val createdSeed = SubscribeItemDto(
+            name = detail.title,
+            year = detail.year,
+            type = mediaType,
+            season = if (isTv) (targetSeason ?: 1) else null,
+            totalEpisode = totalEps,
+            mediaSource = canonicalIdentity?.first ?: "themoviedb",
+            mediaId = canonicalIdentity?.second.orEmpty(),
         )
+        val (ok, msg, subId) = repository.createOrUpdateSubscriptionFull(createdSeed)
         isMutatingSubscribe = false
         if (ok) {
             if (isTv) {
@@ -350,32 +378,41 @@ fun MediaDetailScreen(
                 feedback = "已添加到我的订阅"
             }
             feedbackIsError = false
+            if (subId != null && subId > 0 && repository.shouldShowEditDialogOnSubscribe(mediaType)) {
+                activeSubscribeEditor = repository.fetchSubscriptionDetail(subId) ?: createdSeed.copy(id = subId)
+            }
         } else {
             feedbackIsError = true
             feedback = msg
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        // 1. 底层固定沉浸海报 + 滚动正文（共同作为顶部渐进状态栏模糊源）
+    val remoteNavigation = rememberDetailRemoteNavigation(
+        screenKey = item.resolvedId,
+        listState = listState,
+        active = remoteFocusActive,
+        blocked = showUnsubscribeDialog || activeSubscribeFilesId != null || activeSubscribeEditor != null,
+        ready = !isDetailLoading && (detail.inLibrary || isLibraryStatusReady),
+    )
+
+    Box(modifier = Modifier.fillMaxSize().then(remoteNavigation.pageModifier())) {
+        // 1. 底层固定沉浸海报 + 滚动正文（仅在绘制阶段更新视差与透明度，零整页重组）
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .hazeSource(localHaze),
+            modifier = Modifier.fillMaxSize(),
         ) {
-            if (colors.isDark) {
+            if (colors.isDark && !isHeroScrolledAway) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xFF0A0A16).copy(alpha = ((1f - eased * 1.15f).coerceAtLeast(0f)) * 0.55f)),
+                        .graphicsLayer {
+                            alpha = ((1f - easedProvider() * 1.15f).coerceAtLeast(0f)) * 0.55f
+                        }
+                        .background(Color(0xFF0A0A16)),
                 )
             }
 
-            if (progress < 0.99f) {
+            if (!isHeroScrolledAway) {
                 val backdropHeight = heroHeight * 1.06f
-                val parallaxY = -scrollUpPx.coerceAtMost(heroHeightPx) * 0.08f
-                val maskShiftY = -scrollUpPx * 0.85f
-                val visibility = (1f - eased * 0.96f).coerceIn(0f, 1f)
                 val fadeBase = androidx.compose.material3.MaterialTheme.colorScheme.background
 
                 Box(
@@ -383,12 +420,14 @@ fun MediaDetailScreen(
                         .fillMaxWidth()
                         .height(backdropHeight)
                         .graphicsLayer {
-                            translationY = parallaxY
-                            alpha = visibility
+                            val sPx = scrollUpPxProvider()
+                            translationY = -sPx.coerceAtMost(heroHeightPx) * 0.08f
+                            alpha = (1f - easedProvider() * 0.96f).coerceIn(0f, 1f)
                             compositingStrategy = CompositingStrategy.Offscreen
                         }
                         .drawWithContent {
                             drawContent()
+                            val maskShiftY = -scrollUpPxProvider() * 0.85f
                             val h = size.height.coerceAtLeast(1f)
                             val shiftFraction = (maskShiftY / h).coerceIn(-0.95f, 0f)
                             val p1 = (0.58f + shiftFraction).coerceIn(0f, 1f)
@@ -427,33 +466,46 @@ fun MediaDetailScreen(
                     }
                     var artIdx by remember(artCandidates) { mutableStateOf(0) }
                     val resolvedHeroArt = artCandidates.getOrNull(artIdx)
-                    if (!resolvedHeroArt.isNullOrBlank()) {
-                        AsyncImage(
-                            model = resolvedHeroArt,
-                            contentDescription = detail.title,
-                            contentScale = ContentScale.Crop,
-                            onError = { if (artIdx + 1 < artCandidates.size) artIdx++ },
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .blur((eased * 14f).dp),
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Brush.verticalGradient(listOf(colors.accent.copy(alpha = 0.45f), Color(0xFF231C35)))),
-                        )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds()
+                            .graphicsLayer {
+                                val heroScale = MediaDetailHeroMotion.scrollUpScale(
+                                    scrollUpPx = scrollUpPxProvider(),
+                                    heroHeightPx = heroHeightPx,
+                                )
+                                scaleX = heroScale
+                                scaleY = heroScale
+                                transformOrigin = TransformOrigin(0.5f, 0.38f)
+                            },
+                    ) {
+                        if (!resolvedHeroArt.isNullOrBlank()) {
+                            AsyncImage(
+                                model = resolvedHeroArt,
+                                contentDescription = detail.title,
+                                contentScale = ContentScale.Crop,
+                                onError = { if (artIdx + 1 < artCandidates.size) artIdx++ },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Brush.verticalGradient(listOf(colors.accent.copy(alpha = 0.45f), Color(0xFF231C35)))),
+                            )
+                        }
                     }
-                    // 仅底部平滑融底托起 Logo 与信息区，顶部首屏保持 100% 清透无遮挡
+                    // 仅底部平滑融底托起 Logo 与信息区，提前中下段承托曲线防海报画面与白字打架，顶部首屏保持 100% 清透无遮挡
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
                                     0.0f to Color.Transparent,
-                                    0.48f to Color.Transparent,
-                                    0.68f to fadeBase.copy(alpha = if (colors.isDark) 0.38f else 0.42f),
-                                    0.88f to fadeBase.copy(alpha = if (colors.isDark) 0.86f else 0.88f),
+                                    0.38f to Color.Transparent,
+                                    0.62f to fadeBase.copy(alpha = if (colors.isDark) 0.58f else 0.56f),
+                                    0.80f to fadeBase.copy(alpha = if (colors.isDark) 0.92f else 0.92f),
                                     1.0f to fadeBase,
                                 ),
                             ),
@@ -548,7 +600,16 @@ fun MediaDetailScreen(
                                         textAlign = TextAlign.Center,
                                     )
                                 }
-                                if (detail.voteAverage > 0.0) {
+                                val resolvedDetailRatings = multiRatings.ifEmpty {
+                                    repository.seedRatingsForCard(detail)
+                                }
+                                if (resolvedDetailRatings.isNotEmpty()) {
+                                    MultiSourceRatingsRow(
+                                        badges = resolvedDetailRatings.map { it.source to it.label },
+                                        isDark = colors.isDark,
+                                        compact = isCompactLandscape,
+                                    )
+                                } else if (detail.voteAverage > 0.0) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFFFC845), modifier = Modifier.size(17.dp))
                                         Text(String.format("%.1f", detail.voteAverage), color = Color(0xFFFFC845), fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -641,6 +702,7 @@ fun MediaDetailScreen(
                                             proxyFallbackUrl = manifest.proxyFallbackUrl,
                                             activeRouteKind = manifest.activeRouteKind,
                                             fallbackRoutes = manifest.fallbackRoutes,
+                                            originUrl = manifest.originUrl,
                                             itemId = manifest.itemId,
                                             server = manifest.server.ifBlank { targetSrv.orEmpty() },
                                             serverType = manifest.serverType,
@@ -648,6 +710,7 @@ fun MediaDetailScreen(
                                             playSessionId = manifest.playSessionId,
                                             progressSyncMode = manifest.progressSyncMode,
                                             resumePositionMs = manifest.resumePositionMs,
+                                            chapters = manifest.chapters,
                                             subtitles = manifest.subtitles.map {
                                                 SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                                             },
@@ -671,7 +734,7 @@ fun MediaDetailScreen(
                         }
 
                         Column(
-                            modifier = Modifier.padding(horizontal = margin),
+                            modifier = Modifier.padding(horizontal = margin).then(remoteNavigation.actionsModifier()),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Row(
@@ -708,7 +771,7 @@ fun MediaDetailScreen(
                                         contentColor = primaryBtnFg,
                                     ),
                                     shape = CircleShape,
-                                    modifier = Modifier.weight(1f).height(actionBtnHeight),
+                                    modifier = Modifier.weight(1f).height(actionBtnHeight).then(remoteNavigation.actionButtonModifier()),
                                 ) {
                                     Icon(
                                         if (primarySubscribed) Icons.Rounded.CheckCircle else Icons.Outlined.BookmarkBorder,
@@ -733,23 +796,26 @@ fun MediaDetailScreen(
                                     )
                                 }
 
-                                CinematicGlassSurface(
-                                    shape = CircleShape,
-                                    blurRadiusDp = 18.dp,
-                                    useLiveBackdropBlur = false,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(actionBtnHeight)
-                                        .clickable { onSearchResource(detail.title) },
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxSize(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center,
+                                if (resourceSearchEnabled) {
+                                    CinematicGlassSurface(
+                                        shape = CircleShape,
+                                        blurRadiusDp = 18.dp,
+                                        useLiveBackdropBlur = false,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(actionBtnHeight)
+                                            .then(remoteNavigation.actionButtonModifier())
+                                            .clickable { onSearchResource(detail.title) },
                                     ) {
-                                        Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(19.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("搜索资源", color = colors.textPrimary, fontSize = if (isCompactLandscape) 14.sp else 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                        Row(
+                                            modifier = Modifier.fillMaxSize(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center,
+                                        ) {
+                                            Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(19.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("搜索资源", color = colors.textPrimary, fontSize = if (isCompactLandscape) 14.sp else 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                        }
                                     }
                                 }
 
@@ -758,7 +824,7 @@ fun MediaDetailScreen(
                                         onClick = triggerPlayNow,
                                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.primaryButtonFg),
                                         shape = CircleShape,
-                                        modifier = Modifier.weight(1f).height(actionBtnHeight),
+                                        modifier = Modifier.weight(1f).height(actionBtnHeight).then(remoteNavigation.primaryModifier()),
                                     ) {
                                         if (libraryStatus.server.isNotBlank()) {
                                             NativeEntityLogo(
@@ -788,7 +854,7 @@ fun MediaDetailScreen(
                                     onClick = triggerPlayNow,
                                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.primaryButtonFg),
                                     shape = CircleShape,
-                                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                                    modifier = Modifier.fillMaxWidth().height(46.dp).then(remoteNavigation.primaryModifier()),
                                 ) {
                                     if (libraryStatus.server.isNotBlank()) {
                                         NativeEntityLogo(
@@ -815,39 +881,49 @@ fun MediaDetailScreen(
                         }
                     }
 
-                    // 3. 剧情简介玻璃卡
+                    // 3. 剧情简介（去外框裸排，提升正文呼吸感）
                     item {
                         val showOverviewShimmer = isDetailLoading && detail.overview.isBlank()
-                        val overviewText = detail.overview.ifBlank { "暂无剧情简介，可点击上方按钮快速检索站点高清片源或加入自动追剧订阅。" }
-                        CinematicPanel(
-                            padding = 16.dp,
-                            showsShadow = false,
+                        val overviewText = detail.overview.ifBlank {
+                            if (resourceSearchEnabled) {
+                                "暂无剧情简介，可点击上方按钮快速检索站点高清片源或加入自动追剧订阅。"
+                            } else {
+                                "暂无剧情简介，可点击上方按钮加入自动追剧订阅。"
+                            }
+                        }
+                        Column(
                             modifier = Modifier
-                                .padding(horizontal = margin)
+                                .fillMaxWidth()
+                                .padding(horizontal = margin + 2.dp, vertical = 2.dp)
                                 .then(if (!showOverviewShimmer) Modifier.clickable { expandOverview = !expandOverview } else Modifier),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text("剧情简介", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                if (showOverviewShimmer) {
-                                    NativeOverviewLinesSkeleton(lines = 3)
-                                } else {
+                                if (!showOverviewShimmer && overviewText.length > 90) {
                                     Text(
-                                        text = overviewText,
-                                        color = colors.textSecondary,
-                                        fontSize = 14.sp,
-                                        lineHeight = 22.sp,
-                                        maxLines = if (expandOverview) Int.MAX_VALUE else 4,
-                                        overflow = TextOverflow.Ellipsis,
+                                        text = if (expandOverview) "收起" else "展开全部",
+                                        color = colors.accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                     )
-                                    if (overviewText.length > 90) {
-                                        Text(
-                                            text = if (expandOverview) "收起" else "展开全部",
-                                            color = colors.textMuted,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
                                 }
+                            }
+                            if (showOverviewShimmer) {
+                                NativeOverviewLinesSkeleton(lines = 3)
+                            } else {
+                                Text(
+                                    text = overviewText,
+                                    color = colors.textSecondary,
+                                    fontSize = 14.sp,
+                                    lineHeight = 22.sp,
+                                    maxLines = if (expandOverview) Int.MAX_VALUE else 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -1195,11 +1271,10 @@ fun MediaDetailScreen(
             }
         }
 
-        // 顶部状态栏渐进模糊（上滚后平滑浮现，保护状态栏文字与悬浮返回按钮清晰可读）
+        // 顶部状态栏渐进柔化罩（上滚后仅在绘制层平滑浮现，保护状态栏文字与悬浮返回按钮清晰可读）
         NativeTopStatusBarProgressiveBlur(
-            visibilityProgress = eased,
+            visibilityProgressProvider = easedProvider,
             extraHeight = 56.dp,
-            blurSourceState = localHaze,
             modifier = Modifier.align(Alignment.TopCenter),
         )
 
@@ -1216,7 +1291,8 @@ fun MediaDetailScreen(
                         .union(WindowInsets.displayCutout)
                         .only(WindowInsetsSides.Top + WindowInsetsSides.Start),
                 )
-                .padding(start = 16.dp, top = if (isCompactLandscape) 6.dp else 8.dp),
+                .padding(start = 16.dp, top = if (isCompactLandscape) 6.dp else 8.dp)
+                .then(remoteNavigation.backModifier()),
         )
     }
 
@@ -1292,6 +1368,74 @@ fun MediaDetailScreen(
                     },
                 ) {
                     Text("取消订阅", color = colors.danger)
+                }
+            },
+        )
+    }
+
+    activeSubscribeEditor?.let { editing ->
+        SubscribeEditorSheet(
+            item = editing,
+            repository = repository,
+            isSaving = isSavingSubscribeEditor,
+            onDismiss = { if (!isSavingSubscribeEditor) activeSubscribeEditor = null },
+            onDelete = if (editing.id > 0) {
+                {
+                    scope.launch {
+                        isSavingSubscribeEditor = true
+                        val ok = repository.deleteSubscription(editing.id)
+                        isSavingSubscribeEditor = false
+                        if (ok) {
+                            activeSubscribeEditor = null
+                            if (isTv) {
+                                val deletedSeason = editing.season
+                                if (deletedSeason != null) {
+                                    userSeasonOverrides[deletedSeason] = false
+                                    subscribedSeasons = subscribedSeasons - deletedSeason
+                                    seasonSubscribeIds.remove(deletedSeason)
+                                    feedback = "已取消第 $deletedSeason 季订阅"
+                                } else {
+                                    feedback = "已取消订阅"
+                                }
+                            } else {
+                                userMovieOverride = false
+                                subscribedMovie = false
+                                movieSubscribeId = null
+                                feedback = "已取消订阅"
+                            }
+                            feedbackIsError = false
+                        } else {
+                            feedbackIsError = true
+                            feedback = "取消订阅失败，请稍后重试"
+                        }
+                    }
+                }
+            } else null,
+            onSave = { updated ->
+                scope.launch {
+                    isSavingSubscribeEditor = true
+                    val (ok, msg) = repository.createOrUpdateSubscriptionWithMessage(updated, isUpdate = true)
+                    isSavingSubscribeEditor = false
+                    if (ok) {
+                        if (isTv && editing.season != updated.season) {
+                            editing.season?.let { oldSeason ->
+                                userSeasonOverrides[oldSeason] = false
+                                subscribedSeasons = subscribedSeasons - oldSeason
+                                seasonSubscribeIds.remove(oldSeason)
+                            }
+                            updated.season?.let { newSeason ->
+                                userSeasonOverrides[newSeason] = true
+                                subscribedSeasons = subscribedSeasons + newSeason
+                                if (updated.id > 0) seasonSubscribeIds[newSeason] = updated.id
+                            }
+                        }
+                        activeSubscribeEditor = null
+                        feedbackIsError = false
+                        feedback = "订阅规则已更新"
+                    } else {
+                        feedbackIsError = true
+                        feedback = msg
+                    }
                 }
             },
         )
@@ -1575,6 +1719,7 @@ fun MediaSeasonDetailScreen(
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val cardCols = AdaptiveDeviceLayout.cardGridColumns()
     val scope = rememberCoroutineScope()
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
 
     val seasonNum = initialSeason.seasonNumber
     val seasonTitle = initialSeason.name.ifBlank { if (seasonNum == 0) "特别篇" else "第 $seasonNum 季" }
@@ -1594,6 +1739,8 @@ fun MediaSeasonDetailScreen(
     var expandOverview by remember { mutableStateOf(false) }
     var showUnsubscribeConfirm by remember { mutableStateOf(false) }
     var activeSubscribeFilesId by remember { mutableStateOf<Int?>(null) }
+    var activeSubscribeEditor by remember { mutableStateOf<SubscribeItemDto?>(null) }
+    var isSavingSubscribeEditor by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var feedbackIsError by remember { mutableStateOf(false) }
     var reloadTrigger by remember { mutableStateOf(0) }
@@ -1722,6 +1869,7 @@ fun MediaSeasonDetailScreen(
                         proxyFallbackUrl = manifest.proxyFallbackUrl,
                         activeRouteKind = manifest.activeRouteKind,
                         fallbackRoutes = manifest.fallbackRoutes,
+                        originUrl = manifest.originUrl,
                         itemId = manifest.itemId,
                         server = manifest.server.ifBlank { srv.orEmpty() },
                         serverType = manifest.serverType,
@@ -1729,6 +1877,7 @@ fun MediaSeasonDetailScreen(
                         playSessionId = manifest.playSessionId,
                         progressSyncMode = manifest.progressSyncMode,
                         resumePositionMs = manifest.resumePositionMs,
+                        chapters = manifest.chapters,
                         subtitles = manifest.subtitles.map {
                             SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                         },
@@ -1823,23 +1972,25 @@ fun MediaSeasonDetailScreen(
                                         imdbId = seriesItem.imdbId,
                                         tvdbId = seriesItem.tvdbId,
                                     )
-                                    val (ok, msg, subId) = repository.createOrUpdateSubscriptionFull(
-                                        SubscribeItemDto(
-                                            name = seriesItem.title,
-                                            year = seriesItem.year,
-                                            type = "电视剧",
-                                            season = seasonNum,
-                                            totalEpisode = maxOf(seasonInfo.episodeCount, episodes.size),
-                                            mediaSource = identity?.first ?: "themoviedb",
-                                            mediaId = identity?.second.orEmpty(),
-                                        ),
+                                    val createdSeed = SubscribeItemDto(
+                                        name = seriesItem.title,
+                                        year = seriesItem.year,
+                                        type = "电视剧",
+                                        season = seasonNum,
+                                        totalEpisode = maxOf(seasonInfo.episodeCount, episodes.size),
+                                        mediaSource = identity?.first ?: "themoviedb",
+                                        mediaId = identity?.second.orEmpty(),
                                     )
+                                    val (ok, msg, subId) = repository.createOrUpdateSubscriptionFull(createdSeed)
                                     isMutatingSub = false
                                     if (ok) {
                                         isSubscribed = true
                                         if (subId != null && subId > 0) subscribeRecordId = subId
                                         feedbackIsError = false
                                         feedback = "已订阅 $seasonTitle"
+                                        if (subId != null && subId > 0 && repository.shouldShowEditDialogOnSubscribe("电视剧")) {
+                                            activeSubscribeEditor = repository.fetchSubscriptionDetail(subId) ?: createdSeed.copy(id = subId)
+                                        }
                                     } else {
                                         feedbackIsError = true
                                         feedback = msg
@@ -1848,6 +1999,7 @@ fun MediaSeasonDetailScreen(
                             }
                         },
                         onOpenFiles = { subscribeRecordId?.let { activeSubscribeFilesId = it } },
+                        showSearchSeason = resourceSearchEnabled,
                         onSearchSeason = {
                             onSearchResource("${seriesItem.title} S%02d".format(seasonNum))
                         },
@@ -1918,12 +2070,7 @@ fun MediaSeasonDetailScreen(
 
                 if (isLoading && episodes.isEmpty()) {
                     item(key = "episodes_skeleton") {
-                        NativeCardListSkeleton(
-                            style = SkeletonCardStyle.PosterRow,
-                            count = 4,
-                            columns = cardCols,
-                            contentPadding = PaddingValues(0.dp),
-                        )
+                        SeasonEpisodeListSkeleton(columns = cardCols)
                     }
                 } else if (episodes.isEmpty()) {
                     item(key = "episodes_empty") {
@@ -1951,6 +2098,7 @@ fun MediaSeasonDetailScreen(
                             isPlaying = playingEpisodeNum == ep.episodeNumber,
                             busy = playingEpisodeNum != null,
                             onPlay = { launchEpisodePlayback(ep) },
+                            showSearchEpisode = resourceSearchEnabled,
                             onSearchEpisode = {
                                 onSearchResource("${seriesItem.title} S%02dE%02d".format(seasonNum, ep.episodeNumber))
                             },
@@ -1997,6 +2145,53 @@ fun MediaSeasonDetailScreen(
         )
     }
 
+    activeSubscribeEditor?.let { editing ->
+        SubscribeEditorSheet(
+            item = editing,
+            repository = repository,
+            isSaving = isSavingSubscribeEditor,
+            onDismiss = { if (!isSavingSubscribeEditor) activeSubscribeEditor = null },
+            onDelete = if (editing.id > 0) {
+                {
+                    scope.launch {
+                        isSavingSubscribeEditor = true
+                        val ok = repository.deleteSubscription(editing.id)
+                        isSavingSubscribeEditor = false
+                        if (ok) {
+                            activeSubscribeEditor = null
+                            isSubscribed = false
+                            subscribeRecordId = null
+                            feedbackIsError = false
+                            feedback = "已取消 $seasonTitle 订阅"
+                        } else {
+                            feedbackIsError = true
+                            feedback = "取消订阅失败，请稍后重试"
+                        }
+                    }
+                }
+            } else null,
+            onSave = { updated ->
+                scope.launch {
+                    isSavingSubscribeEditor = true
+                    val (ok, msg) = repository.createOrUpdateSubscriptionWithMessage(updated, isUpdate = true)
+                    isSavingSubscribeEditor = false
+                    if (ok) {
+                        if (updated.season != seasonNum) {
+                            isSubscribed = false
+                            subscribeRecordId = null
+                        }
+                        activeSubscribeEditor = null
+                        feedbackIsError = false
+                        feedback = "本季订阅规则已更新"
+                    } else {
+                        feedbackIsError = true
+                        feedback = msg
+                    }
+                }
+            },
+        )
+    }
+
     activeSubscribeFilesId?.let { subId ->
         SubscribeFilesSheet(
             subscribeId = subId,
@@ -2014,6 +2209,18 @@ fun MediaSeasonDetailScreen(
             onPlayMedia = onPlayMedia,
         )
     }
+}
+
+/** 分季列表内的加载占位：使用静态行列，避免嵌套纵向懒加载容器的无限高度测量。 */
+@Composable
+internal fun SeasonEpisodeListSkeleton(columns: Int) {
+    NativeCardListSkeleton(
+        style = SkeletonCardStyle.PosterRow,
+        count = 4,
+        columns = columns,
+        contentPadding = PaddingValues(0.dp),
+        scrollable = false,
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -2146,6 +2353,7 @@ private fun SeasonDetailActionRow(
     onPlayFirst: () -> Unit,
     onToggleSubscribe: () -> Unit,
     onOpenFiles: () -> Unit,
+    showSearchSeason: Boolean = true,
     onSearchSeason: () -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
@@ -2162,7 +2370,7 @@ private fun SeasonDetailActionRow(
                     contentColor = colors.primaryButtonFg,
                 ),
                 shape = CircleShape,
-                modifier = Modifier.fillMaxWidth().height(46.dp),
+                modifier = Modifier.fillMaxWidth().height(46.dp).remoteFocusHighlight(CircleShape),
             ) {
                 Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
@@ -2196,7 +2404,7 @@ private fun SeasonDetailActionRow(
                     },
                 ),
                 shape = CircleShape,
-                modifier = Modifier.weight(1f).height(46.dp),
+                modifier = Modifier.weight(1f).height(46.dp).remoteFocusHighlight(CircleShape),
             ) {
                 Icon(
                     imageVector = if (isSubscribed) Icons.Rounded.CheckCircle else Icons.Outlined.BookmarkBorder,
@@ -2234,23 +2442,25 @@ private fun SeasonDetailActionRow(
                 }
             }
 
-            CinematicGlassSurface(
-                shape = CircleShape,
-                blurRadiusDp = 16.dp,
-                useLiveBackdropBlur = false,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(46.dp)
-                    .clickable(onClick = onSearchSeason),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
+            if (showSearchSeason) {
+                CinematicGlassSurface(
+                    shape = CircleShape,
+                    blurRadiusDp = 16.dp,
+                    useLiveBackdropBlur = false,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp)
+                        .clickable(onClick = onSearchSeason),
                 ) {
-                    Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("搜索本季", color = colors.textPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("搜索本季", color = colors.textPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
                 }
             }
         }
@@ -2266,6 +2476,7 @@ private fun SeasonDetailEpisodeCard(
     isPlaying: Boolean,
     busy: Boolean,
     onPlay: () -> Unit,
+    showSearchEpisode: Boolean = true,
     onSearchEpisode: () -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
@@ -2404,26 +2615,28 @@ private fun SeasonDetailEpisodeCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (isPlayable) {
-                    NativeAdaptivePill(
-                        title = if (isPlaying) "准备播放…" else "播放本集",
-                        selected = true,
-                        icon = Icons.Rounded.PlayArrow,
-                        tint = colors.accent,
-                        onClick = { if (!busy) onPlay() },
-                    )
-                } else {
-                    NativeAdaptivePill(
-                        title = "搜本集",
-                        selected = false,
-                        icon = Icons.Rounded.Search,
-                        onClick = onSearchEpisode,
-                    )
+            if (isPlayable || showSearchEpisode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (isPlayable) {
+                        NativeAdaptivePill(
+                            title = if (isPlaying) "准备播放…" else "播放本集",
+                            selected = true,
+                            icon = Icons.Rounded.PlayArrow,
+                            tint = colors.accent,
+                            onClick = { if (!busy) onPlay() },
+                        )
+                    } else if (showSearchEpisode) {
+                        NativeAdaptivePill(
+                            title = "搜本集",
+                            selected = false,
+                            icon = Icons.Rounded.Search,
+                            onClick = onSearchEpisode,
+                        )
+                    }
                 }
             }
         }

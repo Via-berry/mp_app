@@ -1,8 +1,13 @@
 package com.moviepilot.feature.download
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -73,6 +78,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -106,6 +114,8 @@ import com.moviepilot.rustbridge.ResourceGroupDto
 import com.moviepilot.rustbridge.ResourceItemDto
 import com.moviepilot.rustbridge.ServiceConfigDto
 import com.moviepilot.rustbridge.SiteItemDto
+import com.moviepilot.rustbridge.StorageConfigDto
+import com.moviepilot.rustbridge.StorageIdentity
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -830,6 +840,7 @@ fun ResourceSearchScreen(
     // 真实分组下载确认弹窗（动态读取下载器与保存目录、支持同组多站点种子源多选批量下载 #60、真实提交 POST /api/v1/download/add）
     selectedGroupForDownload?.let { group ->
         val variants = remember(group) { group.items.ifEmpty { listOf(group.primary) } }
+        /** 同规格资源源保留独立身份。 */
         fun variantKey(v: ResourceItemDto, idx: Int): String = "${v.siteName}|${v.id}|${v.enclosure}|$idx"
         var selectedVariantKeys by remember(group) { mutableStateOf(setOf(variantKey(variants.first(), 0))) }
         val selectedVariants = remember(variants, selectedVariantKeys) {
@@ -839,6 +850,7 @@ fun ResourceSearchScreen(
         val leadVariant = selectedVariants.first()
         var configuredDownloaders by remember { mutableStateOf<List<ServiceConfigDto>>(emptyList()) }
         var configuredDirs by remember { mutableStateOf<List<DirectoryConfigDto>>(emptyList()) }
+        var configuredStorages by remember { mutableStateOf<List<StorageConfigDto>>(emptyList()) }
         var isLoadingOptions by remember(group) { mutableStateOf(true) }
         var selectedDownloader by remember { mutableStateOf("默认下载器") }
         var saveDir by remember { mutableStateOf("") }
@@ -855,10 +867,13 @@ fun ResourceSearchScreen(
             coroutineScope {
                 val dlsDeferred = async { repository.fetchDownloaders().filter { it.enabled } }
                 val dirsDeferred = async { repository.fetchDirectories() }
+                val storageDeferred = async { repository.fetchStorages() }
                 val dls = dlsDeferred.await()
                 configuredDownloaders = dls
                 dls.firstOrNull { it.isDefault }?.let { selectedDownloader = it.name }
                 configuredDirs = dirsDeferred.await()
+                configuredStorages = storageDeferred.await()
+                if (configuredStorages.isEmpty()) configuredDirs = emptyList()
             }
             isLoadingOptions = false
         }
@@ -999,13 +1014,15 @@ fun ResourceSearchScreen(
                             onClick = { saveDir = "" },
                         )
                         configuredDirs.filter { it.downloadPath.isNotBlank() }.forEach { dir ->
+                            val directoryValue = StorageIdentity.directoryUri(configuredStorages, dir.storage, dir.downloadPath.trim())
+                            val account = StorageIdentity.find(configuredStorages, dir.storage)
                             NativeAdaptivePill(
-                                title = "${dir.name} (${dir.downloadPath})",
+                                title = "${dir.name} · ${account?.name ?: dir.storage} (${dir.downloadPath})",
                                 leadingContent = {
-                                    NativeEntityLogo("storage", dir.storage, size = 16.dp, cornerRadius = 4.dp)
+                                    NativeEntityLogo("storage", account?.type ?: dir.storage, size = 16.dp, cornerRadius = 4.dp)
                                 },
-                                selected = saveDir == dir.downloadPath,
-                                onClick = { saveDir = dir.downloadPath },
+                                selected = saveDir == directoryValue,
+                                onClick = { saveDir = directoryValue },
                             )
                         }
                     }
@@ -1351,13 +1368,15 @@ fun ResourceSearchScreen(
  * - 展示 qBittorrent / Transmission / rTorrent 下载器品牌图标；
  * - 页面前台可见期间每 4 秒自动无感轮询进度与速度。
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun DownloadsScreen(
     repository: MoviePilotRepository,
     onBack: () -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val snackbar = LocalSnackbarHostState.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -1370,6 +1389,7 @@ fun DownloadsScreen(
     var selectedDownloaderFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var confirmDeleteTask by remember { mutableStateOf<DownloadTaskDto?>(null) }
+    var actionSheetTask by remember { mutableStateOf<DownloadTaskDto?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var isRefreshing by remember { mutableStateOf(false) }
 
@@ -1465,7 +1485,17 @@ fun DownloadsScreen(
                         val isPaused = task.state.contains("pause", ignoreCase = true) ||
                             task.state.contains("stop", ignoreCase = true)
                         val dlCfg = downloaders.firstOrNull { it.name.equals(task.downloader, ignoreCase = true) }
-                        CinematicPanel(padding = 14.dp, showsShadow = false) {
+                        CinematicPanel(
+                            padding = 14.dp,
+                            showsShadow = false,
+                            modifier = Modifier.combinedClickable(
+                                onClick = { actionSheetTask = task },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    actionSheetTask = task
+                                },
+                            ),
+                        ) {
                             Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1525,9 +1555,6 @@ fun DownloadsScreen(
                                                 contentDescription = if (isPaused) "恢复下载" else "暂停下载",
                                                 tint = colors.textPrimary,
                                             )
-                                        }
-                                        IconButton(onClick = { confirmDeleteTask = task }) {
-                                            Icon(Icons.Rounded.Delete, contentDescription = "删除任务", tint = colors.danger)
                                         }
                                     }
                                 }
@@ -1611,6 +1638,93 @@ fun DownloadsScreen(
                     }
                 }
                 Spacer(Modifier.height(20.dp))
+            }
+        }
+    }
+
+    // 下载任务快捷操作底部菜单（点击或长按任务卡片呼出）
+    actionSheetTask?.let { target ->
+        val paused = target.state.contains("pause", ignoreCase = true) ||
+            target.state.contains("stop", ignoreCase = true)
+        val displayTitle = target.name.ifBlank { target.title }
+        NativeGlassSheet(onDismissRequest = { actionSheetTask = null }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(displayTitle, color = colors.textPrimary, fontSize = 16.5.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    listOfNotNull(target.downloader.takeIf(String::isNotBlank), formatBytes(target.size), "${String.format("%.1f", target.progress)}%").joinToString(" · "),
+                    color = colors.textSecondary,
+                    fontSize = 12.5.sp,
+                )
+                Spacer(Modifier.height(4.dp))
+                CinematicPanel(padding = 4.dp, showsShadow = false) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    actionSheetTask = null
+                                    scope.launch {
+                                        val (ok, msg) = if (paused) {
+                                            repository.startDownload(target.hash, target.downloader)
+                                        } else {
+                                            repository.stopDownload(target.hash, target.downloader)
+                                        }
+                                        if (ok) {
+                                            val next = if (paused) "downloading" else "paused"
+                                            tasks = tasks.map { if (it.hash == target.hash) it.copy(state = next) else it }
+                                        }
+                                        snackbar?.showSnackbar(msg)
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
+                            Text(if (paused) "恢复下载任务" else "暂停下载任务", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                        }
+                        HorizontalDivider(color = colors.divider)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    actionSheetTask = null
+                                    runCatching {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("torrent_title", displayTitle))
+                                    }
+                                    scope.launch { snackbar?.showSnackbar("已复制任务标题") }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.Check, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(20.dp))
+                            Text("复制任务名称", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                        }
+                        HorizontalDivider(color = colors.divider)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    actionSheetTask = null
+                                    confirmDeleteTask = target
+                                }
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger, modifier = Modifier.size(20.dp))
+                            Text("删除下载任务", color = colors.danger, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
             }
         }
     }

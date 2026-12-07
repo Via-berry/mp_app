@@ -6,6 +6,7 @@ import {
   SavedServerEntry,
   CloudflareAccessOAuthManager
 } from '@moviepilot/core_rust_bridge';
+import { NativePasskeyAuthenticator } from '@moviepilot/core_rust_bridge';
 import {
   CinematicPanel,
   NativeAdaptivePill,
@@ -229,7 +230,7 @@ export struct HarmonyServerConnectionPage {
               if (this.cfBusy) {
                 LoadingProgress().width(18).height(18).color(this.accentHex)
               } else {
-                SymbolGlyph($r('sys.symbol.chevron_right'))
+                SymbolGlyph($r('sys.symbol.chevron_forward'))
                   .fontSize(14)
                   .fontColor([mpSecondaryText(this.isDark)])
               }
@@ -296,7 +297,7 @@ export struct HarmonyServerConnectionPage {
               .accessibilityText(`删除服务 ${entry.name}`)
               .onClick(() => this.onDeleteSaved(entry))
 
-              SymbolGlyph($r('sys.symbol.chevron_right'))
+              SymbolGlyph($r('sys.symbol.chevron_forward'))
                 .fontSize(15)
                 .fontColor([mpSecondaryText(this.isDark)])
                 .onClick(() => {
@@ -321,7 +322,7 @@ export struct HarmonyServerConnectionPage {
       Row() {
         if (this.canGoBack) {
           Row({ space: 4 }) {
-            SymbolGlyph($r('sys.symbol.chevron_left'))
+            SymbolGlyph($r('sys.symbol.chevron_backward'))
               .fontSize(14)
               .fontColor([mpPrimaryText(this.isDark)])
             Text(this.locale === 'en-US' ? 'Back' : (this.locale === 'zh-TW' ? '返回' : '返回'))
@@ -531,21 +532,43 @@ export struct HarmonyLoginPage {
   @State private notice: string = '密码仅在本机加密安全保存，验证码不会保存。';
   @State private isError: boolean = false;
   @State private loading: boolean = false;
+  @State private passkeySupported: boolean = false;
+  @State private passkeyLoading: boolean = false;
+  private passkeyAttempt: number = 0;
   @State private cfBusy: boolean = false;
   @State private cfAuthorized: boolean = false;
+  @State private cfChallengeDetected: boolean = false;
   onSwitchServer: () => void = () => {};
   onLoginSuccess: (token: string, userName: string, isSuperuser: boolean, avatar: string, keepLogin: boolean, userLevel?: number) => void = () => {};
 
+  /** 页面进入时恢复当前实例凭据与可用的登录方式。 */
   aboutToAppear(): void {
     this.hydrateSavedCredentials();
   }
 
+  /** 离开登录页时销毁认证页并作废尚未完成的事务。 */
+  aboutToDisappear(): void {
+    this.cancelPasskeyAuthentication();
+  }
+
+  /** 切换实例后取消旧认证，防止迟到响应再次打开窗口或串用会话。 */
   onServerUrlChanged(): void {
+    this.cancelPasskeyAuthentication();
+    this.passkeySupported = false;
+    this.cfChallengeDetected = false;
     this.hydrateSavedCredentials();
   }
 
+  /** 读取当前实例的安全存储，并按实例匹配异步更新认证能力。 */
   private async hydrateSavedCredentials(): Promise<void> {
     if (!this.serverUrl) { return; }
+    const targetUrl = this.serverUrl;
+    MoviePilotRepository.shared().transport.setAllowSelfSigned(this.allowSelfSigned);
+    MoviePilotRepository.shared().probeNativePasskeyEnabled(targetUrl).then((enabled: boolean) => {
+      if (this.serverUrl === targetUrl) {
+        this.passkeySupported = NativePasskeyAuthenticator.isSupported() && enabled;
+      }
+    }).catch(() => {});
     try {
       await CloudflareAccessOAuthManager.shared().hydrateOrigin(this.serverUrl);
       this.cfAuthorized = CloudflareAccessOAuthManager.shared().hasSession(this.serverUrl);
@@ -565,6 +588,9 @@ export struct HarmonyLoginPage {
   }
 
   private async submitLogin(): Promise<void> {
+    if (this.loading || this.passkeyLoading) {
+      return;
+    }
     if (!this.username.trim() || !this.password) {
       this.notice = '请输入用户名和密码';
       this.isError = true;
@@ -584,6 +610,9 @@ export struct HarmonyLoginPage {
         this.onLoginSuccess(res.token, res.userName, res.isSuperuser, res.avatar, this.keepLogin, res.userLevel ?? 1);
       } else {
         this.showOtp = res.requiresOtp || this.showOtp;
+        if (res.message && res.message.includes('Cloudflare Access')) {
+          this.cfChallengeDetected = true;
+        }
         this.notice = res.message || '登录失败';
         this.isError = true;
       }
@@ -592,6 +621,45 @@ export struct HarmonyLoginPage {
       this.isError = true;
     }
     this.loading = false;
+  }
+
+  /** 明确点击后直接调用系统 FIDO2 认证器，不创建 ArkWeb 或浏览器会话。 */
+  private async submitPasskeyLogin(): Promise<void> {
+    if (!this.serverUrl || this.loading || this.passkeyLoading || this.cfBusy) { return; }
+    this.passkeyLoading = true;
+    this.isError = false;
+    const attempt = ++this.passkeyAttempt;
+    const serverUrl = this.serverUrl;
+    try {
+      MoviePilotRepository.shared().transport.setAllowSelfSigned(this.allowSelfSigned);
+      const context = getContext(this) as common.UIAbilityContext;
+      const result = await MoviePilotRepository.shared().loginWithNativePasskey(
+        serverUrl,
+        this.username,
+        (optionsJson: string) => NativePasskeyAuthenticator.authenticate(context, optionsJson),
+        () => this.passkeyAttempt === attempt && this.serverUrl === serverUrl
+      );
+      if (this.passkeyAttempt !== attempt) { return; }
+      if (result.success) {
+        this.onLoginSuccess(result.token, result.userName, result.isSuperuser, result.avatar, this.keepLogin, result.userLevel ?? 1);
+      } else if (!result.canceled) {
+        if (result.message.includes('Cloudflare Access')) { this.cfChallengeDetected = true; }
+        this.notice = result.message || '未能完成通行密钥验证，请重新尝试。';
+        this.isError = true;
+      }
+    } catch {
+      if (this.passkeyAttempt !== attempt) { return; }
+      this.notice = '未能完成通行密钥验证，请重新尝试。';
+      this.isError = true;
+    } finally {
+      if (this.passkeyAttempt === attempt) { this.passkeyLoading = false; }
+    }
+  }
+
+  /** 页面离开或实例切换后作废当前挑战，迟到的系统结果不能提交或激活会话。 */
+  private cancelPasskeyAuthentication(): void {
+    this.passkeyAttempt++;
+    this.passkeyLoading = false;
   }
 
   private isShortLandscape(): boolean {
@@ -733,72 +801,158 @@ export struct HarmonyLoginPage {
         .fontColor(this.isError ? GeneratedDesignTokens.semanticColor('danger', this.isDark) : mpSecondaryText(this.isDark))
         .width('100%')
 
-      Button(this.loading ? '正在登录...' : (this.locale === 'en-US' ? 'Sign In →' : '登录 →'))
-        .width('100%')
-        .height(this.isShortLandscape() ? 46 : 52)
-        .borderRadius(this.isShortLandscape() ? 23 : 26)
-        .backgroundColor(this.accentHex)
-        .fontColor(Color.White)
-        .fontSize(16)
-        .fontWeight(FontWeight.Medium)
-        .enabled(!this.loading)
-        .onClick(() => this.submitLogin())
-
-      CinematicPanel({ panelPadding: 14 }) {
-        Column({ space: 10 }) {
-          Row({ space: 10 }) {
-            SymbolGlyph($r('sys.symbol.lock_shield'))
-              .fontSize(18)
-              .fontColor([this.cfAuthorized ? '#2FB36D' : this.accentHex])
-            Column({ space: 2 }) {
-              Text(
-                this.cfBusy
-                  ? '正在进行 Cloudflare Access 认证...'
-                  : (this.cfAuthorized ? '重新进行 Cloudflare Access 认证' : '通过 Cloudflare Access 认证')
-              )
-                .fontSize(14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(mpPrimaryText(this.isDark))
-              Text(
-                this.cfAuthorized
-                  ? '已获取同源网关凭据，不影响 MoviePilot 账号令牌'
-                  : '若服务位于 Cloudflare Access 网关后可先完成 OAuth 授权'
-              )
-                .fontSize(11)
-                .fontColor(this.cfAuthorized ? '#2FB36D' : mpSecondaryText(this.isDark))
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-
-            if (this.cfBusy) {
-              LoadingProgress().width(18).height(18).color(this.accentHex)
-            } else {
-              SymbolGlyph($r('sys.symbol.chevron_right'))
-                .fontSize(14)
-                .fontColor([mpSecondaryText(this.isDark)])
-            }
+      this.primaryLoginButtonBuilder()
+      if (this.passkeySupported || this.serverUrl.trim().length > 0) {
+        Row({ space: 10 }) {
+          if (this.passkeySupported) {
+            this.passkeyButtonBuilder()
           }
-          .width('100%')
-          .onClick(() => {
-            if (!this.cfBusy) {
-              this.authenticateCloudflareAccess();
-            }
-          })
-
-          if (this.cfAuthorized && !this.cfBusy) {
-            Divider().color(HarmonyThemeColors.divider(this.isDark))
-            Text('清除 Cloudflare Access 授权')
-              .fontSize(13)
-              .fontColor(GeneratedDesignTokens.semanticColor('danger', this.isDark))
-              .width('100%')
-              .onClick(() => this.clearCloudflareAccess())
+          if (this.serverUrl.trim().length > 0) {
+            this.cloudflareButtonBuilder()
           }
         }
         .width('100%')
       }
+
+      if (this.cfAuthorized || this.cfChallengeDetected) {
+        CinematicPanel({ panelPadding: 14 }) {
+          Column({ space: 10 }) {
+            Row({ space: 10 }) {
+              SymbolGlyph($r('sys.symbol.lock_shield'))
+                .fontSize(18)
+                .fontColor([this.cfAuthorized ? '#2FB36D' : this.accentHex])
+              Column({ space: 2 }) {
+                Text(
+                  this.cfAuthorized ? 'Cloudflare Access 已授权' : '检测到 Cloudflare Access 验证要求'
+                )
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(mpPrimaryText(this.isDark))
+                Text(
+                  this.cfAuthorized
+                    ? '已获取同源网关凭据，不影响 MoviePilot 账号令牌'
+                    : '当前服务位于 Cloudflare Access 保护后，请先完成网关授权'
+                )
+                  .fontSize(11)
+                  .fontColor(this.cfAuthorized ? '#2FB36D' : mpSecondaryText(this.isDark))
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+            }
+            .width('100%')
+
+            if (this.cfAuthorized) {
+              Divider().color(HarmonyThemeColors.divider(this.isDark))
+              Text('清除 Cloudflare Access 授权')
+                .fontSize(13)
+                .fontColor(GeneratedDesignTokens.semanticColor('danger', this.isDark))
+                .width('100%')
+                .onClick(() => this.clearCloudflareAccess())
+            }
+          }
+          .width('100%')
+        }
+      }
     }
     .width('100%')
     .constraintSize({ maxWidth: 460 })
+  }
+
+  /** 登录主按钮在所有屏幕方向下保持独立完整宽度。 */
+  @Builder
+  private primaryLoginButtonBuilder() {
+    Button() {
+      Row({ space: 8 }) {
+        if (this.loading) {
+          LoadingProgress().width(18).height(18).color(Color.White)
+        }
+        Text(this.loading ? '正在登录...' : (this.locale === 'en-US' ? 'Sign In' : '登录'))
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(
+            (this.username.trim().length > 0 && this.password.length > 0 && !this.loading && !this.passkeyLoading)
+              ? Color.White
+              : mpSecondaryText(this.isDark)
+          )
+      }
+      .justifyContent(FlexAlign.Center)
+    }
+    .width('100%')
+    .height(this.isShortLandscape() ? 46 : 52)
+    .borderRadius(this.isShortLandscape() ? 23 : 26)
+    .backgroundColor(
+      (this.username.trim().length > 0 && this.password.length > 0 && !this.loading && !this.passkeyLoading)
+        ? this.accentHex
+        : (this.isDark ? '#24FFFFFF' : '#16000000')
+    )
+    .enabled(!this.loading && !this.passkeyLoading && this.username.trim().length > 0 && this.password.length > 0)
+    .onClick(() => this.submitLogin())
+  }
+
+  /** 通行密钥图标按钮按次级认证行的可用宽度自适应。 */
+  @Builder
+  private passkeyButtonBuilder() {
+    Button() {
+      Row({ space: 6 }) {
+        if (this.passkeyLoading) {
+          LoadingProgress().width(16).height(16).color(this.accentHex)
+        } else {
+          SymbolGlyph($r('sys.symbol.lock_shield'))
+            .fontSize(15)
+            .fontColor([(!this.loading && !this.cfBusy) ? this.accentHex : mpSecondaryText(this.isDark)])
+        }
+        Text(this.locale === 'en-US' ? 'Passkey' : '通行密钥')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor((!this.loading && !this.cfBusy) ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .justifyContent(FlexAlign.Center)
+      .padding({ left: 12, right: 12 })
+    }
+    .layoutWeight(1)
+    .height(44)
+    .borderRadius(22)
+    .backgroundColor(HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '24' : '18'))
+    .border({
+      width: 0.85,
+      color: HarmonyAppearanceStore.withAlpha(this.accentHex, (!this.loading && !this.cfBusy) ? '6B' : '33'),
+      radius: 22
+    })
+    .enabled(!this.loading && !this.passkeyLoading && !this.cfBusy)
+    .onClick(() => this.submitPasskeyLogin())
+  }
+
+  /** Cloudflare Access 图标按钮与通行密钥按钮按当前可用数量等宽排列。 */
+  @Builder
+  private cloudflareButtonBuilder() {
+    Button() {
+      Row({ space: 6 }) {
+        if (this.cfBusy) {
+          LoadingProgress().width(16).height(16).color(this.accentHex)
+        } else {
+          SymbolGlyph($r('sys.symbol.lock_shield'))
+            .fontSize(15)
+            .fontColor([(!this.loading && !this.passkeyLoading) ? this.accentHex : mpSecondaryText(this.isDark)])
+        }
+        Text('Cloudflare')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor((!this.loading && !this.passkeyLoading && !this.cfBusy) ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .justifyContent(FlexAlign.Center)
+      .padding({ left: 8, right: 8 })
+    }
+    .layoutWeight(1)
+    .height(44)
+    .borderRadius(22)
+    .backgroundColor(HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '24' : '18'))
+    .border({ width: 0.85, color: HarmonyAppearanceStore.withAlpha(this.accentHex, (!this.loading && !this.passkeyLoading && !this.cfBusy) ? '6B' : '33'), radius: 22 })
+    .enabled(!this.loading && !this.passkeyLoading && !this.cfBusy && this.serverUrl.trim().length > 0)
+    .onClick(() => this.authenticateCloudflareAccess())
   }
 
   private async authenticateCloudflareAccess(): Promise<void> {
@@ -820,8 +974,12 @@ export struct HarmonyLoginPage {
         }
       );
       this.cfAuthorized = true;
-      this.notice = 'Cloudflare Access 认证成功，请点击登录';
+      this.cfChallengeDetected = false;
+      this.notice = 'Cloudflare Access 认证成功，请继续登录';
       this.isError = false;
+      MoviePilotRepository.shared().probeNativePasskeyEnabled(this.serverUrl).then((enabled: boolean) => {
+        this.passkeySupported = NativePasskeyAuthenticator.isSupported() && enabled;
+      }).catch(() => {});
     } catch (e) {
       this.notice = (e as Error).message || 'Cloudflare Access 认证失败';
       this.isError = true;
@@ -842,7 +1000,7 @@ export struct HarmonyLoginPage {
       // 固定贴顶导航栏（动态避让顶部状态栏与左右摄像头挖孔）
       Row() {
         Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.chevron_left'))
+          SymbolGlyph($r('sys.symbol.chevron_backward'))
             .fontSize(14)
             .fontColor([mpPrimaryText(this.isDark)])
           Text(this.locale === 'en-US' ? 'Switch' : '切换')
@@ -968,6 +1126,7 @@ export struct HarmonyLoginPage {
         showClose: false,
         backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
       })
+
     }
     .width('100%')
     .height('100%')

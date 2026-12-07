@@ -23,13 +23,19 @@ export {
   ProtectedResourceMetadata,
   OAuthServerMetadata,
   OAuthCallbackResult,
-  AudioEmbeddedMetadataResult
+  AudioEmbeddedMetadataResult,
+  PreparedPasskeyRequest,
+  PasskeyCallbackOutcome
 } from './src/main/ets/bridge/RustCoreBridge';
 
 export {
   CloudflareAccessOAuthManager,
   CloudflareAccessSession
 } from './src/main/ets/api/CloudflareAccessOAuthManager';
+
+export {
+  PasskeyAuthManager
+} from './src/main/ets/api/PasskeyAuthManager';
 
 export {
   HarmonyPlaybackRouteResolver
@@ -59,16 +65,21 @@ export {
   MpLoginResult,
   MpUsageReportingConfig,
   MpMediaItem,
+  mediaServerUnplayedEpisodeCount,
+  mediaServerShowsWatchedBadge,
   MpMediaSearchSource,
   MpCastMember,
   MpSeasonInfo,
   MpMediaDetailBundle,
   MpDashboardStats,
+  MpSystemUpdateStatus,
+  MpSystemUpdateItem,
   MpCommunityMedal,
   MpCommunityState,
   MpCalendarEpisodeItem,
   MpWorkflowActionNode,
   MpWorkflowFlowEdge,
+  MpWorkflowActionDef,
   MpWorkflowShareItem,
   MpAuthorizationItem,
   MpAuthorizationCode,
@@ -77,12 +88,25 @@ export {
   MpResourceItem,
   MpDownloadTask,
   MpStorageFile,
+  MpStorageActionResult,
+  MpStorageRecognizeResult,
+  MpStorageNameRecommendation,
   MpTransferHistoryItem,
   MpWorkflowItem,
   MpPluginItem,
+  MpRecommendSource,
+  MpOperationOutcome,
   MpUserItem,
+  MpUserSavePayload,
   MpMessageItem,
   MpMediaServerLibrary,
+  MpMediaServerBrowsePage,
+  MpSubscribeCreateOptions,
+  defaultSubscribeConfigKey,
+  isEnabledSubscribeFlag,
+  shouldShowEditDialogFromSettingPayload,
+  mediaSubscriptionIsComplete,
+  mediaServerLibraryItemType,
   MpSubscribeShareItem,
   MpPersonDetail,
   MpSchedulerItem,
@@ -94,8 +118,17 @@ export {
   MpServiceConfig,
   MpDirectoryConfig,
   MpStorageConfig,
+  storageReference,
+  findStorage,
+  resolveStorage,
+  storageAllowsLinks,
+  storageDirectoryUri,
+  storageFileRequestItem,
+  stringifyStorageRequest,
   MpFilterRuleGroup,
+  MpSubscribeRuleSettings,
   MpExternalSubtitle,
+  MpPlaybackChapter,
   MpVideoStreamInfo,
   MpDanmakuCacheStats,
   MpDanmakuConfig,
@@ -123,8 +156,18 @@ export {
   MpAgentChoiceButton,
   MpAgentChoiceCard,
   MpAgentChatMessage,
+  MpAgentPetDeclaration,
+  MpAgentGlobalPolicy,
+  parseResourceSearchEnable,
+  MpAgentPetSelection,
+  MpNetworkTestTarget,
+  MpNetworkTestOutcome,
   MpNetworkCheckItem,
+  MpSystemModuleItem,
+  MpSystemModuleTestResult,
+  MpRecognizeMetaField,
   MpRecognizeResult,
+  MpRuleTestResult,
   MpResolvedMediaIdentity,
   MpMediaStatusResult,
   MpSubscribeMutationResult,
@@ -139,10 +182,13 @@ export {
   MpPlaybackSource,
   MpMediaServerPerson,
   MpMediaServerEpisode,
+  MpMediaRatingBadge,
   MpMediaServerDetail,
   formatByteSize,
   formatSpeed
 } from './src/main/ets/api/MoviePilotRepository';
+
+export { SubscribeAirSchedule, SubscribeAirSnapshot, SubscribeAirProjection } from './src/main/ets/api/SubscribeAirSchedule';
 
 export {
   HarmonyUsageReporter
@@ -153,3 +199,6 @@ export {
   HarmonyPlaybackProgressReporter,
   PLAYBACK_SYNC_REVISION_KEY
 } from './src/main/ets/api/HarmonyPlaybackProgressReporter';
+
+export { NativePasskeyAuthenticator } from './src/main/ets/api/NativePasskeyAuthenticator';
+export { NativePasskeyProtocol, NativePasskeyInfo, NativePasskeyAvailability } from './src/main/ets/api/NativePasskeyProtocol';

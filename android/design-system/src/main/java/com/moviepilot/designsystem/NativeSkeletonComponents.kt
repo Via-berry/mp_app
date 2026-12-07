@@ -403,6 +403,7 @@ fun NativeDiscoverSkeleton(
     val compactHeight = AdaptiveDeviceLayout.isCompactHeight()
     val heroHeight = AdaptiveDeviceLayout.discoverHeroHeight()
     val posterWidth = AdaptiveDeviceLayout.discoverPosterWidth()
+    val landscapeCardWidth = AdaptiveDeviceLayout.discoverLandscapeCardWidth()
     val posterRadius = (colors.cardRadiusDp - 4).coerceIn(12, 20).dp
     val fadeBase = MaterialTheme.colorScheme.background
 
@@ -546,7 +547,7 @@ fun NativeDiscoverSkeleton(
                 }
             }
 
-            // 3. 16:9 238.dp 宽幅趋势横卡货架骨架
+            // 3. 16:9 统一宽幅横卡货架骨架（与继续观看 / 本周趋势 / 我的媒体库同宽）
             item(key = "sk_discover_wide_shelf") {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     SkeletonSectionHeaderRow(modifier = Modifier.padding(horizontal = margin))
@@ -557,7 +558,7 @@ fun NativeDiscoverSkeleton(
                     ) {
                         items(4) {
                             Column(
-                                modifier = Modifier.width(238.dp),
+                                modifier = Modifier.width(landscapeCardWidth),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 NativeSkeletonBlock(
@@ -1275,21 +1276,20 @@ fun NativeMediaDetailSkeleton(
                 }
             }
 
-            // 3. 剧情简介面板
+            // 3. 剧情简介（与正式详情页保持裸排样式）
             item(key = "sk_detail_overview") {
-                CinematicPanel(
-                    padding = 16.dp,
-                    showsShadow = false,
-                    modifier = Modifier.padding(horizontal = margin),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = margin + 2.dp, vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        NativeSkeletonBlock(
-                            cornerRadius = 6.dp,
-                            role = SkeletonSurfaceRole.Bar,
-                            modifier = Modifier.size(width = 76.dp, height = 16.dp),
-                        )
-                        NativeOverviewLinesSkeleton(lines = 3)
-                    }
+                    NativeSkeletonBlock(
+                        cornerRadius = 6.dp,
+                        role = SkeletonSurfaceRole.Bar,
+                        modifier = Modifier.size(width = 76.dp, height = 16.dp),
+                    )
+                    NativeOverviewLinesSkeleton(lines = 3)
                 }
             }
 

@@ -6,6 +6,7 @@ import base64
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -114,11 +115,14 @@ class NativeFixture(ThreadingHTTPServer):
                     },
                     {
                         "id": 20, "name": "native-b", "email": "member@example.test",
-                        "is_active": True, "is_superuser": False, "is_otp": False,
-                        "permissions": {"discovery": True, "search": True, "subscribe": True, "manage": False},
+                        "is_active": True, "is_superuser": False, "is_otp": True,
+                        "avatar": "synthetic-avatar", "settings": {"theme": "dark"},
+                        "permissions": {"discovery": True, "search": True, "subscribe": True, "manage": False,
+                                        "features": {"plugin.demo.main": False}},
                     },
                 ],
                 "user_configs": {},
+                "mediaserver_bindings": {},
                 "market_plugins": [
                     {
                         "id": "AutoSignIn", "plugin_name": "站点自动签到", "plugin_desc": "定时执行站点签到与刷流任务",
@@ -205,6 +209,22 @@ class NativeHandler(BaseHTTPRequestHandler):
 
     def reply_image(self, reference):
         """生成合成海报渐变，区分不同结果与横幅，不访问外部网络。"""
+        if "/animated/" in reference:
+            name = reference.rsplit("/", 1)[-1]
+            if name not in {"two-frames.gif", "two-frames.png", "two-frames.webp", "static.png"}:
+                self.reply(404, {"success": False})
+                return
+            data = (Path(__file__).resolve().parents[2] / "shared/fixtures/animated-images" / name).read_bytes()
+            mime = {"gif": "image/gif", "png": "image/png", "webp": "image/webp"}[name.rsplit(".", 1)[-1]]
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         width, height = (320, 180) if reference.endswith("/backdrop.png") else (128, 192)
         salt = sum(reference.encode())
         rows = bytearray()
@@ -251,9 +271,12 @@ class NativeHandler(BaseHTTPRequestHandler):
                 config = json.loads(body)
                 name, mode = config["profile"], config["mode"]
                 if name not in self.server.profiles or mode not in {
-                    "ready", "new", "otp", "expired", "unavailable", "slow",
+                    "ready", "new", "otp", "expired", "unavailable", "slow", "native-passkey",
                     "discovery-only", "resource-search-only", "search-failed", "storage-failed",
                     "partial-discovery-failed", "subscribe-failed", "mediaserver",
+                    "logs-empty", "logs-failed", "pet-cookie-refresh-once", "animated-images",
+                    "watch-state", "watch-state-refreshed", "vue-no-close", "cookie-artwork", "storage-instances",
+                    "agent-disabled", "agent-entry-hidden", "resource-search-disabled",
                 }:
                     raise ValueError()
             except (KeyError, ValueError, TypeError):
@@ -261,9 +284,12 @@ class NativeHandler(BaseHTTPRequestHandler):
                 return
             with self.server.lock:
                 profile = self.server.profiles[name]
+                if config.get("reset"):
+                    profile.pop("storage_files", None)
                 profile["mode"] = mode
                 if config.get("reset"):
                     profile["counts"].clear()
+                    profile["pet_fixture_version"] = f"1.2.0-dismissal-{time.time_ns()}"
                     profile["subscriptions"].clear()
                     profile["sub_items"] = [
                         {
@@ -346,6 +372,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                         "VERSION": "v3.0.0-synthetic",
                     }
                     profile["user_configs"] = {}
+                    profile["mediaserver_bindings"] = {}
                     profile["market_plugins"] = [
                         {
                             "id": "AutoSignIn", "plugin_name": "站点自动签到", "plugin_desc": "定时执行站点签到与刷流任务",
@@ -403,15 +430,17 @@ class NativeHandler(BaseHTTPRequestHandler):
                 or re.fullmatch(r"api/v1/download/(?:start|stop)/[a-z0-9]+", endpoint)
                 or re.fullmatch(r"api/v1/site/(?:test|icon)/[0-9]+", endpoint)
                 or re.fullmatch(r"api/v1/search/media/1[0-9]{2}", endpoint)
-                or re.fullmatch(r"api/v1/media/[0-9]+", endpoint)
+                or re.fullmatch(r"api/v1/media/(?:[0-9]+|tt[0-9]+)", endpoint)
+                or re.fullmatch(r"api/v1/media/groups/[A-Za-z0-9_-]+", endpoint)
                 or re.fullmatch(r"api/v1/tmdb/(?:credits|recommend|similar)/[0-9]+/(?:电影|电视剧)", endpoint)
                 or re.fullmatch(r"api/v1/tmdb/person(?:/credits)?/[0-9]{3}", endpoint)
+                or re.fullmatch(r"api/v1/tmdb/[0-9]+/[0-9]+", endpoint)
                 or re.fullmatch(r"api/v1/user/config/[A-Za-z0-9_.-]+", endpoint)
                 or re.fullmatch(r"api/v1/subscribe/[0-9]+", endpoint)
                 or re.fullmatch(r"api/v1/subscribe/media/[A-Za-z0-9_-]+", endpoint)
                 or re.fullmatch(r"api/v1/music/album/[A-Za-z0-9_-]+", endpoint)
                 or re.fullmatch(r"api/v1/music/artist/[A-Za-z0-9_-]+(?:/albums)?", endpoint)
-                or re.fullmatch(r"api/v1/agent/sessions/[A-Za-z0-9_-]+", endpoint)
+                or re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+", endpoint)
             ):
                 self.business_endpoint(name, endpoint)
                 return
@@ -433,6 +462,9 @@ class NativeHandler(BaseHTTPRequestHandler):
             if endpoint == "api/v1/plugin/remotes":
                 self.plugin_remotes_endpoint(name)
                 return
+            if endpoint == "api/v1/plugin/agent_pets":
+                self.plugin_agent_pets_endpoint(name)
+                return
             if endpoint == "api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js":
                 self.plugin_remote_entry_js_endpoint(name)
                 return
@@ -448,17 +480,26 @@ class NativeHandler(BaseHTTPRequestHandler):
             if endpoint in {"api/v1/workflow/actions", "api/v1/workflow/shares"} or re.fullmatch(r"api/v1/workflow/[0-9]+", endpoint):
                 self.workflow_read_endpoint(name, endpoint)
                 return
+            if endpoint == "api/v1/system/logging":
+                self.logging_endpoint(name)
+                return
+            if endpoint == "api/v1/system/global":
+                self.system_global_endpoint(name)
+                return
             if endpoint in {
                 "api/v1/system/nettest/targets", "api/v1/system/nettest",
                 "api/v1/system/modulelist", "api/v1/system/ruletest",
-                "api/v1/system/logging", "api/v1/system/runscheduler",
+                "api/v1/system/runscheduler",
+                "api/v1/system/update/status",
                 "api/v1/system/global/user",
                 "api/v1/media/recognize",
-            } or re.fullmatch(r"api/v1/system/(?:setting|moduletest)/[A-Za-z0-9_]+", endpoint):
+            } or re.fullmatch(
+                r"api/v1/system/(?:setting(?:/public)?|moduletest)/[A-Za-z0-9_]+", endpoint
+            ):
                 self.system_setting_read_endpoint(name, endpoint)
                 return
-            if endpoint == "api/v1/system/img/0":
-                self.image_endpoint(name)
+            if endpoint in {"api/v1/system/img/0", "api/v1/system/img/1", "api/v1/system/cache/image"}:
+                self.image_endpoint(name, endpoint)
                 return
         if name in self.server.profiles and self.command == "POST":
             if endpoint == "api/v1/media/status":
@@ -494,13 +535,16 @@ class NativeHandler(BaseHTTPRequestHandler):
             if endpoint == "api/v1/subscribe/fork":
                 self.subscribe_fork_endpoint(name, body)
                 return
-            if endpoint == "api/v1/agent/stream":
+            if endpoint == "api/v1/message/agent/stream":
                 self.agent_stream_endpoint(name, body)
                 return
             if endpoint == "api/v1/mediaserver/progress":
                 with self.server.lock:
                     self.server.profiles[name]["counts"]["POST api/v1/mediaserver/progress"] += 1
                 self.reply(200, {"success": True, "message": "", "data": {"reported": True}})
+                return
+            if endpoint == "api/v1/mediaserver/account-bindings":
+                self.mediaserver_account_bind_endpoint(name, body)
                 return
             if endpoint == "api/v1/notification/app":
                 with self.server.lock:
@@ -513,10 +557,13 @@ class NativeHandler(BaseHTTPRequestHandler):
                     },
                 })
                 return
-            if re.fullmatch(r"api/v1/agent/sessions/[A-Za-z0-9_-]+/stop", endpoint):
+            if re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+/stop", endpoint):
                 self.agent_stop_endpoint(name, endpoint)
                 return
         if name in self.server.profiles and self.command == "PUT":
+            if re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+/display", endpoint):
+                self.agent_display_endpoint(name, endpoint, body)
+                return
             if path == f"/{name}/api/v1/subscribe/":
                 self.subscribe_update_endpoint(name, body)
                 return
@@ -550,14 +597,19 @@ class NativeHandler(BaseHTTPRequestHandler):
             if re.fullmatch(r"api/v1/plugin/[A-Za-z][A-Za-z0-9_]*", endpoint):
                 self.plugin_delete_endpoint(name, endpoint)
                 return
-            if re.fullmatch(r"api/v1/agent/sessions/[A-Za-z0-9_-]+", endpoint):
+            if re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+", endpoint):
                 self.agent_session_delete_endpoint(name, endpoint)
+                return
+            if re.fullmatch(r"api/v1/mediaserver/account-bindings/[^/]+", endpoint):
+                self.mediaserver_account_unbind_endpoint(name, endpoint)
                 return
         allowed = {
             ("GET", "api/v1/login/initialization"),
             ("POST", "api/v1/login/initialization"),
             ("POST", "api/v1/login/access-token"),
             ("GET", "api/v1/user/current"),
+            ("GET", "api/v1/auth/providers"),
+            ("GET", "api/v1/mfa/passkey/native/status"),
         }
         if name not in self.server.profiles or (self.command, endpoint) not in allowed:
             with self.server.lock:
@@ -576,6 +628,26 @@ class NativeHandler(BaseHTTPRequestHandler):
             self.initialization(name, mode, body)
         elif endpoint.endswith("access-token"):
             self.login(name, mode, body)
+        elif endpoint == "api/v1/mfa/passkey/native/status":
+            # 仅用于布局验收，不提供合成成功的系统注册或认证响应。
+            enabled = mode == "native-passkey"
+            self.reply(200, {"success": True, "data": {"available": enabled, "enabled": enabled}})
+        elif endpoint == "api/v1/auth/providers":
+            self.reply(
+                200,
+                {
+                    "success": True,
+                    "message": "",
+                    "data": [
+                        {
+                            "id": "system:passkey",
+                            "type": "system",
+                            "method": "passkey",
+                            "enabled": True,
+                        }
+                    ],
+                },
+            )
         else:
             self.current(name, mode)
 
@@ -584,6 +656,7 @@ class NativeHandler(BaseHTTPRequestHandler):
         """列出 smoke 验收允许的媒体、来源与管理员仪表盘只读端点。"""
         return {
             "api/v1/discover/source",
+            "api/v1/recommend/source",
             "api/v1/discover/tmdb_movies",
             "api/v1/discover/tmdb_tvs",
             "api/v1/discover/douban_movies",
@@ -609,9 +682,11 @@ class NativeHandler(BaseHTTPRequestHandler):
             "api/v1/danmaku/config",
             "api/v1/media/search",
             "api/v1/media/source",
+            "api/v1/media/category",
+            "api/v1/rule/groups",
             "api/v1/download/clients",
             "api/v1/download/paths",
-            "api/v1/rule/groups",
+            "api/v1/site/rss",
             "api/v1/search/last",
             "api/v1/search/title",
             "api/v1/history/transfer",
@@ -623,8 +698,15 @@ class NativeHandler(BaseHTTPRequestHandler):
             "api/v1/subscribe/calendar",
             "api/v1/subscribe/popular",
             "api/v1/subscribe/shares",
-            "api/v1/agent/commands",
-            "api/v1/agent/sessions",
+            "api/v1/message/agent/commands",
+            "api/v1/message/agent/sessions",
+            "api/v1/dashboard/cpu",
+            "api/v1/dashboard/network",
+            "api/v1/dashboard/memory",
+            "api/v1/dashboard/downloader",
+            "api/v1/dashboard/system",
+            "api/v1/dashboard/transfer",
+            "api/v1/github/community",
             "api/v1/dashboard/statistic",
             "api/v1/dashboard/storage",
             "api/v1/dashboard/schedule",
@@ -650,11 +732,14 @@ class NativeHandler(BaseHTTPRequestHandler):
         requires_discovery = (
             endpoint.startswith("api/v1/discover/")
             or endpoint.startswith("api/v1/recommend/")
-            or endpoint.startswith("api/v1/mediaserver/")
+            or (
+                endpoint.startswith("api/v1/mediaserver/")
+                and endpoint != "api/v1/mediaserver/account-bindings"
+            )
             or endpoint.startswith("api/v1/tmdb/")
             or endpoint.startswith("api/v1/music/")
             or endpoint == "api/v1/media/search"
-            or re.fullmatch(r"api/v1/media/[0-9]+", endpoint)
+            or re.fullmatch(r"api/v1/media/(?:[0-9]+|tt[0-9]+)", endpoint)
         )
         if requires_discovery and not self.permissions(mode)["discovery"]:
             self.reply(403, {"success": False})
@@ -669,7 +754,9 @@ class NativeHandler(BaseHTTPRequestHandler):
         }:
             self.reply(503, {"success": False})
             return
-        if endpoint in {"api/v1/discover/tmdb_movies", "api/v1/discover/tmdb_tvs"}:
+        if endpoint == "api/v1/recommend/source":
+            value = []
+        elif endpoint in {"api/v1/discover/tmdb_movies", "api/v1/discover/tmdb_tvs"}:
             is_movie = endpoint.endswith("tmdb_movies")
             first_id = 101 if is_movie else 111
             ids = range(first_id, first_id + 12) if page == "1" else [first_id + 12] if page == "2" else []
@@ -725,18 +812,18 @@ class NativeHandler(BaseHTTPRequestHandler):
                 "image_url": "https://images.example.test/111/poster.png",
                 "overview": "专注于影视原声与器乐编排的合成艺人。",
             }
-        elif endpoint == "api/v1/agent/commands":
+        elif endpoint == "api/v1/message/agent/commands":
             value = [
                 {"command": "/search", "description": "搜索影视资源"},
                 {"command": "/subscribe", "description": "查看订阅列表"},
             ]
-        elif endpoint == "api/v1/agent/sessions":
+        elif endpoint == "api/v1/message/agent/sessions":
             with self.server.lock:
                 value = [
                     {k: v for k, v in row.items() if k != "messages"}
                     for row in self.server.profiles[name]["agent_sessions"]
                 ]
-        elif re.fullmatch(r"api/v1/agent/sessions/[A-Za-z0-9_-]+", endpoint):
+        elif re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+", endpoint):
             sid = endpoint.rsplit("/", 1)[-1]
             with self.server.lock:
                 matched = next((row for row in self.server.profiles[name]["agent_sessions"] if row["session_id"] == sid), None)
@@ -754,6 +841,8 @@ class NativeHandler(BaseHTTPRequestHandler):
             value = {"enabled": False, "sources": []}
         elif re.fullmatch(r"api/v1/subscribe/media/[A-Za-z0-9_-]+", endpoint):
             value = None
+        elif endpoint == "api/v1/mediaserver/account-bindings":
+            value = self.list_mediaserver_account_bindings(name)
         elif endpoint.startswith("api/v1/mediaserver/"):
             value = self.mediaserver_fixture(endpoint, query, mode)
         elif endpoint.startswith("api/v1/user/config/"):
@@ -768,13 +857,17 @@ class NativeHandler(BaseHTTPRequestHandler):
                 value = []
         elif endpoint == "api/v1/media/source":
             value = [{"name": "TMDB", "media_source": "themoviedb", "media_types": ["电影", "电视剧"]}]
+        elif endpoint == "api/v1/media/category":
+            value = {"电影": ["动画电影", "外语电影"], "电视剧": ["国产剧", "欧美剧", "日韩动漫"]}
+        elif re.fullmatch(r"api/v1/media/groups/[A-Za-z0-9_-]+", endpoint):
+            value = [{"id": "eg-1", "name": "剧场版与正篇顺序", "group_count": 2, "episode_count": 24}]
+        elif endpoint == "api/v1/rule/groups":
+            value = {"rule_groups": [{"name": "4K 优先", "rule_string": "", "media_type": "电影"}]}
         elif endpoint == "api/v1/download/clients":
             value = [{"name": "Qbittorrent", "type": "qbittorrent"}]
         elif endpoint == "api/v1/download/paths":
             value = [{"name": "电影库", "save_path": "local:/downloads/movies", "download_path": "/downloads/movies"}]
-        elif endpoint == "api/v1/rule/groups":
-            value = {"rule_groups": [{"name": "4K 优先"}]}
-        elif endpoint == "api/v1/site":
+        elif endpoint in {"api/v1/site", "api/v1/site/rss"}:
             value = [{"id": 3, "name": "合成站", "domain": "syn.example.test", "is_active": True, "pri": 1}]
         elif re.fullmatch(r"api/v1/site/test/[0-9]+", endpoint):
             value = None
@@ -809,7 +902,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 "availableContents": ["overview", "downloads", "imports", "subscriptions"],
             }
         elif endpoint == "api/v1/storage/options":
-            value = [{"type": "local", "name": "本地"}, {"type": "smb", "name": "SMB网络共享"}]
+            value = self.storage_options(mode)
         elif endpoint == "api/v1/workflow":
             with self.server.lock:
                 value = list(self.server.profiles[name]["workflows"])
@@ -888,7 +981,10 @@ class NativeHandler(BaseHTTPRequestHandler):
                 "include": "中字", "total_episode": 12, "count": 18,
             }]
         elif endpoint == "api/v1/subscribe/calendar":
-            start = query.get("start", ["2026-11-15"])[0]
+            if not query.get("start") or not query.get("end"):
+                self.reply(422, {"detail": "start/end required"})
+                return
+            start = query["start"][0]
             value = {
                 "items": [{
                     "date": start,
@@ -902,6 +998,30 @@ class NativeHandler(BaseHTTPRequestHandler):
                 }],
                 "total": 1,
             }
+        elif endpoint == "api/v1/dashboard/cpu":
+            value = 23.5
+        elif endpoint == "api/v1/dashboard/network":
+            value = [1024.0, 2048.0]
+        elif endpoint == "api/v1/dashboard/memory":
+            value = {"total": 8_589_934_592, "used": 4_294_967_296, "cached": 0, "available": 4_294_967_296}
+        elif endpoint == "api/v1/dashboard/downloader":
+            value = {"download_speed": 1024, "upload_speed": 512, "download_size": 4096, "upload_size": 8192, "free_space": 1_073_741_824}
+        elif endpoint == "api/v1/dashboard/system":
+            value = {"hostname": "synthetic", "operating_system": "Fixture", "runtime": 600, "version": "v3-synthetic"}
+        elif endpoint == "api/v1/dashboard/transfer":
+            value = [1, 2, 0, 3, 1, 4, 2]
+        elif endpoint == "api/v1/github/community":
+            if os.environ.get("MOVIEPILOT_FIXTURE_MEDALS") == "1":
+                value = {
+                    "login": "jxxghp",
+                    "medals": [
+                        {"key": "maintainer", "at": "2024-06-01"},
+                        {"key": "code", "tier": 4, "at": "2025-11-28"},
+                        {"key": "pioneer", "at": "2024-05-01"},
+                    ],
+                }
+            else:
+                value = {"login": "synthetic", "medals": []}
         elif endpoint == "api/v1/dashboard/statistic":
             value = {
                 "movie_count": 12, "tv_count": 8, "episode_count": None,
@@ -925,13 +1045,21 @@ class NativeHandler(BaseHTTPRequestHandler):
             value = self.person(person_id, "合成主演" if person_id == 501 else f"合成人物 {person_id}", None)
         elif re.fullmatch(r"api/v1/tmdb/person/credits/[0-9]{3}", endpoint):
             value = [self.media(101, "电影"), self.media(111, "电视剧")]
+        elif re.fullmatch(r"api/v1/tmdb/[0-9]+/[0-9]+", endpoint):
+            # 固定目标第十集为三天后，列表同时覆盖已上映电影与即将播出的剧集。
+            from datetime import date, timedelta
+            value = [{"episode_number": number, "air_date": (date.today() + timedelta(days=number - 7)).isoformat()}
+                     for number in range(1, 13)]
         else:
-            item_id = int(endpoint.rsplit("/", 1)[-1])
+            raw_id = endpoint.rsplit("/", 1)[-1]
+            media_src = query.get("media_source", [""])[0]
             media_type = query.get("type_name", [""])[0]
-            if query.get("media_source") != ["themoviedb"] or media_type not in {"电影", "电视剧"}:
+            if media_src not in {"themoviedb", "imdb", "douban", "bangumi"} or media_type not in {"电影", "电视剧"}:
                 self.reply(422, {"success": False})
                 return
-            value = self.media(item_id, media_type)
+            digits = "".join(ch for ch in raw_id if ch.isdigit()) or "101"
+            item_id = int(digits[-3:]) if len(digits) > 3 else int(digits)
+            value = self.media(item_id, media_type, media_source=media_src, raw_id=raw_id)
         self.reply(200, {"success": True, "message": "", "data": value}, self.resource_headers(name))
 
     def media_status_endpoint(self, name, body):
@@ -1185,8 +1313,13 @@ class NativeHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             self.reply(422, {"success": False})
             return
+        if mode == "storage-instances":
+            self.storage_instance_endpoint(name, endpoint, payload)
+            return
         if endpoint == "api/v1/storage/list":
             path_val = payload.get("path", "/")
+            with self.server.lock:
+                self.server.profiles[name]["counts"][f"STORAGE PATH {payload.get('storage', 'local')} {path_val}"] += 1
             if path_val == "/media/":
                 items = [{"storage": payload.get("storage", "local"), "type": "file", "path": "/media/clip.mkv", "name": "clip.mkv", "extension": "mkv", "size": 524_288_000}]
             else:
@@ -1208,6 +1341,44 @@ class NativeHandler(BaseHTTPRequestHandler):
                     item for item in self.server.profiles[name]["files"] if item["path"] != target_path
                 ]
             self.reply(200, {"success": True, "message": "", "data": None})
+
+    @staticmethod
+    def storage_options(mode):
+        """双 SMB 的身份仅大小写不同，配置首项故意放在家庭账号以检查旧别名。"""
+        if mode == "storage-instances":
+            return [
+                {"id": "local", "type": "local", "name": "本地"},
+                {"id": "account-SMB-a", "type": "smb", "name": "家庭 SMB"},
+                {"id": "account-SMB-A", "type": "smb", "name": "工作 SMB"},
+            ]
+        return [{"type": "local", "name": "本地"}, {"type": "smb", "name": "SMB网络共享"}]
+
+    def storage_instance_endpoint(self, name, endpoint, payload):
+        """按实例隔离同路径与同 fileid；未知 ID 拒绝，不帮客户端选择另一个账号。"""
+        reference = payload.get("storage", "local")
+        reference = "account-SMB-a" if reference == "smb" else reference
+        if reference not in {"local", "account-SMB-a", "account-SMB-A"}:
+            self.reply(422, {"success": False, "message": "未知存储实例"})
+            return
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"][f"STORAGE {endpoint} {reference}"] += 1
+            if endpoint == "api/v1/storage/list":
+                profile["counts"][f"STORAGE PATH {reference} {payload.get('path', '/')}"] += 1
+            files = profile.setdefault("storage_files", {}).setdefault(reference, [
+                {"storage": reference, "type": "dir", "path": "/media/", "name": "media", "fileid": "shared-folder"},
+                {"storage": reference, "type": "file", "path": "/sample.mkv", "name": "sample.mkv", "fileid": "shared-file", "extension": "mkv", "size": 1024},
+            ])
+            if endpoint == "api/v1/storage/list":
+                data = [{"storage": reference, "type": "file", "path": "/media/clip.mkv", "name": "clip.mkv", "fileid": "shared-child", "extension": "mkv"}] if payload.get("path") == "/media/" else list(files)
+            elif endpoint == "api/v1/storage/delete":
+                files[:] = [item for item in files if item["path"] != payload.get("path")]
+                data = None
+            else:
+                folder = parse_qs(urlsplit(self.path).query).get("name", [""])[0]
+                files.append({"storage": reference, "type": "dir", "path": f"/{folder}/", "name": folder})
+                data = None
+        self.reply(200, {"success": True, "message": "", "data": data})
 
     def workflow_action_endpoint(self, name, endpoint):
         """单次响应工作流运行、启停与重置请求。"""
@@ -1388,8 +1559,15 @@ class NativeHandler(BaseHTTPRequestHandler):
         if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
             self.reply(401, {"success": False})
             return
-        if name != "a":
+        if name != "a" and not endpoint.startswith("api/v1/system/setting/public/"):
             self.reply(403, {"success": False})
+            return
+        if endpoint == "api/v1/system/update/status":
+            self.reply(200, {
+                "success": True, "message": "",
+                "data": {"state": "idle", "current_version": "v3.0.0", "can_update": False,
+                         "can_install": False, "updates": []},
+            })
             return
         if endpoint == "api/v1/system/nettest/targets":
             targets = [
@@ -1438,22 +1616,23 @@ class NativeHandler(BaseHTTPRequestHandler):
                 },
             })
             return
-        if endpoint == "api/v1/system/logging":
-            raw = (
-                "INFO 2026-11-21 09:50:01 MoviePilot 合成日志服务已就绪\n"
-                "WARNING 2026-11-21 09:50:02 合成节点延迟略高\n"
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-            return
         if endpoint == "api/v1/system/runscheduler":
             self.reply(200, {"success": True, "message": "", "data": None})
             return
         if endpoint == "api/v1/system/global/user":
-            self.reply(200, {"success": True, "message": "", "data": {}})
+            self.reply(
+                200,
+                {
+                    "success": True,
+                    "message": "",
+                    "data": {
+                        "AI_AGENT_ENABLE": mode != "agent-disabled",
+                        "AI_AGENT_HIDE_ENTRY": mode == "agent-entry-hidden",
+                        "AI_AGENT_PET": "",
+                        "APP_RESOURCE_SEARCH_ENABLE": mode != "resource-search-disabled",
+                    },
+                },
+            )
             return
         key = endpoint.rsplit("/", 1)[-1]
         defaults = {
@@ -1464,7 +1643,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                     "transfer_type": "link", "monitor_type": "downloader",
                 }
             ],
-            "Storages": [{"name": "本地存储", "type": "local"}],
+            "Storages": self.storage_options(mode) if mode == "storage-instances" else [{"name": "本地存储", "type": "local"}],
             "Downloaders": [{"name": "Qbittorrent", "type": "qbittorrent", "enabled": True, "default": True}],
             "MediaServers": [{"name": "Emby 主库", "type": "emby", "enabled": True, "default": True}],
             "Notifications": [{"name": "合成推送", "type": "wechat", "enabled": True, "switchs": ["整理入库", "订阅通知"]}],
@@ -1489,10 +1668,15 @@ class NativeHandler(BaseHTTPRequestHandler):
             self.reply(403, {"success": False})
             return
         try:
-            json.loads(body)
+            value = json.loads(body)
         except (ValueError, TypeError):
             self.reply(422, {"success": False})
             return
+        if mode == "storage-instances" and endpoint.endswith("/Directories") and isinstance(value, list):
+            with self.server.lock:
+                for row in value:
+                    key = f"DIRECTORY {row.get('storage')}|{row.get('library_storage')}|{row.get('transfer_type')}"
+                    self.server.profiles[name]["counts"][key] += 1
         self.reply(200, {"success": True, "message": "", "data": None})
 
     def user_mutate_endpoint(self, name, method, body):
@@ -1527,9 +1711,12 @@ class NativeHandler(BaseHTTPRequestHandler):
                 uid = payload.get("id")
                 for row in users:
                     if row["id"] == uid:
-                        row["email"] = payload.get("email", row.get("email"))
-                        row["is_active"] = bool(payload.get("is_active", row["is_active"]))
-                        row["permissions"] = payload.get("permissions", row["permissions"])
+                        row["email"] = payload.get("email")
+                        row["is_active"] = bool(payload.get("is_active", True))
+                        row["is_otp"] = bool(payload.get("is_otp", False))
+                        row["avatar"] = payload.get("avatar")
+                        row["settings"] = payload.get("settings") or {}
+                        row["permissions"] = payload.get("permissions") or {}
         self.reply(200, {"success": True, "message": "", "data": None})
 
     def user_config_update_endpoint(self, name, endpoint, body):
@@ -1550,6 +1737,61 @@ class NativeHandler(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.profiles[name]["user_configs"][cfg_key] = payload
         self.reply(200, {"success": True, "message": "", "data": None})
+
+    def logging_endpoint(self, name):
+        """还原资源 Cookie、管理员、倒序快照与正数 length 持续 SSE 的真实日志协议。"""
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"]["GET api/v1/system/logging"] += 1
+            mode = profile["mode"]
+        if mode == "expired" or self.headers.get("Cookie") != f"MoviePilot={self.resource_token(name)}":
+            return self.reply(401, {"detail": "Not authenticated"})
+        if name != "a":
+            return self.reply(403, {"detail": "用户权限不足"})
+        query = parse_qs(urlsplit(self.path).query)
+        logfile = query.get("logfile", ["moviepilot.log"])[0]
+        if logfile not in {"moviepilot.log", "plugins/demoplugin.log"}:
+            return self.reply(404, {"detail": "Not Found"})
+        if mode == "logs-failed":
+            return self.reply(503, {"detail": "合成日志服务暂不可用"})
+        title = "合成插件日志" if logfile.startswith("plugins/") else "合成系统日志"
+        lines = [] if mode == "logs-empty" else [
+            f"INFO 2026-11-21 09:50:01 {title} {number:03d}"
+            for number in range(450, 0, -1)
+        ]
+        if lines and logfile.startswith("plugins/"):
+            lines[:4] = [
+                "INFO:     [MoviePilot] 2026-11-21 09:50:01,123 [-] demoplugin.py - 合成插件日志 450",
+                "【WARNING】2026-11-21 09:50:01,123 demoplugin.py - 合成插件日志 449",
+                "2026-11-21 09:50:01,123 [ERROR] [-] - demoplugin.py - 合成插件日志 448",
+                "[DEBUG] 2026-11-21 09:50:01,123 [-] - demoplugin.py - 合成插件日志 447",
+            ]
+        if query.get("length") == ["-1"]:
+            with self.server.lock:
+                profile["counts"]["log-snapshot"] += 1
+            raw = ("\n" + "\n\n".join(lines) if lines else "").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        with self.server.lock:
+            profile["counts"]["log-stream"] += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            for line in lines[:50][::-1]:
+                self.wfile.write(f"data: {line}\n\n".encode())
+            while True:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                time.sleep(0.5)
+        except OSError:
+            pass  # 客户端主动取消流后结束本连接，不污染测试输出。
 
     def plugin_list_endpoint(self, name):
         """按管理员权限返回插件市场或已安装原始数组载荷。"""
@@ -1664,6 +1906,44 @@ class NativeHandler(BaseHTTPRequestHandler):
             ]
         self.reply(200, {"success": True, "message": "", "data": None})
 
+    def plugin_agent_pets_endpoint(self, name):
+        """返回已启用插件声明的 Agent 助手形象清单。"""
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"]["GET api/v1/plugin/agent_pets"] += 1
+            mode = profile["mode"]
+            version = profile.setdefault("pet_fixture_version", f"1.2.0-dismissal-{time.time_ns()}")
+        if mode == "expired":
+            self.reply(401, {"success": False})
+            return
+        self.reply(
+            200,
+            [
+                {
+                    "plugin_id": "VueCompatDemo",
+                    "plugin_name": "测试助手形象",
+                    "key": "dismissal-renderer",
+                    "name": "测试渲染助手",
+                    "description": "弹窗关闭回归用例",
+                    "mode": "renderer",
+                    "api_version": 1,
+                    "remote_url": "/api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js",
+                    "plugin_version": version,
+                },
+                {
+                    "plugin_id": "VueCompatDemo",
+                    "plugin_name": "测试助手形象",
+                    "key": "dismissal-stage",
+                    "name": "测试舞台助手",
+                    "description": "全屏舞台弹窗关闭回归用例",
+                    "mode": "stage",
+                    "api_version": 1,
+                    "remote_url": "/api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js",
+                    "plugin_version": version,
+                },
+            ],
+        )
+
     def plugin_remotes_endpoint(self, name):
         """返回合成 Vue 联邦插件远程入口清单（完全无前端 HTML / 3000 端口依赖）。"""
         query = parse_qs(urlsplit(self.path).query)
@@ -1696,8 +1976,17 @@ class NativeHandler(BaseHTTPRequestHandler):
             profile = self.server.profiles[name]
             profile["counts"]["GET api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js"] += 1
             mode = profile["mode"]
-        if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
+        if (mode == "expired"
+                or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}"
+                or self.headers.get("Cookie") != f"MoviePilot={self.resource_token(name)}"):
             self.reply(401, {"success": False})
+            return
+        with self.server.lock:
+            simulate_expiry = mode == "pet-cookie-refresh-once" and not profile["counts"]["pet-resource-first-401"]
+            if simulate_expiry:
+                profile["counts"]["pet-resource-first-401"] += 1
+        if simulate_expiry:
+            self.reply(401, {"detail": "Synthetic resource cookie expired"})
             return
         js_body = r"""
 let sharedScope = null;
@@ -1918,6 +2207,7 @@ function createDemoComponent(Vue, mode) {
                             variant: 'tonal',
                             color: 'secondary',
                             'aria-label': '关闭插件',
+                            style: { display: __NATIVE_SHOW_CLOSE__ ? '' : 'none' },
                             onClick: () => emit('close'),
                           },
                           () => '关闭插件'
@@ -1981,8 +2271,55 @@ function createDemoComponent(Vue, mode) {
   });
 }
 
+/** 创建实际挂载到独立窗口的插件形象，验证桥接状态与弹窗往返。 */
+function createPetComponent(Vue) {
+  const { defineComponent, h, ref, onMounted, onBeforeUnmount } = Vue;
+  return defineComponent({
+    name: 'DismissalRegressionPet',
+    props: { agent: Object, pet: Object },
+    setup(props) {
+      const visible = ref(false);
+      const position = ref({ x: 0, y: 0 });
+      const stage = props.pet.mode === 'stage';
+      let unsubscribe;
+      onMounted(() => {
+        unsubscribe = props.agent.subscribe(state => {
+          visible.value = state.pageVisible && !state.panelOpen;
+          const viewport = state.viewport;
+          position.value = {
+            x: Math.max(0, viewport.width - 104),
+            y: Math.max(0, viewport.height - 240),
+          };
+          if (stage) {
+            props.pet.setBubbleAnchor(visible.value
+              ? { ...position.value, width: 86, height: 96 } : null);
+          }
+        });
+      });
+      onBeforeUnmount(() => { if (unsubscribe) unsubscribe(); });
+      return () => h('button', {
+        type: 'button',
+        'aria-label': stage ? '测试舞台助手' : '测试渲染助手',
+        style: {
+          position: stage ? 'fixed' : 'relative',
+          left: stage ? position.value.x + 'px' : '0',
+          top: stage ? position.value.y + 'px' : '0',
+          width: '86px', height: '96px', borderRadius: '16px',
+          border: 'none', color: 'white', background: '#3478f6',
+          visibility: visible.value ? 'visible' : 'hidden',
+        },
+        onClick: () => props.agent.open(),
+      }, stage ? '测试舞台助手' : '测试渲染助手');
+    },
+  });
+}
+
+/** 按请求的联邦暴露名称返回测试组件。 */
 export async function get(moduleName) {
   const Vue = await resolveSharedVue(sharedScope);
+  if (moduleName === './AgentPet' || moduleName === 'AgentPet') {
+    return () => ({ __esModule: true, default: createPetComponent(Vue) });
+  }
   if (moduleName === './Config' || moduleName === 'Config') {
     const comp = createDemoComponent(Vue, 'Config');
     return () => ({ __esModule: true, default: comp });
@@ -1991,7 +2328,7 @@ export async function get(moduleName) {
   return () => ({ __esModule: true, default: comp });
 }
 """
-        data = js_body.encode("utf-8")
+        data = js_body.replace("__NATIVE_SHOW_CLOSE__", "false" if mode == "vue-no-close" else "true").encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/javascript; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -2033,10 +2370,33 @@ export async function get(moduleName) {
             self.reply(403, {"success": False})
             return
         plugin_id = endpoint.rsplit("/", 1)[-1]
+        if mode == "animated-images" and plugin_id == "DemoPlugin":
+            page = [
+                {"component": "VImg", "props": {"src": f"https://images.example.test/animated/{filename}", "alt": label}}
+                for filename, label in [("two-frames.gif", "GIF"), ("two-frames.png", "APNG"),
+                                        ("two-frames.webp", "WebP"), ("static.png", "PNG")]
+            ]
+            self.reply(200, {"success": True, "message": "", "data": {"page": page}})
+            return
         if plugin_id == "VueCompatDemo":
             self.reply(200, {"success": True, "message": "", "data": {"render_mode": "vue", "page": []}})
             return
         page = [
+            {
+                "component": "VAlert",
+                "props": {"type": "info", "text": "嵌套进度条", "title": "进度适配回归"},
+                "content": [
+                    {"component": "VProgressLinear", "props": {"model-value": 1, "height": "8px", "rounded": False}},
+                    {
+                        "component": "div",
+                        "props": {"style": "position: relative; height: 10px; border-radius: 5px; overflow: hidden"},
+                        "content": [
+                            {"component": "VProgressLinear", "props": {"model-value": 120, "height": 10, "color": "error"}},
+                            {"component": "VProgressLinear", "props": {"modelValue": "42", "height": 10, "color": "success", "bg-opacity": 0}},
+                        ],
+                    },
+                ],
+            },
             {
                 "component": "VRow",
                 "content": [
@@ -2164,7 +2524,7 @@ export async function get(moduleName) {
         """返回标准 text/event-stream SSE 合成回复帧，包含工具调用与文本增量。"""
         with self.server.lock:
             profile = self.server.profiles[name]
-            profile["counts"]["POST api/v1/agent/stream"] += 1
+            profile["counts"]["POST api/v1/message/agent/stream"] += 1
             mode = profile["mode"]
         if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
             self.reply(401, {"success": False})
@@ -2192,6 +2552,38 @@ export async function get(moduleName) {
             self.wfile.write(raw)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def agent_display_endpoint(self, name, endpoint, body):
+        """保存真实 Agent 展示消息合同，后续详情必须返回客户端提交的完整快照。"""
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"][f"PUT {endpoint}"] += 1
+            expired = profile["mode"] == "expired"
+        if expired or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
+            self.reply(401, {"success": False})
+            return
+        try:
+            payload = json.loads(body)
+            messages = payload.get("messages", [])
+            if not isinstance(messages, list) or any(
+                not isinstance(message, dict) or message.get("role") not in {"user", "assistant", "system", "tool"}
+                for message in messages
+            ):
+                raise ValueError("invalid display messages")
+        except (ValueError, TypeError, AttributeError):
+            self.reply(422, {"success": False})
+            return
+        sid = endpoint.split("/")[-2]
+        with self.server.lock:
+            row = next((row for row in profile["agent_sessions"] if row["session_id"] == sid), None)
+            if row is None:
+                row = {"session_id": sid}
+                profile["agent_sessions"].append(row)
+            row["messages"] = messages
+            row["message_count"] = len(messages)
+            row["title"] = payload.get("title") or "新会话"
+            summary = {key: value for key, value in row.items() if key != "messages"}
+        self.reply(200, {"success": True, "message": "", "data": summary})
 
     def agent_stop_endpoint(self, name, endpoint):
         """单次响应停止 Agent 任务请求。"""
@@ -2222,14 +2614,41 @@ export async function get(moduleName) {
         """模拟当前后端在带主令牌请求上签发短效同源 HttpOnly Cookie。"""
         return {"Set-Cookie": f"MoviePilot={self.resource_token(name)}; Path=/; HttpOnly; SameSite=Lax"}
 
-    def image_endpoint(self, name):
+    def system_global_endpoint(self, name):
+        """返回客户端启动时查询的非敏感全局图片与域名开关（对齐 /api/v1/system/global?token=moviepilot）。"""
+        query = parse_qs(urlsplit(self.path).query)
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"]["GET api/v1/system/global"] += 1
+            mode = profile["mode"]
+            env = dict(profile["env"])
+        if mode == "unavailable":
+            self.reply(503, {"success": False})
+            return
+        if query.get("token", [""])[0] != "moviepilot":
+            self.reply(403, {"success": False})
+            return
+        self.reply(200, {
+            "success": True,
+            "message": "",
+            "data": {
+                "GLOBAL_IMAGE_CACHE": bool(env.get("GLOBAL_IMAGE_CACHE", False)),
+                "TMDB_IMAGE_DOMAIN": env.get("TMDB_IMAGE_DOMAIN", "image.tmdb.org"),
+                "BANGUMI_PROXY_ENABLE": bool(env.get("BANGUMI_PROXY_ENABLE", False)),
+                "BANGUMI_IMAGE_DOMAIN": env.get("BANGUMI_IMAGE_DOMAIN", ""),
+            },
+        })
+
+    def image_endpoint(self, name, endpoint="api/v1/system/img/0"):
         """仅接受同一实例的资源 Cookie，并确认客户端没有转发主令牌。"""
         with self.server.lock:
             profile = self.server.profiles[name]
-            profile["counts"]["GET api/v1/system/img/0"] += 1
+            profile["counts"][f"GET {endpoint}"] += 1
+            if endpoint != "api/v1/system/img/0":
+                profile["counts"]["GET api/v1/system/img/0"] += 1
             mode = profile["mode"]
         query = parse_qs(urlsplit(self.path).query)
-        reference = query.get("imgurl", [""])[0]
+        reference = (query.get("imgurl") or query.get("url") or [""])[0]
         if (
             mode == "expired" or self.headers.get("Authorization") is not None
             or self.headers.get("Cookie") != f"MoviePilot={self.resource_token(name)}"
@@ -2237,6 +2656,20 @@ export async function get(moduleName) {
             with self.server.lock:
                 profile["counts"]["image-auth-rejected"] += 1
             self.reply(401, {"success": False})
+        elif reference.startswith("https://trimemedia.example.test:5666/v/api/v1/sys/img/"):
+            if endpoint != "api/v1/system/img/0" or query.get("use_cookies") != ["true"]:
+                with self.server.lock:
+                    profile["counts"]["cookie-artwork-rejected"] += 1
+                self.reply(403, {"msg": "Auth Failed", "code": -2, "data": None})
+                return
+            with self.server.lock:
+                profile["counts"][f"cookie-artwork:{reference.rsplit('/', 1)[-1]}"] += 1
+            self.reply_image(reference)
+        elif re.fullmatch(r"https://images\.example\.test/animated/(?:two-frames\.(?:gif|png|webp)|static\.png)", reference):
+            with self.server.lock:
+                profile["counts"]["image-served"] += 1
+                profile["counts"][f"image:{reference.rsplit('/', 1)[-1]}"] += 1
+            self.reply_image(reference)
         elif not re.fullmatch(
             r"https://images\.example\.test/(?:1[0-9]{2}|3[0-9]{2}|5[0-9]{2})/(?:poster|backdrop)\.png",
             reference,
@@ -2247,10 +2680,99 @@ export async function get(moduleName) {
                 profile["counts"]["image-served"] += 1
             self.reply_image(reference)
 
+    def list_mediaserver_account_bindings(self, name):
+        """返回当前登录账号的个人媒体服务器绑定列表（对齐后端 verify_token 语义，无需超管或发现权限）。"""
+        with self.server.lock:
+            saved = dict(self.server.profiles[name]["mediaserver_bindings"].get("Emby") or {})
+        bound = bool(saved.get("bound"))
+        return [
+            {
+                "server": "Emby",
+                "server_type": "emby",
+                "sync_mode": "session" if bound else "userdata",
+                "supports_binding": True,
+                "bound": bound,
+                "status": "bound" if bound else "unbound",
+                "remote_username": saved.get("remote_username") if bound else None,
+                "source": "manual" if bound else None,
+                "updated_at": saved.get("updated_at") if bound else None,
+            }
+        ]
+
+    def mediaserver_account_bind_endpoint(self, name, body):
+        """验证当前登录令牌并记录个人媒体服务器绑定，不要求超级管理员或特定业务权限。"""
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"]["POST api/v1/mediaserver/account-bindings"] += 1
+            mode = profile["mode"]
+        if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
+            self.reply(401, {"success": False})
+            return
+        try:
+            payload = json.loads(body)
+            server = str(payload.get("server") or "").strip()
+            username = str(payload.get("username") or "").strip()
+            password = str(payload.get("password") or "")
+            token = str(payload.get("token") or "").strip()
+        except (ValueError, TypeError, AttributeError):
+            self.reply(422, {"detail": "invalid payload"})
+            return
+        if server != "Emby":
+            self.reply(404, {"detail": "未找到对应的已启用媒体服务器"})
+            return
+        if not token and not username:
+            self.reply(422, {"detail": "请填写媒体服务器用户名"})
+            return
+        remote_user = username or f"native-{name}"
+        with self.server.lock:
+            self.server.profiles[name]["mediaserver_bindings"]["Emby"] = {
+                "bound": True,
+                "remote_username": remote_user,
+                "updated_at": 1795827600,
+            }
+        updated = self.list_mediaserver_account_bindings(name)[0]
+        self.reply(200, {"success": True, "message": "媒体服务器账号绑定成功", "data": updated})
+
+    def mediaserver_account_unbind_endpoint(self, name, endpoint):
+        """解除当前登录账号在指定媒体服务器上的个人同步令牌绑定。"""
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"][f"DELETE {endpoint}"] += 1
+            mode = profile["mode"]
+        if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
+            self.reply(401, {"success": False})
+            return
+        server = endpoint.rsplit("/", 1)[-1]
+        with self.server.lock:
+            removed = self.server.profiles[name]["mediaserver_bindings"].pop(server, None) is not None
+        self.reply(
+            200,
+            {
+                "success": True,
+                "message": "已解除媒体服务器账号绑定" if removed else "当前服务器未绑定账号",
+                "data": None,
+            },
+        )
+
     @staticmethod
     def mediaserver_fixture(endpoint, query, mode):
         """在 mediaserver 验收模式下返回多维 Emby 风格媒体库浏览、三层详情与播前选轨夹具。"""
-        if mode != "mediaserver":
+        if mode == "cookie-artwork":
+            image_base = "https://trimemedia.example.test:5666/v/api/v1/sys/img/"
+            if endpoint == "api/v1/mediaserver/clients":
+                return [{"name": "飞牛", "type": "trimemedia"}]
+            if endpoint == "api/v1/mediaserver/library":
+                return [
+                    {"id": "main", "name": "主图媒体库", "use_cookies": True,
+                     "image": image_base + "library-main.png"},
+                    {"id": "list", "name": "封面组媒体库", "use_cookies": True,
+                     "image_list": [image_base + "library-list.png"]},
+                ]
+            if endpoint in {"api/v1/mediaserver/latest", "api/v1/mediaserver/playing"}:
+                kind = endpoint.rsplit("/", 1)[-1]
+                return [{"id": kind, "title": "飞牛鉴权封面", "type": "Movie", "percent": 42,
+                         "image": image_base + kind + ".png", "use_cookies": True}]
+        if mode not in {"mediaserver", "watch-state", "watch-state-refreshed"}:
             if endpoint == "api/v1/mediaserver/browse":
                 return {"items": [], "total_count": 0, "start_index": 0, "limit": 30, "has_more": False}
             if endpoint == "api/v1/mediaserver/filters":
@@ -2260,8 +2782,6 @@ export async function get(moduleName) {
         server = query.get("server", ["Emby"])[0] or "Emby"
         if endpoint == "api/v1/mediaserver/clients":
             return [{"name": "Emby", "type": "emby"}]
-        if endpoint == "api/v1/mediaserver/account-bindings":
-            return []
         if endpoint == "api/v1/mediaserver/library":
             return [
                 {
@@ -2287,6 +2807,19 @@ export async function get(moduleName) {
                 }
             ]
         if endpoint == "api/v1/mediaserver/latest":
+            if mode in {"watch-state", "watch-state-refreshed"}:
+                count = 8 if mode == "watch-state" else 7
+                return [
+                    {"id": "series-100", "item_id": "series-100", "server": server,
+                     "type": "电视剧", "item_type": "Series", "title": "待看剧集",
+                     "played": False, "unplayed_count": count,
+                     "image": "https://images.example.test/301/poster.png"},
+                    {"id": "done", "item_id": "done", "server": server,
+                     "type": "电视剧", "item_type": "Season", "title": "已看完的季",
+                     "played": True, "unplayed_count": 0},
+                    {"id": "unknown", "item_id": "unknown", "server": server,
+                     "type": "电视剧", "item_type": "Series", "title": "未知观看状态"},
+                ]
             return [
                 {
                     "id": "series-100", "item_id": "series-100", "server": "Emby", "type": "Series",
@@ -2307,6 +2840,18 @@ export async function get(moduleName) {
                 "sort_options": ["date_created", "title", "premiere_date", "rating", "date_played"],
             }
         if endpoint == "api/v1/mediaserver/browse":
+            if mode in {"watch-state", "watch-state-refreshed"}:
+                count = 8 if mode == "watch-state" else 7
+                items = [
+                    {"item_id": "series-100", "server": server, "item_type": "Series", "title": "待看剧集",
+                     "played": True, "unplayed_count": count, "child_count": 99},
+                    {"item_id": "season-pending", "server": server, "item_type": "Season", "title": "待看的季",
+                     "played": False, "unplayed_count": 3},
+                    {"item_id": "done", "server": server, "item_type": "Season", "title": "已看完的季",
+                     "played": True, "unplayed_count": 0},
+                    {"item_id": "unknown", "server": server, "item_type": "Series", "title": "未知观看状态"},
+                ]
+                return {"items": items, "total_count": len(items), "has_more": False}
             items = [
                 {
                     "item_id": "series-100", "server": server, "server_type": "emby",
@@ -2468,7 +3013,11 @@ export async function get(moduleName) {
                     "title": "星际迷航：新世界", "original_title": "Star Trek: Strange New Worlds",
                     "tagline": "探索未知星海的壮丽航程",
                     "overview": "讲述派克船长带领进取号探索银河系中全新世界的经典科幻剧集，每集呈现独立而震撼的星际冒险。",
-                    "year": "2025", "premiere_date": "2024-05-05", "rating": 8.9,
+                    "year": "2025", "premiere_date": "2024-05-05", "rating": 8.9, "critic_rating": 98.0,
+                    "ratings": [
+                        {"source": "imdb", "value": 8.9, "scale": "ten"},
+                        {"source": "rottentomatoes", "value": 98.0, "scale": "percent"},
+                    ],
                     "genres": ["科幻", "冒险", "剧情"], "studios": ["Paramount+"],
                     "poster": "https://images.example.test/301/poster.png",
                     "backdrop": "https://images.example.test/301/backdrop.png",
@@ -2495,7 +3044,11 @@ export async function get(moduleName) {
                 "title": "陌生新世界", "series_id": "series-100", "series_name": "星际迷航：新世界",
                 "season_id": "season-1", "season_name": "第 1 季",
                 "season_number": 1, "episode_number": 1,
-                "year": "2024", "premiere_date": "2024-05-05", "rating": 9.1,
+                "year": "2024", "premiere_date": "2024-05-05", "rating": 9.1, "critic_rating": 96.0,
+                "ratings": [
+                    {"source": "imdb", "value": 9.1, "scale": "ten"},
+                    {"source": "rottentomatoes", "value": 96.0, "scale": "percent"},
+                ],
                 "duration_ms": 3120000, "resume_position_ms": 1310000, "played_percentage": 42.0,
                 "overview": "进取号在未知星系收到神秘求救信号，派克船长必须决定是否介入这颗行星的首次接触事件。",
                 "genres": ["科幻", "冒险"], "tmdb_id": "103516",
@@ -2558,6 +3111,11 @@ export async function get(moduleName) {
                     "duration_ms": 40000,
                     "resume_position_ms": 0,
                     "subtitles": [],
+                    "chapters": ([
+                        {"start_ms": 0, "title": "片头", "image_url": None},
+                        {"start_ms": 10000, "title": "正片", "image_url": None},
+                        {"start_ms": 25000, "title": "片尾", "image_url": None},
+                    ] if item_id == "ep-101" else []),
                 },
             },
             headers={
@@ -2622,10 +3180,12 @@ export async function get(moduleName) {
                 pass
 
     @staticmethod
-    def media(item_id, media_type):
-        """提供显式标记的合成记录，编号区分搜索、发现与详情请求。"""
+    def media(item_id, media_type, media_source="themoviedb", raw_id=None):
+        """提供显式标记的合成记录，编号区分搜索、发现与详情请求，并附带多来源评分字段。"""
+        vote_by_source = {"imdb": 8.5, "douban": 8.6, "bangumi": 8.4}
         base = {
-            "media_source": "themoviedb", "media_id": str(item_id), "tmdb_id": item_id,
+            "media_source": media_source, "media_id": str(raw_id or item_id), "tmdb_id": item_id,
+            "imdb_id": f"tt0000{item_id}", "douban_id": f"3000{item_id}",
             "type": media_type, "title": f"合成{media_type} {item_id}", "year": "2025",
             "release_date": "2025-07-15",
             "tagline": "跨越边界的原生体验",
@@ -2635,7 +3195,8 @@ export async function get(moduleName) {
             "directors": [{"id": 503, "name": "合成导演", "source": "themoviedb"}],
             "poster_path": f"https://images.example.test/{item_id}/poster.png",
             "backdrop_path": f"https://images.example.test/{item_id}/backdrop.png",
-            "overview": "本条记录用于验证原生客户端的检索与详情直连。", "vote_average": 8.3,
+            "overview": "本条记录用于验证原生客户端的检索与详情直连。",
+            "vote_average": vote_by_source.get(media_source, 8.3),
         }
         if media_type == "电视剧":
             base["season_info"] = [
@@ -2732,6 +3293,7 @@ export async function get(moduleName) {
         }
         if mode == "resource-search-only":
             permissions["discovery"] = False
+            permissions["subscribe"] = False
         elif mode == "discovery-only":
             permissions["search"] = False
         return permissions

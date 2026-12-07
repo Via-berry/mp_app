@@ -36,7 +36,7 @@ final class NativeAgentChatStore: ObservableObject {
   @Published fileprivate var messages: [NativeAgentMessage] = []
   @Published fileprivate var sessions: [NativeAgentSessionSummary] = []
   @Published fileprivate var commands: [NativeAgentCommandItem] = []
-  @Published fileprivate var isSending = false
+  @Published var isSending = false
   @Published fileprivate var isLoadingInitialSession = true
   @Published fileprivate var isLoadingSessions = false
   @Published fileprivate var feedback: NativeAgentFeedback?
@@ -227,6 +227,8 @@ final class NativeAgentChatStore: ObservableObject {
     sendTask = nil
     processingPollTask?.cancel()
     processingPollTask = nil
+    inFlightCallbackCardIDs.removeAll()
+    actionCoordinator.cancelActiveTasks()
     isSending = false
     activeSessionID = "ios-\(UUID().uuidString.prefix(12).lowercased())"
     UserDefaults.standard.removeObject(forKey: lastSessionStorageKey)
@@ -239,6 +241,8 @@ final class NativeAgentChatStore: ObservableObject {
     sendTask = nil
     processingPollTask?.cancel()
     processingPollTask = nil
+    inFlightCallbackCardIDs.removeAll()
+    actionCoordinator.cancelActiveTasks()
     isSending = false
     do {
       let endpoint = try APIEndpoint(
@@ -741,15 +745,19 @@ final class NativeAgentChatStore: ObservableObject {
 @MainActor
 struct NativeAgentChatPage: View {
   let session: NativeSession
+  let actionCoordinator: OmniHubAgentActionCoordinator
 
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @ObservedObject private var appearance = NativeAppearanceStore.shared
   @ObservedObject private var store: NativeAgentChatStore
   @ObservedObject private var actionCoordinator: OmniHubAgentActionCoordinator
+  @ObservedObject private var petStore: NativeAgentPetStore
   @StateObject private var audioBridge = NativeAgentAudioController()
   @State private var draftText: String
   @State private var pendingUploads: [NativeAgentUploadedAttachment] = []
   @State private var isUploadingAttachment = false
   @State private var showsSessionsSheet = false
+  @State private var showsPetPickerSheet = false
   @State private var pendingDeleteSession: NativeAgentSessionSummary?
 
   // 多模态输入与附件预览
@@ -775,6 +783,7 @@ struct NativeAgentChatPage: View {
     let chatStore = NativeAgentChatStore.shared(for: session)
     _store = ObservedObject(wrappedValue: chatStore)
     _actionCoordinator = ObservedObject(wrappedValue: chatStore.actionCoordinator)
+    _petStore = ObservedObject(wrappedValue: NativeAgentPetStore.shared(for: session))
     _draftText = State(initialValue: initialPrompt)
   }
 
@@ -855,11 +864,22 @@ struct NativeAgentChatPage: View {
           .padding(.bottom, 10)
       }
     }
-    .navigationTitle("智能助手")
+    .navigationTitle(petStore.effectivePet?.name ?? "智能助手")
     .navigationBarTitleDisplayMode(.inline)
     .nativeTopNavigationBar()
     .toolbar {
       ToolbarItemGroup(placement: .topBarTrailing) {
+        if petStore.canShowFloatingAssistant {
+          Button {
+            showsPetPickerSheet = true
+          } label: {
+            Image(systemName: "sparkles")
+          }
+          .tint(.primary)
+          .accessibilityLabel("更换助手形象")
+          .accessibilityIdentifier("native-agent-pet-picker")
+        }
+
         Button {
           startNewSession()
         } label: {
@@ -878,6 +898,20 @@ struct NativeAgentChatPage: View {
         .tint(.primary)
         .accessibilityLabel("历史会话")
         .accessibilityIdentifier("native-agent-sessions")
+      }
+    }
+    .sheet(
+      isPresented: $showsPetPickerSheet,
+      onDismiss: {
+        showsPetPickerSheet = false
+        NativeAgentPetWindowCoordinator.shared.refreshAfterModalDismissal()
+      }
+    ) {
+      NativeAgentPetPickerSheet(session: session, petStore: petStore)
+    }
+    .onChange(of: petStore.canShowFloatingAssistant) { allowed in
+      if !allowed {
+        showsPetPickerSheet = false
       }
     }
     .photosPicker(isPresented: $showsPhotoPicker, selection: $selectedPhotoItem, matching: .images)
@@ -1016,7 +1050,7 @@ struct NativeAgentChatPage: View {
         Text("快捷提问")
           .font(.caption.weight(.semibold))
           .foregroundStyle(.secondary)
-        ForEach(Self.quickPrompts, id: \.self) { prompt in
+        ForEach(quickPrompts, id: \.self) { prompt in
           Button {
             sendMessage(prompt)
           } label: {
@@ -1949,12 +1983,15 @@ struct NativeAgentChatPage: View {
     return String(parts[idx + 1])
   }
 
-  private static let quickPrompts: [String] = [
-    "看看我当前有哪些正在下载的任务",
-    "列出我最近添加的订阅状态",
-    "搜索最近热门的高分科幻电影",
-    "检查站点连通性与今日整理记录",
-  ]
+  /// 按当前全局资源搜索开关返回快捷提问提示词，关闭资源搜索时替换涉及站点的示例。
+  private var quickPrompts: [String] {
+    [
+      "看看我当前有哪些正在下载的任务",
+      "列出我最近添加的订阅状态",
+      "搜索最近热门的高分科幻电影",
+      policyStore.isResourceSearchEnabled ? "检查站点连通性与今日整理记录" : "查看今日整理记录与媒体库状态",
+    ]
+  }
 }
 
 // MARK: - 原生 Markdown 与代码块渲染视图
@@ -2197,28 +2234,37 @@ private struct NativeAgentMarkdownView: View {
 
 // MARK: - 附件图片加载组件与全屏预览 / 分享
 
+/// 消息附件缩略图按实例与用户缓存原始帧源，点击后交给原生预览播放。
 @MainActor
 private struct NativeAgentAttachmentImageTile: View {
   let session: NativeSession
+  let actionCoordinator: OmniHubAgentActionCoordinator
   let attachment: NativeAgentAttachmentItem
-  let onTapImage: (UIImage) -> Void
+  let onTapImage: (NativeImageAsset) -> Void
 
-  private static let memoryCache = NSCache<NSString, UIImage>()
+  private static let memoryCache: NSCache<NSString, NativeImageAsset> = {
+    let cache = NSCache<NSString, NativeImageAsset>()
+    cache.totalCostLimit = 24 * 1024 * 1024
+    return cache
+  }()
+
+  /// 共享 URL 在不同实例或用户下可能对应不同附件。
+  private var cacheKey: String {
+    "\(session.scope.instanceID)|\(session.scope.userID)|\(attachment.url)"
+  }
   private let tileSize = CGSize(width: 200, height: 140)
 
-  @State private var image: UIImage?
+  @State private var image: NativeImageAsset?
   @State private var loading = false
 
   var body: some View {
-    let resolvedImage = image ?? Self.memoryCache.object(forKey: attachment.url as NSString)
+    let resolvedImage = image ?? Self.memoryCache.object(forKey: cacheKey as NSString)
     Group {
       if let resolvedImage {
         Button {
           onTapImage(resolvedImage)
         } label: {
-          Image(uiImage: resolvedImage)
-            .resizable()
-            .scaledToFill()
+          NativeImageView(asset: resolvedImage)
             .frame(width: tileSize.width, height: tileSize.height)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -2246,8 +2292,9 @@ private struct NativeAgentAttachmentImageTile: View {
     .task(id: attachment.url) { await load() }
   }
 
+  /// 按实例和用户隔离附件缓存，离开或切换附件后忽略迟到响应。
   private func load() async {
-    if let cached = Self.memoryCache.object(forKey: attachment.url as NSString) {
+    if let cached = Self.memoryCache.object(forKey: cacheKey as NSString) {
       image = cached
       return
     }
@@ -2258,22 +2305,25 @@ private struct NativeAgentAttachmentImageTile: View {
       let ep = try? APIEndpoint(
         path: ["message", "agent", "file", fileID],
         responseContract: .payload,
-        maximumResponseBytes: 12 * 1024 * 1024),
+        maximumResponseBytes: APIImage.maximumBytes),
       let data = try? await session.requestResourcePayload(ep).value,
-      let img = UIImage(data: data)
+      !Task.isCancelled,
+      let img = NativeImageAsset(data: data, limit: 1200)
     {
-      Self.memoryCache.setObject(img, forKey: attachment.url as NSString)
+      Self.memoryCache.setObject(img, forKey: cacheKey as NSString, cost: img.cost)
       image = img
     }
   }
 }
 
+/// 原生预览保留完整图片帧源，避免从列表进入时退回静态快照。
 private struct NativeAgentImagePreviewItem: Identifiable {
   let id = UUID()
   let title: String
-  let image: UIImage
+  let image: NativeImageAsset
 }
 
+/// 全屏附件预览复用图片播放器，并以首帧执行系统保存操作。
 @MainActor
 private struct NativeAgentImagePreviewSheet: View {
   let item: NativeAgentImagePreviewItem
@@ -2284,9 +2334,7 @@ private struct NativeAgentImagePreviewSheet: View {
     NavigationStack {
       ZStack {
         Color.black.ignoresSafeArea()
-        Image(uiImage: item.image)
-          .resizable()
-          .scaledToFit()
+        NativeImageView(asset: item.image, contentMode: .fit)
           .padding()
       }
       .navigationTitle(item.title)
@@ -2298,7 +2346,7 @@ private struct NativeAgentImagePreviewSheet: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
           Button(saved ? "已保存" : "保存相册") {
-            UIImageWriteToSavedPhotosAlbum(item.image, nil, nil, nil)
+            UIImageWriteToSavedPhotosAlbum(item.image.firstFrame, nil, nil, nil)
             saved = true
           }
           .tint(.primary)

@@ -22,15 +22,17 @@ struct NativePluginMarketPage: View {
   /// 插件列表排序方式。
   enum SortMode: String, CaseIterable, Identifiable {
     case defaultOrder = "默认顺序"
-    case nameAsc = "名称排序"
+    case latestPublished = "最新发布"
     case installsDesc = "安装量最高"
     case ratingDesc = "评分最高"
+    case nameAsc = "名称排序"
     var id: String { rawValue }
   }
 
   let session: NativeSession
 
   @Environment(\.openURL) private var openURL
+  @ObservedObject private var appearance = NativeAppearanceStore.shared
   @State private var installedFilter: InstalledFilter = .all
   @State private var sortMode: SortMode = .defaultOrder
   @State private var installedPlugins: [NativeMarketPluginRecord] = []
@@ -42,6 +44,8 @@ struct NativePluginMarketPage: View {
   @State private var loadFailed = false
   @State private var reloadToken = 0
   @State private var mutatingID: String?
+  @State private var completedUpdateIDs: Set<String> = []
+  @State private var marketSyncTask: Task<Void, Never>?
 
   @State private var activeDestination: MarketDestination?
   @State private var isDestinationPresented = false
@@ -149,7 +153,10 @@ struct NativePluginMarketPage: View {
         if let activeDestination {
           switch activeDestination {
           case .store:
-            NativePluginStorePage(session: session) {
+            NativePluginStorePage(session: session) { updatedID, updatedSourceID in
+              if let updatedID {
+                recordPluginUpdated(id: updatedID, sourcePluginID: updatedSourceID)
+              }
               reloadToken += 1
             }
           case .form(let plugin):
@@ -180,6 +187,10 @@ struct NativePluginMarketPage: View {
       .task(id: reloadToken) {
         await loadInstalled(forceRefresh: reloadToken > 0)
       }
+      .onDisappear {
+        marketSyncTask?.cancel()
+        marketSyncTask = nil
+      }
   }
 
   private var contentWithSheets: some View {
@@ -198,6 +209,7 @@ struct NativePluginMarketPage: View {
           }
         ) { message in
           feedback = NativePluginMarketFeedback(isError: false, message: message)
+          recordPluginUpdated(id: plugin.id, sourcePluginID: plugin.sourcePluginID)
           reloadToken += 1
         }
       }
@@ -208,6 +220,7 @@ struct NativePluginMarketPage: View {
           actionMode: .update
         ) { message in
           feedback = NativePluginMarketFeedback(isError: false, message: message)
+          recordPluginUpdated(id: plugin.id, sourcePluginID: plugin.sourcePluginID)
           reloadToken += 1
         }
       }
@@ -343,6 +356,8 @@ struct NativePluginMarketPage: View {
     switch sortMode {
     case .defaultOrder:
       return matched
+    case .latestPublished:
+      return matched.sorted { Self.compareLatestPublished($0, $1) }
     case .nameAsc:
       return matched.sorted {
         $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
@@ -357,14 +372,37 @@ struct NativePluginMarketPage: View {
     }
   }
 
+  /// 后端 `add_time` 表示在线目录逆序编号（正数且值越小代表越新发布；0 或未设置排在正数之后）。
+  fileprivate static func compareLatestPublished(
+    _ lhs: NativeMarketPluginRecord, _ rhs: NativeMarketPluginRecord
+  ) -> Bool {
+    let a = lhs.addTime
+    let b = rhs.addTime
+    if a > 0 && b > 0 && a != b { return a < b }
+    if a > 0 && b <= 0 { return true }
+    if a <= 0 && b > 0 { return false }
+    return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+  }
+
   private func resolvedDownloads(for plugin: NativeMarketPluginRecord) -> Int {
-    let key = plugin.sourcePluginID ?? plugin.id
-    return max(plugin.installCount, installStats[key] ?? installStats[key.lowercased()] ?? 0)
+    let byID = installStats[plugin.id] ?? installStats[plugin.id.lowercased()] ?? 0
+    let bySource: Int
+    if let src = plugin.sourcePluginID, !src.isEmpty {
+      bySource = installStats[src] ?? installStats[src.lowercased()] ?? 0
+    } else {
+      bySource = 0
+    }
+    return max(plugin.installCount, max(byID, bySource))
   }
 
   private func resolvedRating(for plugin: NativeMarketPluginRecord) -> NativePluginRatingSummary? {
-    let key = plugin.sourcePluginID ?? plugin.id
-    return ratings[key] ?? ratings[key.lowercased()]
+    if let found = ratings[plugin.id] ?? ratings[plugin.id.lowercased()] {
+      return found
+    }
+    if let src = plugin.sourcePluginID, !src.isEmpty {
+      return ratings[src] ?? ratings[src.lowercased()]
+    }
+    return nil
   }
 
   private func isVuePlugin(_ plugin: NativeMarketPluginRecord) -> Bool {
@@ -388,7 +426,8 @@ struct NativePluginMarketPage: View {
       isInstalledContext: true,
       isMutating: isMutating,
       downloads: downloads,
-      effectiveRating: effectiveRating
+      effectiveRating: effectiveRating,
+      onQuickUpdate: plugin.hasUpdate ? { pendingInstall = plugin } : nil
     )
     .onTapGesture {
       guard mutatingID == nil else { return }
@@ -540,9 +579,9 @@ struct NativePluginMarketPage: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
-            .background { Capsule().fill(NativeTheme.brand) }
+            .background { Capsule().fill(appearance.accentColor) }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
       }
       .frame(maxWidth: .infinity, minHeight: 170)
     }
@@ -562,12 +601,24 @@ struct NativePluginMarketPage: View {
 
   private func loadInstalled(forceRefresh: Bool = false) async {
     let cacheKey = "plugins|installed"
+    let marketCacheKey = "plugins|market"
     let remotesCacheKey = "plugins|remotes"
     if !forceRefresh,
       let cached: [NativeMarketPluginRecord] = NativePageDataCache.shared.get(
         cacheKey, session: session)
     {
-      installedPlugins = cached
+      if let cachedMarket: [NativeMarketPluginRecord] = NativePageDataCache.shared.get(
+        marketCacheKey, session: session)
+      {
+        let reconciled = Self.applyAuthoritativeMarket(installed: cached, market: cachedMarket)
+        installedPlugins = reconciled
+        if reconciled != cached {
+          NativePageDataCache.shared.set(reconciled, for: cacheKey, session: session)
+        }
+      } else {
+        installedPlugins = cached
+        scheduleMarketUpdateSync(refreshMarketFromServer: true, forceRemoteIndex: false)
+      }
       if let cachedRemotes: [String] = NativePageDataCache.shared.get(
         remotesCacheKey, session: session)
       {
@@ -577,11 +628,17 @@ struct NativePluginMarketPage: View {
       }
       isLoading = false
       loadFailed = false
+      if installStats.isEmpty || ratings.isEmpty {
+        Task(priority: .utility) {
+          await loadPluginStatsAndRatings(pluginIDs: installedPlugins.map(\.id))
+        }
+      }
       return
     }
     if installedPlugins.isEmpty { isLoading = true }
     loadFailed = false
     defer { isLoading = false }
+    let previousSnapshot = installedPlugins
     async let remotesTask: Set<String>? = fetchVueRemoteIDs()
     do {
       let endpoint = try APIEndpoint(
@@ -596,18 +653,196 @@ struct NativePluginMarketPage: View {
       let loadedRemotes = await remotesTask
       try Task.checkCancellation()
       let valid = loaded.filter { !$0.id.isEmpty }
-      installedPlugins = valid
+      let cachedMarket: [NativeMarketPluginRecord]? = NativePageDataCache.shared.get(
+        marketCacheKey, session: session)
+      let merged = Self.carryOverUpdates(
+        freshInstalled: valid,
+        previousInstalled: previousSnapshot,
+        cachedMarket: cachedMarket,
+        completedUpdateIDs: completedUpdateIDs
+      )
+      installedPlugins = merged
       if let loadedRemotes {
         vueRemoteIDs = loadedRemotes
         NativePageDataCache.shared.set(
           Array(loadedRemotes), for: remotesCacheKey, session: session)
       }
-      NativePageDataCache.shared.set(valid, for: cacheKey, session: session)
-      Task { await loadPluginStatsAndRatings(pluginIDs: valid.map { $0.sourcePluginID ?? $0.id }) }
+      NativePageDataCache.shared.set(merged, for: cacheKey, session: session)
+      // 后端 `state=market`（不带 force=true）复用服务端索引缓存并按当前已装版本实时重算 has_update（约百毫秒），
+      // 避免携带 force=true 触发全仓库远端拉取超时导致其余插件更新标记丢失。
+      scheduleMarketUpdateSync(refreshMarketFromServer: forceRefresh, forceRemoteIndex: false)
+      Task(priority: .utility) {
+        await loadPluginStatsAndRatings(pluginIDs: merged.map { $0.sourcePluginID ?? $0.id })
+      }
     } catch is CancellationError {
       return
     } catch {
       if installedPlugins.isEmpty { loadFailed = true }
+    }
+  }
+
+  /// 单个插件完成更新后立即在本地列表与市场缓存中仅清除该插件的更新标记，确保其余待更新插件零闪烁保留。
+  private func recordPluginUpdated(id: String, sourcePluginID: String?) {
+    let lowerID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !lowerID.isEmpty { completedUpdateIDs.insert(lowerID) }
+    let lowerSource =
+      sourcePluginID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    if !lowerSource.isEmpty { completedUpdateIDs.insert(lowerSource) }
+
+    if !installedPlugins.isEmpty {
+      var nextInstalled = installedPlugins
+      var changed = false
+      for idx in nextInstalled.indices {
+        let itemID = nextInstalled[idx].id.lowercased()
+        let itemCanonical = PluginUpdateProjection.canonicalID(
+          id: nextInstalled[idx].id, sourcePluginID: nextInstalled[idx].sourcePluginID)
+        if completedUpdateIDs.contains(itemID) || completedUpdateIDs.contains(itemCanonical) {
+          if nextInstalled[idx].hasUpdate {
+            nextInstalled[idx].hasUpdate = false
+            changed = true
+          }
+        }
+      }
+      if changed {
+        installedPlugins = nextInstalled
+        NativePageDataCache.shared.set(nextInstalled, for: "plugins|installed", session: session)
+      }
+    }
+
+    let marketCacheKey = "plugins|market"
+    if var cachedMarket: [NativeMarketPluginRecord] = NativePageDataCache.shared.get(
+      marketCacheKey, session: session)
+    {
+      let updatedMarket = Self.markUpdatedInMarket(
+        cachedMarket, pluginID: id, sourcePluginID: sourcePluginID)
+      cachedMarket = updatedMarket
+      NativePageDataCache.shared.set(cachedMarket, for: marketCacheKey, session: session)
+    }
+  }
+
+  private func scheduleMarketUpdateSync(refreshMarketFromServer: Bool, forceRemoteIndex: Bool) {
+    marketSyncTask?.cancel()
+    marketSyncTask = Task(priority: .utility) {
+      await syncInstalledUpdateFlags(
+        refreshMarketFromServer: refreshMarketFromServer,
+        forceRemoteIndex: forceRemoteIndex
+      )
+    }
+  }
+
+  /// 对齐 Web `mergeMarketMetadataIntoInstalled`：将市场清单中的 `has_update` 与 `repo_url` 投影到已安装插件列表。
+  private func syncInstalledUpdateFlags(
+    refreshMarketFromServer: Bool,
+    forceRemoteIndex: Bool
+  ) async {
+    let marketCacheKey = "plugins|market"
+    let marketItems: [NativeMarketPluginRecord]
+    if !refreshMarketFromServer && !forceRemoteIndex,
+      let cached: [NativeMarketPluginRecord] = NativePageDataCache.shared.get(
+        marketCacheKey, session: session)
+    {
+      marketItems = cached
+    } else {
+      var query = [URLQueryItem(name: "state", value: "market")]
+      if forceRemoteIndex { query.append(URLQueryItem(name: "force", value: "true")) }
+      guard
+        let endpoint = try? APIEndpoint(
+          path: ["plugin"],
+          query: query,
+          maximumResponseBytes: 8 * 1024 * 1024,
+          timeout: forceRemoteIndex ? 90 : 30,
+          trailingSlash: true
+        ),
+        let loaded = try? await session.request(
+          endpoint, as: [NativeMarketPluginRecord].self,
+          requiring: PermissionRequirement(category: .admin)
+        ).value
+      else { return }
+      let valid = loaded.filter { !$0.id.isEmpty }
+      NativePageDataCache.shared.set(valid, for: marketCacheKey, session: session)
+      marketItems = valid
+    }
+    guard !Task.isCancelled, !installedPlugins.isEmpty else { return }
+    let next = Self.applyAuthoritativeMarket(installed: installedPlugins, market: marketItems)
+    if refreshMarketFromServer || forceRemoteIndex {
+      completedUpdateIDs.removeAll()
+    }
+    if next != installedPlugins {
+      installedPlugins = next
+      NativePageDataCache.shared.set(next, for: "plugins|installed", session: session)
+    }
+  }
+
+  private static func projectionItems(
+    from records: [NativeMarketPluginRecord]
+  ) -> [PluginUpdateProjectionItem] {
+    records.map {
+      PluginUpdateProjectionItem(
+        id: $0.id,
+        sourcePluginID: $0.sourcePluginID,
+        hasUpdate: $0.hasUpdate,
+        repoURL: $0.repoURL
+      )
+    }
+  }
+
+  private static func applyProjection(
+    _ projected: [PluginUpdateProjectionItem],
+    onto records: [NativeMarketPluginRecord]
+  ) -> [NativeMarketPluginRecord] {
+    zip(records, projected).map { record, item in
+      var next = record
+      next.hasUpdate = item.hasUpdate
+      if let repo = item.repoURL, !repo.isEmpty, (next.repoURL ?? "").isEmpty {
+        next.repoURL = repo
+      }
+      return next
+    }
+  }
+
+  private static func carryOverUpdates(
+    freshInstalled: [NativeMarketPluginRecord],
+    previousInstalled: [NativeMarketPluginRecord],
+    cachedMarket: [NativeMarketPluginRecord]?,
+    completedUpdateIDs: Set<String>
+  ) -> [NativeMarketPluginRecord] {
+    let projected = PluginUpdateProjection.carryOverBeforeMarketSync(
+      freshInstalled: projectionItems(from: freshInstalled),
+      previousInstalled: projectionItems(from: previousInstalled),
+      cachedMarket: cachedMarket.map(projectionItems(from:)),
+      completedUpdateIDs: completedUpdateIDs
+    )
+    return applyProjection(projected, onto: freshInstalled)
+  }
+
+  private static func applyAuthoritativeMarket(
+    installed: [NativeMarketPluginRecord],
+    market: [NativeMarketPluginRecord]
+  ) -> [NativeMarketPluginRecord] {
+    let projected = PluginUpdateProjection.applyAuthoritativeMarket(
+      installed: projectionItems(from: installed),
+      market: projectionItems(from: market)
+    )
+    return applyProjection(projected, onto: installed)
+  }
+
+  private static func markUpdatedInMarket(
+    _ market: [NativeMarketPluginRecord],
+    pluginID: String,
+    sourcePluginID: String?
+  ) -> [NativeMarketPluginRecord] {
+    let projected = PluginUpdateProjection.markUpdatedInMarket(
+      projectionItems(from: market),
+      pluginID: pluginID,
+      sourcePluginID: sourcePluginID
+    )
+    return zip(market, projected).map { record, item in
+      var next = record
+      if next.hasUpdate != item.hasUpdate {
+        next.installed = true
+        next.hasUpdate = item.hasUpdate
+      }
+      return next
     }
   }
 
@@ -649,17 +884,16 @@ struct NativePluginMarketPage: View {
     return ids
   }
 
-  private func loadPluginStatsAndRatings(pluginIDs: [String]) async {
+  private func loadPluginStatsAndRatings(pluginIDs _: [String]) async {
     async let statsTask: [String: Int]? = {
       guard let ep = try? APIEndpoint(path: ["plugin", "statistic"]) else { return nil }
       return try? await session.request(
         ep, as: [String: Int].self, requiring: PermissionRequirement(category: .admin)
       ).value
     }()
-    let idsParam = Array(Set(pluginIDs)).prefix(80).joined(separator: ",")
+    // 对齐 Web `getPluginRatings`：不截断前 80 条，直接拉取全量评分快照覆盖全部已安装与市场插件。
     async let ratingsTask: [String: NativePluginRatingSummary]? = {
-      let query = idsParam.isEmpty ? [] : [URLQueryItem(name: "plugin_ids", value: idsParam)]
-      guard let ep = try? APIEndpoint(path: ["plugin", "rating"], query: query) else { return nil }
+      guard let ep = try? APIEndpoint(path: ["plugin", "rating"]) else { return nil }
       return try? await session.request(
         ep, as: [String: NativePluginRatingSummary].self,
         requiring: PermissionRequirement(category: .admin)
@@ -735,6 +969,7 @@ struct NativePluginMarketPage: View {
       feedback = NativePluginMarketFeedback(
         isError: false,
         message: resp.message?.isEmpty == false ? resp.message! : "「\(plugin.displayName)」更新已完成。")
+      recordPluginUpdated(id: plugin.id, sourcePluginID: plugin.sourcePluginID)
       reloadToken += 1
     } catch {
       feedback = NativePluginMarketFeedback(isError: true, message: "更新插件失败，请检查仓库连通性后重试。")
@@ -813,7 +1048,7 @@ private struct NativePluginStorePage: View {
   }
 
   let session: NativeSession
-  let onMutated: () -> Void
+  let onMutated: (_ updatedPluginID: String?, _ updatedSourcePluginID: String?) -> Void
 
   @Environment(\.openURL) private var openURL
   @State private var marketFilter: MarketFilter = .all
@@ -825,6 +1060,10 @@ private struct NativePluginStorePage: View {
   @State private var marketHasMore = true
   @State private var isLoadingMore = false
   @State private var searchText = ""
+  @State private var selectedAuthors: Set<String> = []
+  @State private var selectedLabels: Set<String> = []
+  @State private var selectedRepositories: Set<String> = []
+  @State private var activeSessionScope: NativeSessionScope?
   @State private var isLoading = true
   @State private var loadFailed = false
   @State private var reloadToken = 0
@@ -857,6 +1096,9 @@ private struct NativePluginStorePage: View {
               }
             }
           }
+          if !marketPlugins.isEmpty {
+            facetFilters
+          }
           if isLoading && marketPlugins.isEmpty {
             NativeCardListSkeletonView(count: 5, style: .pluginCard)
               .transition(.opacity)
@@ -874,7 +1116,14 @@ private struct NativePluginStorePage: View {
                 Image(systemName: "storefront")
                   .font(.largeTitle)
                   .foregroundStyle(.secondary)
-                Text("暂无匹配的市场插件").font(.headline)
+                Text(hasSelectedFacets ? "没有符合所选筛选条件的插件" : "暂无匹配的市场插件")
+                  .font(.headline)
+                if hasSelectedFacets {
+                  Button("清除全部筛选", action: clearAllFacets)
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(NativeTheme.brand)
+                }
               }
               .frame(maxWidth: .infinity, minHeight: 160)
             }
@@ -1002,8 +1251,9 @@ private struct NativePluginStorePage: View {
         if let idx = marketPlugins.firstIndex(where: { $0.id == plugin.id }) {
           marketPlugins[idx].installed = true
           marketPlugins[idx].hasUpdate = false
+          NativePageDataCache.shared.set(marketPlugins, for: "plugins|market", session: session)
         }
-        onMutated()
+        onMutated(plugin.id, plugin.sourcePluginID)
       }
     }
     .sheet(item: $versionHistoryTarget) { plugin in
@@ -1016,32 +1266,178 @@ private struct NativePluginStorePage: View {
         if let idx = marketPlugins.firstIndex(where: { $0.id == plugin.id }) {
           marketPlugins[idx].installed = true
           marketPlugins[idx].hasUpdate = false
+          NativePageDataCache.shared.set(marketPlugins, for: "plugins|market", session: session)
         }
-        onMutated()
+        onMutated(plugin.id, plugin.sourcePluginID)
       }
     }
     .task(id: reloadToken) {
+      resetFacetsForSessionIfNeeded()
       await load(forceMarket: false, forceRefresh: reloadToken > 0)
     }
+    .onChange(of: session.scope) { _ in
+      resetFacetsForSessionIfNeeded()
+    }
+  }
+
+  /// 作者、标签与仓库选项来自完整市场快照，避免受当前筛选列表影响。
+  private var facetItems: [PluginMarketFacetItem] {
+    marketPlugins.map {
+      PluginMarketFacetItem(
+        id: $0.id, author: $0.author, labels: $0.labels, repositoryURL: $0.repoURL)
+    }
+  }
+
+  private var facetOptions: PluginMarketFacetOptions {
+    PluginMarketFacetOptions.make(from: facetItems)
+  }
+
+  private var facetMatchedIndices: Set<Int> {
+    PluginMarketFacetOptions.matchingIndices(
+      in: facetItems, authors: selectedAuthors, labels: selectedLabels,
+      repositories: selectedRepositories)
+  }
+
+  /// 筛选胶囊单行横滑，清除图标固定在尾部，避免窄屏或大字号时被挤出可视区域。
+  private var facetFilters: some View {
+    HStack(spacing: 6) {
+      ScrollView(.horizontal) {
+        HStack(spacing: 8) {
+          facetMenu(title: "作者", values: facetOptions.authors, selection: $selectedAuthors)
+          facetMenu(title: "标签", values: facetOptions.labels, selection: $selectedLabels)
+          facetMenu(
+            title: "仓库", values: facetOptions.repositories, selection: $selectedRepositories,
+            displayValue: PluginMarketFacetOptions.repositoryTitle(for:))
+        }
+        .frame(minHeight: 44)
+        .padding(.vertical, 2)
+      }
+      .scrollIndicators(.hidden)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      if hasSelectedFacets {
+        Button(action: clearAllFacets) {
+          Image(systemName: "xmark")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(NativeTheme.brand)
+            .frame(width: 34, height: 34)
+            .background(NativeTheme.brand.opacity(0.13), in: Circle())
+            .overlay(Circle().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.7))
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("清除全部市场筛选")
+        .accessibilityIdentifier("native-market-clear-filters")
+      }
+    }
+    .accessibilityIdentifier("native-market-facet-filters")
+  }
+
+  /// 单个多选筛选胶囊，菜单选项使用原生 Toggle。
+  private func facetMenu(
+    title: String,
+    values: [String],
+    selection: Binding<Set<String>>,
+    displayValue: @escaping (String) -> String = { $0 }
+  ) -> some View {
+    let selectedCount = selection.wrappedValue.count
+    return Menu {
+      Section(title) {
+        ForEach(values, id: \.self) { value in
+          facetToggle(value: value, selection: selection, displayValue: displayValue)
+        }
+      }
+      if selectedCount > 0 {
+        Button {
+          selection.wrappedValue.removeAll()
+        } label: {
+          Label("清除\(title)筛选", systemImage: "xmark.circle")
+        }
+      }
+    } label: {
+      HStack(spacing: 5) {
+        Text(selectedCount == 0 ? title : "\(title) \(selectedCount)")
+        Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+      }
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(selectedCount == 0 ? Color.primary : NativeTheme.brand)
+      .padding(.horizontal, 12)
+      .frame(minHeight: 34)
+      .background(
+        selectedCount == 0 ? Color.primary.opacity(0.055) : NativeTheme.brand.opacity(0.13),
+        in: Capsule())
+      .overlay(Capsule().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.7))
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("\(title)筛选，已选\(selectedCount)项")
+  }
+
+  /// 新系统保持菜单展开连续多选，iOS 16.0–16.3 保留默认菜单行为。
+  @ViewBuilder
+  private func facetToggle(
+    value: String, selection: Binding<Set<String>>, displayValue: @escaping (String) -> String
+  ) -> some View {
+    let toggle = Toggle(isOn: Binding(
+      get: { selection.wrappedValue.contains(value) },
+      set: { isSelected in
+        if isSelected { selection.wrappedValue.insert(value) }
+        else { selection.wrappedValue.remove(value) }
+      }
+    )) { Text(displayValue(value)) }
+    if #available(iOS 16.4, *) {
+      toggle.menuActionDismissBehavior(.disabled)
+    } else {
+      toggle
+    }
+  }
+
+  private var hasSelectedFacets: Bool {
+    !selectedAuthors.isEmpty || !selectedLabels.isEmpty || !selectedRepositories.isEmpty
+  }
+
+  private func clearAllFacets() {
+    selectedAuthors.removeAll()
+    selectedLabels.removeAll()
+    selectedRepositories.removeAll()
+  }
+
+  private func reconcileFacetSelections() {
+    let retained = facetOptions.retainingSelections(
+      authors: selectedAuthors, labels: selectedLabels, repositories: selectedRepositories)
+    selectedAuthors = retained.authors
+    selectedLabels = retained.labels
+    selectedRepositories = retained.repositories
+  }
+
+  private func resetFacetsForSessionIfNeeded() {
+    guard activeSessionScope != session.scope else { return }
+    activeSessionScope = session.scope
+    clearAllFacets()
   }
 
   private var filteredItems: [NativeMarketPluginRecord] {
     let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let matched = marketPlugins.filter { plugin in
+    let matchedFacetIndices = facetMatchedIndices
+    let matched = marketPlugins.enumerated().compactMap { index, plugin -> NativeMarketPluginRecord? in
+      guard matchedFacetIndices.contains(index) else { return nil }
       switch marketFilter {
       case .all: break
-      case .updatable: guard plugin.hasUpdate else { return false }
-      case .notInstalled: guard !plugin.installed else { return false }
+      case .updatable: guard plugin.hasUpdate else { return nil }
+      case .notInstalled: guard !plugin.installed else { return nil }
       }
-      guard !trimmed.isEmpty else { return true }
-      return plugin.displayName.lowercased().contains(trimmed)
+      guard !trimmed.isEmpty else { return plugin }
+      guard plugin.displayName.lowercased().contains(trimmed)
         || plugin.id.lowercased().contains(trimmed)
         || plugin.summary.lowercased().contains(trimmed)
         || plugin.author.lowercased().contains(trimmed)
         || plugin.labels.contains(where: { $0.lowercased().contains(trimmed) })
+      else { return nil }
+      return plugin
     }
     switch sortMode {
     case .defaultOrder: return matched
+    case .latestPublished:
+      return matched.sorted { NativePluginMarketPage.compareLatestPublished($0, $1) }
     case .nameAsc:
       return matched.sorted {
         $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
@@ -1057,11 +1453,24 @@ private struct NativePluginStorePage: View {
   }
 
   private func resolvedDownloads(for plugin: NativeMarketPluginRecord) -> Int {
-    max(plugin.installCount, installStats[plugin.id] ?? installStats[plugin.id.lowercased()] ?? 0)
+    let byID = installStats[plugin.id] ?? installStats[plugin.id.lowercased()] ?? 0
+    let bySource: Int
+    if let src = plugin.sourcePluginID, !src.isEmpty {
+      bySource = installStats[src] ?? installStats[src.lowercased()] ?? 0
+    } else {
+      bySource = 0
+    }
+    return max(plugin.installCount, max(byID, bySource))
   }
 
   private func resolvedRating(for plugin: NativeMarketPluginRecord) -> NativePluginRatingSummary? {
-    ratings[plugin.id] ?? ratings[plugin.id.lowercased()]
+    if let found = ratings[plugin.id] ?? ratings[plugin.id.lowercased()] {
+      return found
+    }
+    if let src = plugin.sourcePluginID, !src.isEmpty {
+      return ratings[src] ?? ratings[src.lowercased()]
+    }
+    return nil
   }
 
   private func load(forceMarket: Bool, forceRefresh: Bool) async {
@@ -1071,32 +1480,37 @@ private struct NativePluginStorePage: View {
         cacheKey, session: session)
     {
       marketPlugins = cached
-      marketHasMore = cached.count >= 60
+      reconcileFacetSelections()
+      marketHasMore = false
       isLoading = false
       loadFailed = false
+      if installStats.isEmpty || ratings.isEmpty {
+        Task { await loadStatsAndRatings(ids: cached.map(\.id)) }
+      }
       return
     }
     if marketPlugins.isEmpty { isLoading = true }
     loadFailed = false
     defer { isLoading = false }
     marketPage = 1
-    marketHasMore = true
-    var query = [
-      URLQueryItem(name: "state", value: "market"),
-      URLQueryItem(name: "page", value: "1"),
-      URLQueryItem(name: "count", value: "60"),
-    ]
+    marketHasMore = false
+    var query = [URLQueryItem(name: "state", value: "market")]
     if forceMarket { query.append(URLQueryItem(name: "force", value: "true")) }
     do {
       let endpoint = try APIEndpoint(
-        path: ["plugin"], query: query, maximumResponseBytes: 8 * 1024 * 1024, trailingSlash: true)
+        path: ["plugin"],
+        query: query,
+        maximumResponseBytes: 8 * 1024 * 1024,
+        timeout: forceMarket ? 90 : 30,
+        trailingSlash: true)
       let loaded = try await session.request(
         endpoint, as: [NativeMarketPluginRecord].self,
         requiring: PermissionRequirement(category: .admin)
       ).value
       let valid = loaded.filter { !$0.id.isEmpty }
       marketPlugins = valid
-      marketHasMore = valid.count >= 60
+      reconcileFacetSelections()
+      marketHasMore = false
       NativePageDataCache.shared.set(valid, for: cacheKey, session: session)
       Task { await loadStatsAndRatings(ids: valid.map(\.id)) }
     } catch {
@@ -1138,17 +1552,15 @@ private struct NativePluginStorePage: View {
     }
   }
 
-  private func loadStatsAndRatings(ids: [String]) async {
+  private func loadStatsAndRatings(ids _: [String]) async {
     async let statsTask: [String: Int]? = {
       guard let ep = try? APIEndpoint(path: ["plugin", "statistic"]) else { return nil }
       return try? await session.request(
         ep, as: [String: Int].self, requiring: PermissionRequirement(category: .admin)
       ).value
     }()
-    let idsParam = ids.prefix(80).joined(separator: ",")
     async let ratingsTask: [String: NativePluginRatingSummary]? = {
-      let query = idsParam.isEmpty ? [] : [URLQueryItem(name: "plugin_ids", value: idsParam)]
-      guard let ep = try? APIEndpoint(path: ["plugin", "rating"], query: query) else { return nil }
+      guard let ep = try? APIEndpoint(path: ["plugin", "rating"]) else { return nil }
       return try? await session.request(
         ep, as: [String: NativePluginRatingSummary].self,
         requiring: PermissionRequirement(category: .admin)
@@ -1174,7 +1586,7 @@ private struct NativePluginStorePage: View {
   }
 }
 
-/// 共用插件卡片渲染面（兼容浅/深色自适应主题，清晰展示分身标记、状态点、版本、简介、标签与底部作者/下载量/评分铭牌栏）。
+/// 共用插件卡片渲染面（对标 Web `PluginCard.vue` / `PluginAppCard.vue`：根据图标提取 OKLCH 归一化主色渲染顶部柔光渐变与浅色光晕，底部承接作者头像/下载量/评分铭牌栏）。
 @MainActor
 private struct NativePluginCardSurface: View {
   let session: NativeSession
@@ -1183,143 +1595,240 @@ private struct NativePluginCardSurface: View {
   let isMutating: Bool
   let downloads: Int
   let effectiveRating: Double
+  var onQuickUpdate: (() -> Void)? = nil
+  @Environment(\.colorScheme) private var colorScheme
+  @ObservedObject private var appearance = NativeAppearanceStore.shared
+  @State private var extractedAccent: PluginCardAccentRGB?
+
+  private var iconCacheKey: String {
+    NativePluginIconView.cacheKey(session: session, iconReference: plugin.pluginIcon)
+  }
+
+  private var effectiveAccentRGB: PluginCardAccentRGB? {
+    extractedAccent
+      ?? NativeEntityIconCache.shared.cachedAccent(for: iconCacheKey)
+      ?? PluginCardAccentColor.normalizeHex(plugin.pluginColor)
+  }
+
+  private var resolvedAccentColor: Color {
+    if let rgb = effectiveAccentRGB {
+      return Color(red: rgb.redFraction, green: rgb.greenFraction, blue: rgb.blueFraction)
+    }
+    return NativeTheme.brand
+  }
 
   var body: some View {
     let isInactive = isInstalledContext && !plugin.isRunning
-    let accent = Self.pluginAccentColor(from: plugin.pluginColor)
+    let isDark = colorScheme == .dark
+    let accent = resolvedAccentColor
+    let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
-    return CinematicPanel(padding: 0) {
-      VStack(alignment: .leading, spacing: 0) {
-        VStack(alignment: .leading, spacing: 8) {
-          HStack(alignment: .center, spacing: 6) {
-            if isInstalledContext {
-              Circle()
-                .fill(plugin.isRunning ? NativeTheme.success : Color.secondary.opacity(0.4))
-                .frame(width: 7, height: 7)
-            }
-            Text(plugin.displayName)
-              .font(.headline.weight(.semibold))
-              .foregroundStyle(isInactive ? Color.secondary : Color.primary)
-              .lineLimit(1)
-            if plugin.isInstance {
-              Text("分身")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(NativeTheme.info)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 1.5)
-                .background { Capsule().fill(NativeTheme.info.opacity(0.14)) }
-            }
-            if !plugin.version.isEmpty {
-              Text("v\(plugin.version)")
-                .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            if isMutating {
-              ProgressView().controlSize(.mini).tint(.primary)
-            } else {
-              statusBadge
-            }
+    let cardInner = VStack(alignment: .leading, spacing: 0) {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(alignment: .center, spacing: 6) {
+          if isInstalledContext {
+            Circle()
+              .fill(isInactive ? Color.secondary.opacity(0.42) : NativeTheme.success)
+              .frame(width: 7, height: 7)
           }
-
-          HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-              if !plugin.summary.isEmpty {
-                Text(plugin.summary)
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-                  .lineLimit(3)
-                  .fixedSize(horizontal: false, vertical: true)
-              }
-              if !isInstalledContext && !plugin.labels.isEmpty {
-                HStack(spacing: 5) {
-                  ForEach(plugin.labels.prefix(3), id: \.self) { label in
-                    Text(label)
-                      .font(.caption2.weight(.medium))
-                      .foregroundStyle(NativeTheme.brand)
-                      .padding(.horizontal, 6.5)
-                      .padding(.vertical, 2)
-                      .background {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                          .fill(NativeTheme.brand.opacity(0.12))
-                      }
-                      .lineLimit(1)
+          Text(plugin.displayName)
+            .font(.headline.weight(.semibold))
+            .foregroundStyle(isInactive ? Color.secondary : Color.primary)
+            .lineLimit(1)
+          if plugin.isInstance {
+            Text("分身")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(NativeTheme.info)
+              .padding(.horizontal, 5.5)
+              .padding(.vertical, 1.5)
+              .background { Capsule().fill(NativeTheme.info.opacity(0.14)) }
+          }
+          if !plugin.version.isEmpty {
+            Text("v\(plugin.version)")
+              .font(.caption2.monospacedDigit().weight(.medium))
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 6.5)
+              .padding(.vertical, 2)
+              .background {
+                Capsule()
+                  .fill(Color.primary.opacity(isDark ? 0.08 : 0.05))
+                  .overlay {
+                    Capsule().strokeBorder(
+                      Color.primary.opacity(isDark ? 0.14 : 0.10), lineWidth: 0.5)
                   }
+              }
+              .lineLimit(1)
+          }
+          Spacer(minLength: 4)
+          if isMutating {
+            ProgressView().controlSize(.mini).tint(.primary)
+          } else {
+            statusBadge
+          }
+        }
+
+        HStack(alignment: .center, spacing: 12) {
+          VStack(alignment: .leading, spacing: 6) {
+            if !plugin.summary.isEmpty {
+              Text(plugin.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            if !isInstalledContext && !plugin.labels.isEmpty {
+              HStack(spacing: 5) {
+                ForEach(plugin.labels.prefix(3), id: \.self) { label in
+                  Text(label)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(
+                      isDark ? Color.white.opacity(0.90) : Color.primary.opacity(0.82)
+                    )
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background {
+                      RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.06))
+                        .overlay {
+                          RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                              isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.10),
+                              lineWidth: 0.5)
+                        }
+                    }
+                    .lineLimit(1)
                 }
               }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            NativePluginIconView(
-              session: session,
-              iconReference: plugin.pluginIcon,
-              size: 46,
-              cornerRadius: 12,
-              inactive: isInactive)
           }
+          .frame(maxWidth: .infinity, alignment: .leading)
+
+          NativePluginIconView(
+            session: session,
+            iconReference: plugin.pluginIcon,
+            size: 46,
+            cornerRadius: 12,
+            inactive: isInactive,
+            onAccentResolved: { resolved in
+              if extractedAccent != resolved {
+                extractedAccent = resolved
+              }
+            })
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 13)
-        .padding(.bottom, 11)
-        .background(
-          LinearGradient(
-            colors: [accent.opacity(isInactive ? 0.04 : 0.13), .clear],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing)
-        )
+      }
+      .padding(.horizontal, 14)
+      .padding(.top, 13)
+      .padding(.bottom, 11)
+      .background {
+        NativePluginBannerBackground(accent: accent, isInactive: isInactive)
+      }
+      .animation(.easeInOut(duration: 0.22), value: effectiveAccentRGB)
 
-        Divider().overlay(NativeTheme.divider)
+      Divider().overlay(isDark ? Color.white.opacity(0.06) : NativeTheme.divider)
 
-        HStack(spacing: 8) {
-          HStack(spacing: 6) {
-            NativePluginAuthorAvatarView(
-              authorURL: plugin.authorURL,
-              authorName: plugin.author,
-              size: 20)
-            Text(plugin.author.isEmpty ? "MoviePilot" : plugin.author)
-              .font(.caption.weight(.medium))
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-          }
-          Spacer(minLength: 8)
-          if downloads > 0 {
-            HStack(spacing: 3) {
-              Image(systemName: "arrow.down.circle")
-                .font(.system(size: 11, weight: .medium))
-              Text(Self.formatInstallCount(downloads))
-                .font(.caption2.monospacedDigit().weight(.medium))
-            }
+      HStack(spacing: 8) {
+        HStack(spacing: 6) {
+          NativePluginAuthorAvatarView(
+            authorURL: plugin.authorURL,
+            authorName: plugin.author,
+            size: 20)
+          Text(Self.formatAuthorDisplay(plugin.author))
+            .font(.caption.weight(.medium))
             .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        Spacer(minLength: 8)
+        if downloads > 0 {
+          HStack(spacing: 3) {
+            Image(systemName: "arrow.down.circle")
+              .font(.system(size: 11, weight: .medium))
+            Text(Self.formatInstallCount(downloads))
+              .font(.caption2.monospacedDigit().weight(.medium))
           }
-          if effectiveRating > 0 {
-            HStack(spacing: 2.5) {
-              Image(systemName: "star.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(NativeTheme.warning)
-              Text(String(format: "%.1f", effectiveRating))
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(NativeTheme.warning)
-            }
+          .foregroundStyle(.secondary)
+        }
+        if effectiveRating > 0 {
+          HStack(spacing: 2.5) {
+            Image(systemName: "star.fill")
+              .font(.system(size: 10))
+              .foregroundStyle(NativeTheme.warning)
+            Text(String(format: "%.1f", effectiveRating))
+              .font(.caption2.monospacedDigit().weight(.semibold))
+              .foregroundStyle(.primary.opacity(0.88))
           }
         }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 38)
+      }
+      .padding(.horizontal, 14)
+      .frame(minHeight: 38)
+      .background(isDark ? Color.black.opacity(0.06) : Color.black.opacity(0.025))
+    }
+
+    return Group {
+      if isDark {
+        // 深色采用原生磨砂玻璃平面卡面（.ultraThinMaterial + 极细平边，零斜向高光、零投影立体感）
+        cardInner
+          .background {
+            ZStack {
+              cardShape.fill(.ultraThinMaterial)
+              cardShape.fill(Color.white.opacity(appearance.pureBlackDark ? 0.03 : 0.055))
+            }
+          }
+          .clipShape(cardShape)
+          .overlay {
+            cardShape.strokeBorder(
+              Color.white.opacity(0.14),
+              lineWidth: 0.75
+            )
+            .allowsHitTesting(false)
+          }
+          .overlay {
+            cardShape.strokeBorder(
+              accent.opacity(isInactive ? 0.12 : 0.22),
+              lineWidth: 0.75
+            )
+            .allowsHitTesting(false)
+          }
+      } else {
+        CinematicPanel(padding: 0, cornerRadius: 20, style: .subtle) {
+          cardInner
+        }
+        .overlay {
+          cardShape.strokeBorder(
+            accent.opacity(isInactive ? 0.08 : 0.18),
+            lineWidth: 0.75
+          )
+          .allowsHitTesting(false)
+        }
       }
     }
-    .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    .contentShape(cardShape)
   }
 
   @ViewBuilder
   private var statusBadge: some View {
-    if plugin.hasUpdate {
+    if isInstalledContext && plugin.hasUpdate, let onQuickUpdate {
+      Button {
+        onQuickUpdate()
+      } label: {
+        HStack(spacing: 3.5) {
+          Image(systemName: "arrow.triangle.2.circlepath")
+            .font(.system(size: 10, weight: .bold))
+          Text("更新")
+            .font(.caption2.weight(.bold))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background {
+          Capsule().fill(Color.orange)
+        }
+      }
+      .buttonStyle(.borderless)
+      .accessibilityIdentifier("native-installed-update-\(plugin.id)")
+    } else if plugin.hasUpdate {
       badgePill("有更新", tint: NativeTheme.warning)
     } else if !isInstalledContext && plugin.installed {
       badgePill("已安装", tint: NativeTheme.success)
-    } else if isInstalledContext {
-      badgePill(
-        plugin.isRunning ? "运行中" : "未启用",
-        tint: plugin.isRunning ? NativeTheme.success : NativeTheme.badgeMutedText)
     }
   }
 
@@ -1336,23 +1845,28 @@ private struct NativePluginCardSurface: View {
       }
   }
 
-  private static func pluginAccentColor(from hex: String?) -> Color {
-    guard let hex else { return NativeTheme.brand }
-    let cleaned = hex.trimmingCharacters(
-      in: CharacterSet(charactersIn: "# ").union(.whitespacesAndNewlines))
-    guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else {
-      return NativeTheme.brand
-    }
-    let r = Double((value >> 16) & 0xFF) / 255.0
-    let g = Double((value >> 8) & 0xFF) / 255.0
-    let b = Double(value & 0xFF) / 255.0
-    return Color(red: r, green: g, blue: b)
+  /// 对齐 Web `formatAuthorDisplay`：联合署名紧凑展示主作者与协作者数量，为下载量与评分留出空间。
+  static func formatAuthorDisplay(_ raw: String) -> String {
+    let parts = raw.split { $0 == "," || $0 == "，" }
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    guard let first = parts.first else { return "MoviePilot" }
+    return parts.count <= 1 ? first : "\(first) +\(parts.count - 1)"
   }
 
+  /// 对齐 Web `formatCardCount`：紧凑格式化下载次数（`<1k` 整数、`<100k` 保留一位小数去零、`<1M` 整数 k、`>=1M` M）。
   static func formatInstallCount(_ count: Int) -> String {
-    if count >= 10_000 { return String(format: "%.1fw", Double(count) / 10_000.0) }
-    if count >= 1_000 { return String(format: "%.1fk", Double(count) / 1_000.0) }
-    return "\(count)"
+    guard count > 0 else { return "0" }
+    if count < 1_000 { return "\(count)" }
+    if count < 99_950 {
+      let s = String(format: "%.1f", Double(count) / 1_000.0)
+      return (s.hasSuffix(".0") ? String(s.dropLast(2)) : s) + "k"
+    }
+    if count < 999_500 {
+      return "\(Int((Double(count) / 1_000.0).rounded()))k"
+    }
+    let s = String(format: "%.1f", Double(count) / 1_000_000.0)
+    return (s.hasSuffix(".0") ? String(s.dropLast(2)) : s) + "M"
   }
 }
 
@@ -1368,6 +1882,7 @@ private struct NativePluginMarketDetailSheet: View {
 
   @Environment(\.dismiss) private var dismiss
   @Environment(\.openURL) private var openURL
+  @ObservedObject var appearance = NativeAppearanceStore.shared
 
   @State private var sourceOptions: NativePluginSourceOptions?
   @State private var selectedSourceRepo: String = ""
@@ -1503,6 +2018,7 @@ private struct NativePluginMarketDetailSheet: View {
             }
           }
         }
+        let ctaColor: Color = plugin.hasUpdate ? Color.orange : appearance.accentColor
         Button {
           Task { await installOrUpdate(releaseVersion: nil) }
         } label: {
@@ -1522,14 +2038,16 @@ private struct NativePluginMarketDetailSheet: View {
                   ? (plugin.hasUpdate ? "更新插件" : "重新安装") : "安装插件"))
           }
           .font(.subheadline.weight(.semibold))
-          .foregroundStyle(.white)
+          .foregroundStyle(Color.white)
           .frame(maxWidth: .infinity)
-          .padding(.vertical, 11)
+          .padding(.vertical, 12)
           .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(NativeTheme.brand)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+              .fill(ctaColor.opacity(isInstalling ? 0.65 : 1.0))
+              .shadow(color: ctaColor.opacity(isInstalling ? 0 : 0.28), radius: 8, y: 3)
           }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .disabled(isInstalling)
       }
     }
@@ -1622,15 +2140,19 @@ private struct NativePluginMarketDetailSheet: View {
                 } label: {
                   Text(needsChange ? "切换到所选在线源" : "绑定并从所选在线源安装")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(NativeTheme.brand)
+                    .foregroundStyle(appearance.accentColor)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
                     .background {
                       RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(NativeTheme.brand.opacity(0.14))
+                        .fill(appearance.accentColor.opacity(0.16))
+                        .overlay {
+                          RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(appearance.accentColor.opacity(0.32), lineWidth: 0.7)
+                        }
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .disabled(isInstalling)
               }
             }
@@ -1769,7 +2291,7 @@ private struct NativePluginMarketDetailSheet: View {
       ).value
     else { return }
     liveRating = loaded
-    userStars = loaded.userRating ?? 0
+    userStars = Int((loaded.userRating ?? 0).rounded())
   }
 
   private func loadDocumentation() async {
@@ -2506,65 +3028,21 @@ private struct NativePluginCloneSheet: View {
   }
 }
 
-/// 插件专属实时日志查看弹窗（`GET /api/v1/system/logging?length=200&logfile=plugins/{id}.log`）。
+/// 插件日志弹窗直接复用实时日志工具，只注入插件文件名、标题和关闭入口。
 @MainActor
 private struct NativePluginLogSheet: View {
   let session: NativeSession
   let plugin: NativeMarketPluginRecord
 
   @Environment(\.dismiss) private var dismiss
-  @State private var lines: [String] = []
-  @State private var isLoading = true
-  @State private var errorMessage: String?
 
   var body: some View {
     NavigationStack {
-      ZStack {
-        CinematicBackground()
-        if isLoading && lines.isEmpty {
-          ScrollView {
-            NativeCardListSkeletonView(
-              count: 14,
-              style: .logLines,
-              spacing: 6,
-              showsIcon: false
-            )
-            .padding(.horizontal, CinematicStyle.margin)
-            .padding(.vertical, 12)
-          }
-          .scrollIndicators(.hidden)
-          .transition(.opacity)
-        } else if let errorMessage {
-          CinematicPanel {
-            VStack(spacing: 10) {
-              Text(errorMessage).font(.subheadline).foregroundStyle(.secondary)
-              Button("重试") { Task { await loadLogs() } }
-            }
-            .frame(maxWidth: .infinity)
-          }
-          .padding(.horizontal, CinematicStyle.margin)
-        } else if lines.isEmpty {
-          Text("暂无插件日志输出").font(.subheadline).foregroundStyle(.secondary)
-        } else {
-          ScrollView {
-            LazyVStack(alignment: .leading, spacing: 6) {
-              ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                Text(line)
-                  .font(.caption2.monospaced())
-                  .foregroundStyle(colorForLogLine(line))
-                  .textSelection(.enabled)
-                  .frame(maxWidth: .infinity, alignment: .leading)
-              }
-            }
-            .padding(.horizontal, CinematicStyle.margin)
-            .padding(.vertical, 12)
-          }
-          .refreshable { await loadLogs() }
-        }
-      }
-      .navigationTitle("\(plugin.displayName) 日志")
-      .navigationBarTitleDisplayMode(.inline)
-      .nativeTopNavigationBar()
+      NativeDiagnosticsToolsPage(
+        session: session, initialTool: .liveLog,
+        logfile: "plugins/\(plugin.id.lowercased()).log",
+        logTitle: "\(plugin.displayName) 日志"
+      )
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
           Button {
@@ -2574,52 +3052,13 @@ private struct NativePluginLogSheet: View {
           }
           .tint(.primary)
           .accessibilityLabel("关闭")
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-          Button {
-            Task { await loadLogs() }
-          } label: {
-            Image(systemName: "arrow.clockwise")
-          }
-          .tint(.primary)
-          .accessibilityLabel("刷新")
+          .accessibilityIdentifier("native-plugin-log-close")
         }
       }
-      .task { await loadLogs() }
     }
     .nativeGlassSheet()
   }
 
-  private func loadLogs() async {
-    isLoading = true
-    errorMessage = nil
-    defer { isLoading = false }
-    do {
-      let ep = try APIEndpoint(
-        path: ["system", "logging"],
-        query: [
-          URLQueryItem(name: "length", value: "200"),
-          URLQueryItem(name: "logfile", value: "plugins/\(plugin.id.lowercased()).log"),
-        ],
-        responseContract: .payload,
-        timeout: 20)
-      let data = try await session.requestResourcePayload(ep).value
-      let rawText = String(data: data, encoding: .utf8) ?? ""
-      lines = rawText.components(separatedBy: .newlines).filter {
-        !$0.trimmingCharacters(in: .whitespaces).isEmpty
-      }
-    } catch {
-      errorMessage = "读取插件日志失败：\(error.localizedDescription)"
-    }
-  }
-
-  private func colorForLogLine(_ line: String) -> Color {
-    let upper = line.uppercased()
-    if upper.contains("ERROR") || upper.contains("CRITICAL") { return NativeTheme.danger }
-    if upper.contains("WARNING") || upper.contains("WARN") { return NativeTheme.warning }
-    if upper.contains("DEBUG") { return .secondary }
-    return .primary
-  }
 }
 
 /// 插件运行能力只读诊断弹窗（`GET /api/v1/plugin/runtime/capabilities?plugin_id={id}`）。
@@ -3079,13 +3518,13 @@ private struct NativePluginEnvelope<T: Decodable & Sendable>: Decodable, Sendabl
 private struct NativePluginRatingSummary: Decodable, Sendable {
   let averageRating: Double
   let ratingCount: Int
-  let userRating: Int?
+  let userRating: Double?
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     averageRating = (try? c.decodeIfPresent(Double.self, forKey: .averageRating)) ?? 0
     ratingCount = (try? c.decodeIfPresent(Int.self, forKey: .ratingCount)) ?? 0
-    userRating = try? c.decodeIfPresent(Int.self, forKey: .userRating)
+    userRating = try? c.decodeIfPresent(Double.self, forKey: .userRating)
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -3095,7 +3534,7 @@ private struct NativePluginRatingSummary: Decodable, Sendable {
   }
 }
 
-private struct NativeMarketPluginRecord: Codable, Sendable, Identifiable {
+private struct NativeMarketPluginRecord: Codable, Sendable, Identifiable, Equatable {
   let id: String
   let sourcePluginID: String?
   let isInstance: Bool
@@ -3113,8 +3552,9 @@ private struct NativeMarketPluginRecord: Codable, Sendable, Identifiable {
   let hasPage: Bool
   let renderMode: String?
   let state: Bool?
-  let repoURL: String?
+  var repoURL: String?
   let installCount: Int
+  let addTime: Int
   let averageRating: Double
   let ratingCount: Int
   let history: [String: String]?
@@ -3160,7 +3600,16 @@ private struct NativeMarketPluginRecord: Codable, Sendable, Identifiable {
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     id = (try? container.decodeIfPresent(String.self, forKey: .id)) ?? ""
-    sourcePluginID = try? container.decodeIfPresent(String.self, forKey: .sourcePluginID)
+    let rawSource = (try? container.decodeIfPresent(String.self, forKey: .sourcePluginID))?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if let rawSource, !rawSource.isEmpty,
+      rawSource.caseInsensitiveCompare("none") != .orderedSame,
+      rawSource.caseInsensitiveCompare("null") != .orderedSame
+    {
+      sourcePluginID = rawSource
+    } else {
+      sourcePluginID = nil
+    }
     isInstance = (try? container.decodeIfPresent(Bool.self, forKey: .isInstance)) ?? false
     isDefaultTarget = (try? container.decodeIfPresent(Bool.self, forKey: .isDefaultTarget)) ?? false
     pluginName = try? container.decodeIfPresent(String.self, forKey: .pluginName)
@@ -3178,6 +3627,7 @@ private struct NativeMarketPluginRecord: Codable, Sendable, Identifiable {
     state = try? container.decodeIfPresent(Bool.self, forKey: .state)
     repoURL = try? container.decodeIfPresent(String.self, forKey: .repoURL)
     installCount = (try? container.decodeIfPresent(Int.self, forKey: .installCount)) ?? 0
+    addTime = (try? container.decodeIfPresent(Int.self, forKey: .addTime)) ?? 0
     averageRating = (try? container.decodeIfPresent(Double.self, forKey: .averageRating)) ?? 0
     ratingCount = (try? container.decodeIfPresent(Int.self, forKey: .ratingCount)) ?? 0
     history = try? container.decodeIfPresent([String: String].self, forKey: .history)
@@ -3203,6 +3653,7 @@ private struct NativeMarketPluginRecord: Codable, Sendable, Identifiable {
     case state
     case repoURL = "repo_url"
     case installCount = "install_count"
+    case addTime = "add_time"
     case averageRating = "average_rating"
     case ratingCount = "rating_count"
     case history

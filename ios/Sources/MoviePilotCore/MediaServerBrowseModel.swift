@@ -72,6 +72,17 @@ public enum MediaServerItemKind: Hashable, Sendable {
     }
   }
 
+  /// 媒体库首屏和续页显式限定内容类型，普通分库不混入合集卡片。
+  public static func libraryBrowseItemType(for rawLibraryType: String?) -> String {
+    switch (rawLibraryType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "movie", "movies", "电影": "Movie"
+    case "tv", "tvshows", "series", "show", "电视剧": "Series"
+    case "music", "audio", "musicalbum", "音乐": "MusicAlbum"
+    case "boxset", "boxsets", "collection", "collections", "合集", "系列": "BoxSet"
+    default: "Movie,Series,MusicAlbum"
+    }
+  }
+
   /// 该维度是否可直接发起播放（而非仅作为目录或合集容器）。
   public var isDirectlyPlayable: Bool {
     switch self {
@@ -453,6 +464,30 @@ public struct MediaServerPersonDTO: Decodable, Identifiable, Hashable, Sendable 
   public var stableID: String { id ?? "\(name):\(role ?? type ?? "")" }
 }
 
+/// 媒体服务器条目附带的单来源评分项（如 IMDb / TMDB / 豆瓣 / 烂番茄影评新鲜度）。
+public struct MediaServerRatingDTO: Decodable, Hashable, Sendable {
+  public let source: String
+  public let value: Double
+  public let scale: String
+
+  public init(source: String, value: Double, scale: String = "ten") {
+    self.source = source
+    self.value = value
+    self.scale = scale
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case source, value, scale
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    source = (try? container.decodeIfPresent(String.self, forKey: .source)) ?? "community"
+    value = (try? container.decodeIfPresent(Double.self, forKey: .value)) ?? 0
+    scale = (try? container.decodeIfPresent(String.self, forKey: .scale)) ?? "ten"
+  }
+}
+
 /// 媒体服务器浏览、季列表与分集列表共用的轻量卡片 DTO。
 public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Sendable {
   public let itemId: String
@@ -467,6 +502,7 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
   public let yearScalar: MediaServerFlexibleScalar?
   public let premiereDate: String?
   public let rating: Double?
+  public let criticRating: Double?
   public let durationMs: Int?
   public let poster: String?
   public let backdrop: String?
@@ -478,12 +514,19 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
   public let episodeNumber: Int?
   public let childCount: Int?
   public let played: Bool?
+  /// 当前查询用户在本剧或本季内已有且未看的集数，缺失时保持未知。
+  public let unplayedCount: Int?
   public let playedPercentage: Double?
   public let resumePositionMs: Int?
   public let useCookies: Bool?
 
   public var id: String { "\(server ?? "srv"):\(itemId)" }
   public var kind: MediaServerItemKind { MediaServerItemKind(rawItemType: itemType) }
+
+  /// 媒体库浏览与最新入库复用同一观看状态规则，正数计数优先于勾选。
+  public var watchState: MediaServerWatchState {
+    MediaServerWatchState(itemType: itemType, played: played, unplayedCount: unplayedCount)
+  }
 
   /// 年份展示文本（自动回退 premiereDate 前四位）。
   public var yearText: String? {
@@ -533,6 +576,7 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
 
   private enum CodingKeys: String, CodingKey {
     case server, title, subtitle, overview, rating, poster, backdrop, thumb, played
+    case criticRating = "critic_rating"
     case itemId = "item_id"
     case serverType = "server_type"
     case itemType = "item_type"
@@ -547,11 +591,13 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
     case seasonNumber = "season_number"
     case episodeNumber = "episode_number"
     case childCount = "child_count"
+    case unplayedCount = "unplayed_count"
     case playedPercentage = "played_percentage"
     case resumePositionMs = "resume_position_ms"
     case useCookies = "use_cookies"
   }
 
+  /// 构造当前条目的浏览快照，不从子条目总数或进度推断观看状态。
   public init(
     itemId: String,
     server: String? = nil,
@@ -565,6 +611,7 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
     year: String? = nil,
     premiereDate: String? = nil,
     rating: Double? = nil,
+    criticRating: Double? = nil,
     durationMs: Int? = nil,
     poster: String? = nil,
     backdrop: String? = nil,
@@ -576,6 +623,7 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
     episodeNumber: Int? = nil,
     childCount: Int? = nil,
     played: Bool? = nil,
+    unplayedCount: Int? = nil,
     playedPercentage: Double? = nil,
     resumePositionMs: Int? = nil,
     useCookies: Bool? = nil
@@ -592,6 +640,7 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
     self.yearScalar = year.map(MediaServerFlexibleScalar.init)
     self.premiereDate = premiereDate
     self.rating = rating
+    self.criticRating = criticRating
     self.durationMs = durationMs
     self.poster = poster
     self.backdrop = backdrop
@@ -603,11 +652,13 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
     self.episodeNumber = episodeNumber
     self.childCount = childCount
     self.played = played
+    self.unplayedCount = unplayedCount.flatMap { $0 >= 0 ? $0 : nil }
     self.playedPercentage = playedPercentage
     self.resumePositionMs = resumePositionMs
     self.useCookies = useCookies
   }
 
+  /// 解码当前条目的观看数据；旧后端未返回计数或给出非法值时保持未知。
   public init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     itemId = try container.decode(MediaServerFlexibleScalar.self, forKey: .itemId).value
@@ -622,6 +673,7 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
     yearScalar = try container.decodeIfPresent(MediaServerFlexibleScalar.self, forKey: .yearScalar)
     premiereDate = try container.decodeIfPresent(String.self, forKey: .premiereDate)
     rating = try container.decodeIfPresent(Double.self, forKey: .rating)
+    criticRating = try? container.decodeIfPresent(Double.self, forKey: .criticRating)
     durationMs = try container.decodeIfPresent(Int.self, forKey: .durationMs)
     poster = try container.decodeIfPresent(String.self, forKey: .poster)
     backdrop = try container.decodeIfPresent(String.self, forKey: .backdrop)
@@ -634,7 +686,9 @@ public struct MediaServerBrowseItemDTO: Decodable, Identifiable, Hashable, Senda
     seasonNumber = try container.decodeIfPresent(Int.self, forKey: .seasonNumber)
     episodeNumber = try container.decodeIfPresent(Int.self, forKey: .episodeNumber)
     childCount = try container.decodeIfPresent(Int.self, forKey: .childCount)
-    played = try container.decodeIfPresent(Bool.self, forKey: .played)
+    played = try? container.decodeIfPresent(Bool.self, forKey: .played)
+    let count = try? container.decodeIfPresent(Int.self, forKey: .unplayedCount)
+    unplayedCount = count.flatMap { $0 >= 0 ? $0 : nil }
     playedPercentage = try container.decodeIfPresent(Double.self, forKey: .playedPercentage)
     resumePositionMs = try container.decodeIfPresent(Int.self, forKey: .resumePositionMs)
     useCookies = try container.decodeIfPresent(Bool.self, forKey: .useCookies)
@@ -718,6 +772,8 @@ public struct MediaServerItemDetailDTO: Decodable, Identifiable, Hashable, Senda
   public let premiereDate: String?
   public let officialRating: String?
   public let rating: Double?
+  public let criticRating: Double?
+  public let ratings: [MediaServerRatingDTO]
   public let durationMs: Int?
   public let poster: String?
   public let backdrop: String?
@@ -794,7 +850,8 @@ public struct MediaServerItemDetailDTO: Decodable, Identifiable, Hashable, Senda
   }
 
   private enum CodingKeys: String, CodingKey {
-    case server, title, subtitle, overview, tagline, rating, poster, backdrop, thumb, logo
+    case server, title, subtitle, overview, tagline, rating, ratings, poster, backdrop, thumb, logo
+    case criticRating = "critic_rating"
     case logoPath = "logo_path"
     case logoLanguage = "logo_language"
     case genres, studios, people, played
@@ -848,6 +905,9 @@ public struct MediaServerItemDetailDTO: Decodable, Identifiable, Hashable, Senda
     premiereDate = try container.decodeIfPresent(String.self, forKey: .premiereDate)
     officialRating = try container.decodeIfPresent(String.self, forKey: .officialRating)
     rating = try container.decodeIfPresent(Double.self, forKey: .rating)
+    criticRating = try? container.decodeIfPresent(Double.self, forKey: .criticRating)
+    ratings =
+      (try? container.decodeIfPresent([MediaServerRatingDTO].self, forKey: .ratings)) ?? []
     durationMs = try container.decodeIfPresent(Int.self, forKey: .durationMs)
     poster = try container.decodeIfPresent(String.self, forKey: .poster)
     backdrop = try container.decodeIfPresent(String.self, forKey: .backdrop)
@@ -1027,6 +1087,201 @@ public struct MediaPlaybackTrackSelection: Hashable, Sendable {
   }
 }
 
+/// 媒体服务器详情页播前版本/音轨/字幕选择状态：
+/// 按条目 `itemID` 独立缓存媒体源列表与已选轨道，既支持电影/单集自带 `mediaSources`，
+/// 也支持剧集/分季容器页预加载分集多版本，确保绝不会将条目 A 的 `media_source_id` 串传给条目 B。
+public struct MediaServerPrePlaySelectionState: Equatable, Sendable {
+  public private(set) var ownItemID: String?
+  public private(set) var ownSources: [MediaServerSourceDTO] = []
+  public private(set) var previewedEpisodeID: String?
+  public private(set) var episodeSourcesByID: [String: [MediaServerSourceDTO]] = [:]
+  public private(set) var selectionsByItemID: [String: MediaPlaybackTrackSelection] = [:]
+  /// 记录用户在当前详情页明确确认过版本的条目 ID，避免多版本分集重复弹窗打扰。
+  public private(set) var userConfirmedVersionItemIDs: Set<String> = []
+
+  public init() {}
+
+  /// 当前播前选择器卡归属的条目 ID（条目自带媒体源时为条目自身，否则为当前预览分集）。
+  public var activeOwnerItemID: String? {
+    if !ownSources.isEmpty { return ownItemID }
+    return previewedEpisodeID
+  }
+
+  /// 当前播前选择器卡可展示的媒体源列表。
+  public var activeSources: [MediaServerSourceDTO] {
+    if !ownSources.isEmpty { return ownSources }
+    guard let previewedEpisodeID else { return [] }
+    return episodeSourcesByID[previewedEpisodeID] ?? []
+  }
+
+  /// 当前播前选择器卡选中的媒体源。
+  public var activeSource: MediaServerSourceDTO? {
+    guard let ownerID = activeOwnerItemID else { return nil }
+    return resolvedSource(for: ownerID)
+  }
+
+  /// 当前播前选择器卡对应的轨道选择快照。
+  public var activeTrackSelection: MediaPlaybackTrackSelection {
+    guard let ownerID = activeOwnerItemID,
+      let selection = selectionsByItemID[ownerID]
+    else {
+      return MediaPlaybackTrackSelection()
+    }
+    return selection
+  }
+
+  /// 返回指定条目已缓存的媒体源列表。
+  public func cachedSources(for itemID: String) -> [MediaServerSourceDTO]? {
+    if !ownSources.isEmpty, itemID == ownItemID {
+      return ownSources
+    }
+    return episodeSourcesByID[itemID]
+  }
+
+  /// 应用主详情页加载结果；若已有同条目有效版本选择则保留，否则按偏好初始化默认轨。
+  public mutating func applyDetail(
+    itemID: String,
+    mediaSources: [MediaServerSourceDTO],
+    preferChineseSub: Bool
+  ) {
+    ownItemID = itemID
+    ownSources = mediaSources
+    if !mediaSources.isEmpty {
+      reconcileSelection(
+        for: itemID, sources: mediaSources, preferChineseSub: preferChineseSub)
+    }
+  }
+
+  /// 切换当前活跃预览分集（例如切换季或定位新分集），不清除其他分集已缓存的版本选择。
+  public mutating func setPreviewedEpisodeID(_ episodeID: String?) {
+    previewedEpisodeID = episodeID
+  }
+
+  /// 写入指定分集的完整媒体源列表并按需激活为当前预览分集；保留仍然有效的已选版本，不无故回落首版。
+  public mutating func applyEpisodeSources(
+    _ sources: [MediaServerSourceDTO],
+    for episodeID: String,
+    activate: Bool = true,
+    preferChineseSub: Bool
+  ) {
+    episodeSourcesByID[episodeID] = sources
+    if activate {
+      previewedEpisodeID = episodeID
+    }
+    if !sources.isEmpty {
+      reconcileSelection(
+        for: episodeID, sources: sources, preferChineseSub: preferChineseSub)
+    } else {
+      selectionsByItemID.removeValue(forKey: episodeID)
+    }
+  }
+
+  /// 为指定条目（默认当前活跃条目）切换版本，并基于新媒体源重算音轨与字幕默认选择。
+  @discardableResult
+  public mutating func selectSource(
+    id sourceID: String,
+    for targetItemID: String? = nil,
+    preferChineseSub: Bool
+  ) -> MediaPlaybackTrackSelection? {
+    guard let ownerID = targetItemID ?? activeOwnerItemID,
+      let sources = cachedSources(for: ownerID),
+      let candidate = sources.first(where: { $0.id == sourceID })
+    else { return nil }
+    let updated = MediaPlaybackTrackSelection.defaultSelection(
+      for: candidate, preferChineseSub: preferChineseSub)
+    selectionsByItemID[ownerID] = updated
+    userConfirmedVersionItemIDs.insert(ownerID)
+    return updated
+  }
+
+  /// 为当前活跃条目切换音轨。
+  public mutating func selectAudio(_ stream: MediaServerStreamDTO) {
+    guard let ownerID = activeOwnerItemID,
+      let source = resolvedSource(for: ownerID)
+    else { return }
+    var current =
+      selectionsByItemID[ownerID]
+      ?? MediaPlaybackTrackSelection.defaultSelection(for: source)
+    current.mediaSourceID = source.id
+    selectionsByItemID[ownerID] = current.selectingAudio(stream, in: source)
+  }
+
+  /// 为当前活跃条目切换字幕（传入 nil 表示关闭字幕）。
+  public mutating func selectSubtitle(_ stream: MediaServerStreamDTO?) {
+    guard let ownerID = activeOwnerItemID,
+      let source = resolvedSource(for: ownerID)
+    else { return }
+    var current =
+      selectionsByItemID[ownerID]
+      ?? MediaPlaybackTrackSelection.defaultSelection(for: source)
+    current.mediaSourceID = source.id
+    selectionsByItemID[ownerID] = current.selectingSubtitle(stream, in: source)
+  }
+
+  /// 判断点击某分集起播前是否应弹出多版本选择器：仅当该集存在多个版本，且既不是当前播前卡已展示条目、用户也未曾为该集确认过版本时触发。
+  public func shouldPromptVersionPicker(
+    for episodeID: String,
+    wasAlreadyActivePreview: Bool
+  ) -> Bool {
+    guard let sources = cachedSources(for: episodeID), sources.count > 1 else {
+      return false
+    }
+    if wasAlreadyActivePreview || userConfirmedVersionItemIDs.contains(episodeID) {
+      return false
+    }
+    return true
+  }
+
+  /// 解析指定起播条目的有效播前轨道选择；若条目暂无已缓存媒体源则返回 nil，避免误传其他条目的 `media_source_id`。
+  public func resolvedTrackSelection(
+    for targetItemID: String,
+    preferChineseSub: Bool
+  ) -> MediaPlaybackTrackSelection? {
+    guard let sources = cachedSources(for: targetItemID), !sources.isEmpty else {
+      return nil
+    }
+    if let existing = selectionsByItemID[targetItemID],
+      let sid = existing.mediaSourceID,
+      sources.contains(where: { $0.id == sid })
+    {
+      return existing
+    }
+    return MediaPlaybackTrackSelection.defaultSelection(
+      for: sources.first, preferChineseSub: preferChineseSub)
+  }
+
+  private func resolvedSource(for itemID: String) -> MediaServerSourceDTO? {
+    guard let sources = cachedSources(for: itemID), !sources.isEmpty else {
+      return nil
+    }
+    if let selectedID = selectionsByItemID[itemID]?.mediaSourceID,
+      let matched = sources.first(where: { $0.id == selectedID })
+    {
+      return matched
+    }
+    return sources.first
+  }
+
+  private mutating func reconcileSelection(
+    for itemID: String,
+    sources: [MediaServerSourceDTO],
+    preferChineseSub: Bool
+  ) {
+    guard let first = sources.first else {
+      selectionsByItemID.removeValue(forKey: itemID)
+      return
+    }
+    if let existing = selectionsByItemID[itemID],
+      let selectedID = existing.mediaSourceID,
+      sources.contains(where: { $0.id == selectedID })
+    {
+      return
+    }
+    selectionsByItemID[itemID] = MediaPlaybackTrackSelection.defaultSelection(
+      for: first, preferChineseSub: preferChineseSub)
+  }
+}
+
 /// 媒体服务器模块内部统一导航目标（支持从发现、搜索、浏览与三层详情间任意下钻）。
 public enum MediaServerNavigationTarget: Hashable, Sendable {
   case library(
@@ -1045,4 +1300,63 @@ public enum MediaServerNavigationTarget: Hashable, Sendable {
     fallbackItemType: String?,
     fallbackPoster: String?
   )
+}
+
+/// 媒体服务器分集队列解析器：用于「继续观看」等单集直播入口补全同季分集列表与当前索引。
+public enum MediaServerEpisodeQueueResolver {
+  /// 单集对应的同季分集查询参数；非单集或缺少剧集 ID 时返回 nil。
+  public struct SeasonQuery: Equatable, Sendable {
+    public let seriesID: String
+    public let server: String?
+    public let seasonID: String?
+    public let seasonNumber: Int?
+  }
+
+  /// 从单集详情推导同季分集查询条件。
+  public static func seasonQuery(
+    for detail: MediaServerItemDetailDTO,
+    fallbackServer: String?
+  ) -> SeasonQuery? {
+    guard detail.kind == .episode,
+      let seriesID = detail.seriesId?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !seriesID.isEmpty
+    else {
+      return nil
+    }
+    let resolvedServer =
+      detail.server?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+      ?? fallbackServer?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
+    let resolvedSeasonID = detail.seasonId?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .nilIfBlank
+    return SeasonQuery(
+      seriesID: seriesID,
+      server: resolvedServer,
+      seasonID: resolvedSeasonID,
+      seasonNumber: detail.seasonNumber
+    )
+  }
+
+  /// 在同季分集列表中定位当前条目索引；列表不足两集或未命中当前条目时返回 nil。
+  public static func matchedIndex(
+    in episodes: [MediaServerBrowseItemDTO],
+    itemIDs: [String]
+  ) -> Int? {
+    guard episodes.count > 1 else { return nil }
+    let normalizedTargets = Set(
+      itemIDs
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    )
+    guard !normalizedTargets.isEmpty else { return nil }
+    return episodes.firstIndex { ep in
+      normalizedTargets.contains(ep.itemId.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+  }
+}
+
+extension String {
+  fileprivate var nilIfBlank: String? {
+    isEmpty ? nil : self
+  }
 }

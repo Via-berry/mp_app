@@ -1,12 +1,12 @@
 {
   "repository": "jxxghp/MoviePilot-App",
   "branch": "v2",
-  "commit": "a0057255bff2a8093a82f4bbc4b1300b8076f46f",
-  "short_commit": "a005725",
-  "version": "2.0.5",
-  "git_describe": "v2.0.5-1-ga005725",
+  "commit": "4a53bd3c70c2c0573e171a9d0328d97f28ce3c09",
+  "short_commit": "4a53bd3c",
+  "version": "2.1.2",
+  "git_describe": "v2.1.2-2-g4a53bd3c",
   "handoff_reference_version": "2.0.3",
-  "captured_at": "2026-11-26T14:26:51Z",
+  "captured_at": "2026-12-07T06:16:00Z",
   "origin_url": "https://github.com/jxxghp/MoviePilot-App.git",
   "upstream_url": "https://github.com/jxxghp/MoviePilot-App.git",
   "test_core_result": {

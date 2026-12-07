@@ -82,6 +82,7 @@ import com.moviepilot.designsystem.NativeAdaptivePill
 import com.moviepilot.designsystem.NativeCardListSkeleton
 import com.moviepilot.designsystem.NativeEntityLogo
 import com.moviepilot.designsystem.NativeGlassSheet
+import com.moviepilot.feature.subscribe.SubscribeEditorSheet
 import com.moviepilot.designsystem.NativeNetworkEntityLogo
 import com.moviepilot.designsystem.NativeSkeletonBlock
 import com.moviepilot.designsystem.PlaybackPreferencesStore
@@ -98,6 +99,7 @@ import com.moviepilot.rustbridge.ServiceConfigDto
 import com.moviepilot.rustbridge.SessionState
 import com.moviepilot.rustbridge.SiteItemDto
 import com.moviepilot.rustbridge.StorageConfigDto
+import com.moviepilot.rustbridge.StorageIdentity
 import com.moviepilot.rustbridge.SubscribeSearchSettingsDto
 import com.moviepilot.rustbridge.UserIdentity
 import org.json.JSONObject
@@ -122,6 +124,7 @@ fun UsersManagementScreen(
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val scope = rememberCoroutineScope()
     val snackbar = LocalSnackbarHostState.current
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
 
     var users by remember { mutableStateOf<List<UserIdentity>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
@@ -268,7 +271,9 @@ fun UsersManagementScreen(
                     HorizontalDivider(color = colors.divider)
                     Text("细粒度功能权限", color = colors.textSecondary, fontSize = 12.5.sp)
                     PermissionToggleRow("探索与推荐浏览", permDiscovery) { permDiscovery = it }
-                    PermissionToggleRow("站点资源搜索", permSearch) { permSearch = it }
+                    if (resourceSearchEnabled) {
+                        PermissionToggleRow("站点资源搜索", permSearch) { permSearch = it }
+                    }
                     PermissionToggleRow("影视订阅管理", permSubscribe) { permSubscribe = it }
                     PermissionToggleRow("下载与整理文件管理", permManage) { permManage = it }
                 }
@@ -443,10 +448,14 @@ fun SubscribeSearchSettingsScreen(
     val scope = rememberCoroutineScope()
 
     var settings by remember { mutableStateOf(SubscribeSearchSettingsDto()) }
+    var isSaving by remember { mutableStateOf(false) }
+    var rulePickerTarget by remember { mutableStateOf<String?>(null) }
     var allSites by remember { mutableStateOf<List<SiteItemDto>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     val siteIcons = remember { mutableStateMapOf<Int, String>() }
     var pickerTarget by remember { mutableStateOf<String?>(null) } // "rss" | "indexer"
+    var defaultRuleDraft by remember { mutableStateOf<com.moviepilot.rustbridge.SubscribeItemDto?>(null) }
+    var isSavingDefaultRule by remember { mutableStateOf(false) }
     var savedNotice by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
@@ -471,12 +480,15 @@ fun SubscribeSearchSettingsScreen(
             Surface(
                 onClick = {
                     scope.launch {
-                        repository.saveSettingValue("RssSites", settings.rssSiteIds.joinToString(",", "[", "]"))
-                        repository.saveSettingValue("IndexerSites", settings.indexerSiteIds.joinToString(",", "[", "]"))
-                        repository.saveSettingValue("SUBSCRIBE_MODE", "\"${settings.subscribeMode}\"")
-                        savedNotice = "已保存站点范围与订阅刷新配置"
+                        isSaving = true
+                        try {
+                            savedNotice = if (repository.saveSubscribeSearchSettings(settings)) "已保存订阅与搜索设置" else "部分设置保存失败，请重试"
+                        } finally {
+                            isSaving = false
+                        }
                     }
                 },
+                enabled = !isLoading && !isSaving && settings.ruleGroupsLoaded,
                 shape = CircleShape,
                 color = colors.accent,
                 contentColor = colors.primaryButtonFg,
@@ -536,11 +548,11 @@ fun SubscribeSearchSettingsScreen(
                             Text("优先级规则组", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
                             CinematicPanel(padding = 0.dp, showsShadow = false) {
                                 Column {
-                                    SimpleSettingRow("订阅优先级规则", "默认") {}
+                                    SimpleSettingRow("订阅优先级规则", if (settings.subscribeRuleGroups.isEmpty()) "默认" else "已选 ${settings.subscribeRuleGroups.size} 组") { rulePickerTarget = "subscribe" }
                                     HorizontalDivider(color = colors.divider, modifier = Modifier.padding(horizontal = 16.dp))
-                                    SimpleSettingRow("洗版优先级规则", "默认") {}
+                                    SimpleSettingRow("洗版优先级规则", if (settings.bestVersionRuleGroups.isEmpty()) "默认" else "已选 ${settings.bestVersionRuleGroups.size} 组") { rulePickerTarget = "best" }
                                     HorizontalDivider(color = colors.divider, modifier = Modifier.padding(horizontal = 16.dp))
-                                    SimpleSettingRow("搜索优先级规则", "${settings.filterRuleGroups.size.coerceAtLeast(1)} 组") {}
+                                    SimpleSettingRow("搜索优先级规则", if (settings.searchRuleGroups.isEmpty()) "默认" else "已选 ${settings.searchRuleGroups.size} 组") { rulePickerTarget = "search" }
                                 }
                             }
                         }
@@ -572,6 +584,82 @@ fun SubscribeSearchSettingsScreen(
                             }
                         }
                     }
+
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("默认订阅规则", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
+                            CinematicPanel(padding = 0.dp, showsShadow = false) {
+                                Column {
+                                    SimpleSettingRow("电影默认订阅规则", "画质与过滤预设") {
+                                        scope.launch { defaultRuleDraft = repository.fetchDefaultSubscribeConfig("电影") }
+                                    }
+                                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(horizontal = 16.dp))
+                                    SimpleSettingRow("电视剧默认订阅规则", "画质与洗版预设") {
+                                        scope.launch { defaultRuleDraft = repository.fetchDefaultSubscribeConfig("电视剧") }
+                                    }
+                                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(horizontal = 16.dp))
+                                    SimpleSettingRow("音乐默认订阅规则", "音质与码率预设") {
+                                        scope.launch { defaultRuleDraft = repository.fetchDefaultSubscribeConfig("音乐") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    defaultRuleDraft?.let { ruleDraft ->
+        SubscribeEditorSheet(
+            item = ruleDraft,
+            repository = repository,
+            isDefaultRule = true,
+            isSaving = isSavingDefaultRule,
+            onDismiss = { if (!isSavingDefaultRule) defaultRuleDraft = null },
+            onSave = { updated ->
+                scope.launch {
+                    isSavingDefaultRule = true
+                    try {
+                        val (ok, msg) = repository.saveDefaultSubscribeConfig(ruleDraft.type, updated)
+                        savedNotice = msg
+                        if (ok) defaultRuleDraft = null
+                    } finally {
+                        isSavingDefaultRule = false
+                    }
+                }
+            },
+        )
+    }
+
+    rulePickerTarget?.let { target ->
+        val selected = when (target) {
+            "subscribe" -> settings.subscribeRuleGroups
+            "best" -> settings.bestVersionRuleGroups
+            else -> settings.searchRuleGroups
+        }
+        NativeGlassSheet(onDismissRequest = { rulePickerTarget = null }) {
+            Column(modifier = Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(when (target) { "subscribe" -> "订阅优先级规则"; "best" -> "洗版优先级规则"; else -> "搜索优先级规则" }, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = colors.textPrimary)
+                if (!settings.ruleGroupsLoaded) {
+                    Text("规则组加载失败，请重试", color = colors.textSecondary)
+                    TextButton(onClick = { scope.launch { settings = repository.fetchSubscribeSearchSettings() } }) { Text("重新加载") }
+                } else {
+                    val options = (settings.filterRuleGroups.map { it.name } + selected).distinct()
+                    LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                        items(listOf("") + options, key = { it }) { group ->
+                            val checked = if (group.isEmpty()) selected.isEmpty() else group in selected
+                            SimpleSettingRow(if (group.isEmpty()) "默认" else group, if (checked) "已选" else "") {
+                                val next = if (group.isEmpty()) emptyList() else if (checked) selected - group else selected + group
+                                settings = when (target) {
+                                    "subscribe" -> settings.copy(subscribeRuleGroups = next)
+                                    "best" -> settings.copy(bestVersionRuleGroups = next)
+                                    else -> settings.copy(searchRuleGroups = next)
+                                }
+                            }
+                        }
+                    }
+                    TextButton(onClick = { rulePickerTarget = null }, modifier = Modifier.align(Alignment.End)) { Text("完成") }
                 }
             }
         }
@@ -1263,7 +1351,8 @@ fun MediaServersSettingsScreen(
     }
 }
 
-private fun formatStorageLabel(type: String): String = when (type.trim().lowercase()) {
+/** 优先展示自定义实例名称；未配置的旧类型继续显示提供方名称。 */
+private fun formatStorageLabel(type: String, storages: List<StorageConfigDto> = emptyList()): String = StorageIdentity.find(storages, type)?.name ?: when (type.trim().lowercase()) {
     "local" -> "本地存储"
     "smb" -> "SMB"
     "u115", "115" -> "115网盘"
@@ -1293,12 +1382,15 @@ fun DirectoriesStorageSettingsScreen(
     var isCreateMode by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<DirectoryConfigDto?>(null) }
 
+    /** 并行刷新目录与脱敏存储选项，保持服务端原始配置顺序。 */
     suspend fun reload() {
         coroutineScope {
             val dirsDef = async { repository.fetchDirectories() }
             val storagesDef = async { repository.fetchStorages() }
-            dirs = dirsDef.await()
-            storages = storagesDef.await()
+            val loadedDirs = dirsDef.await()
+            val loadedStorages = storagesDef.await()
+            storages = loadedStorages
+            dirs = loadedDirs
         }
         isLoading = false
     }
@@ -1312,13 +1404,17 @@ fun DirectoriesStorageSettingsScreen(
             ExpressiveHeaderActionButton(
                 icon = Icons.Rounded.Add,
                 contentDescription = "添加目录",
-                onClick = {
+                onClick = addDirectory@{
+                    if (isLoading || storages.isEmpty()) {
+                        scope.launch { snackbar?.showSnackbar("存储选项尚未加载，请稍后重试") }
+                        return@addDirectory
+                    }
                     isCreateMode = true
                     editingDir = DirectoryConfigDto(
                         name = "",
                         priority = dirs.size + 1,
-                        storage = storages.firstOrNull()?.type ?: "local",
-                        libraryStorage = storages.firstOrNull()?.type ?: "local",
+                        storage = storages.firstOrNull()?.reference ?: "local",
+                        libraryStorage = storages.firstOrNull()?.reference ?: "local",
                         transferType = "link",
                         monitorType = "downloader",
                     )
@@ -1365,7 +1461,7 @@ fun DirectoriesStorageSettingsScreen(
                         }
                         CinematicPanel(
                             padding = 16.dp,
-                            modifier = Modifier.clickable {
+                            modifier = Modifier.clickable(enabled = !isLoading && storages.isNotEmpty()) {
                                 isCreateMode = false
                                 editingDir = d
                             },
@@ -1381,9 +1477,9 @@ fun DirectoriesStorageSettingsScreen(
                                 }
                                 if (d.downloadPath.isNotBlank()) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        NativeEntityLogo(kind = "storage", value = d.storage, size = 22.dp, cornerRadius = 6.dp)
+                                        NativeEntityLogo(kind = "storage", value = StorageIdentity.find(storages, d.storage)?.type ?: d.storage, size = 22.dp, cornerRadius = 6.dp)
                                         Text(
-                                            text = "${formatStorageLabel(d.storage)} · ${d.downloadPath}",
+                                            text = "${formatStorageLabel(d.storage, storages)} · ${d.downloadPath}",
                                             color = colors.textPrimary,
                                             fontSize = 13.sp,
                                             fontFamily = FontFamily.Monospace,
@@ -1394,9 +1490,9 @@ fun DirectoriesStorageSettingsScreen(
                                 }
                                 if (d.libraryPath.isNotBlank()) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        NativeEntityLogo(kind = "storage", value = d.libraryStorage, size = 22.dp, cornerRadius = 6.dp)
+                                        NativeEntityLogo(kind = "storage", value = StorageIdentity.find(storages, d.libraryStorage)?.type ?: d.libraryStorage, size = 22.dp, cornerRadius = 6.dp)
                                         Text(
-                                            text = "${formatStorageLabel(d.libraryStorage)} · ${d.libraryPath}",
+                                            text = "${formatStorageLabel(d.libraryStorage, storages)} · ${d.libraryPath}",
                                             color = colors.textPrimary,
                                             fontSize = 13.sp,
                                             fontFamily = FontFamily.Monospace,
@@ -1474,9 +1570,9 @@ fun DirectoriesStorageSettingsScreen(
     editingDir?.let { current ->
         var name by remember(current, isCreateMode) { mutableStateOf(current.name) }
         var priorityText by remember(current, isCreateMode) { mutableStateOf(current.priority.toString()) }
-        var storage by remember(current, isCreateMode) { mutableStateOf(current.storage) }
+        var storage by remember(current, isCreateMode) { mutableStateOf(StorageIdentity.resolve(storages, current.storage)) }
         var downloadPath by remember(current, isCreateMode) { mutableStateOf(current.downloadPath) }
-        var libraryStorage by remember(current, isCreateMode) { mutableStateOf(current.libraryStorage) }
+        var libraryStorage by remember(current, isCreateMode) { mutableStateOf(StorageIdentity.resolve(storages, current.libraryStorage)) }
         var libraryPath by remember(current, isCreateMode) { mutableStateOf(current.libraryPath) }
         var transferType by remember(current, isCreateMode) { mutableStateOf(current.transferType) }
         var monitorType by remember(current, isCreateMode) { mutableStateOf(current.monitorType) }
@@ -1484,8 +1580,11 @@ fun DirectoriesStorageSettingsScreen(
         var scraping by remember(current, isCreateMode) { mutableStateOf(current.scraping) }
         var notify by remember(current, isCreateMode) { mutableStateOf(current.notify) }
         var saving by remember { mutableStateOf(false) }
-        val storageOpts = remember(storages) {
-            (listOf("local", "smb", "u115", "alipan", "rclone") + storages.map { it.type }).distinct()
+        val storageOpts = remember(storages, storage, libraryStorage) {
+            (storages.map { it.reference } + listOf("local", "smb", "u115", "alipan", "rclone").filter { type -> StorageIdentity.find(storages, type) == null } + listOf(storage, libraryStorage)).distinct()
+        }
+        LaunchedEffect(storage, libraryStorage) {
+            if (transferType in setOf("link", "softlink", "reflink") && !StorageIdentity.allowsLinks(storages, storage, libraryStorage)) transferType = "copy"
         }
         val fieldColors = OutlinedTextFieldDefaults.colors(
             focusedTextColor = colors.textPrimary,
@@ -1511,10 +1610,10 @@ fun DirectoriesStorageSettingsScreen(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     storageOpts.forEach { st ->
                         NativeAdaptivePill(
-                            title = formatStorageLabel(st),
-                            selected = storage.equals(st, ignoreCase = true),
+                            title = formatStorageLabel(st, storages),
+                            selected = storage == st,
                             leadingContent = {
-                                NativeEntityLogo(kind = "storage", value = st, size = 18.dp, cornerRadius = 5.dp)
+                                NativeEntityLogo(kind = "storage", value = StorageIdentity.find(storages, st)?.type ?: st, size = 18.dp, cornerRadius = 5.dp)
                             },
                             onClick = { storage = st },
                         )
@@ -1525,10 +1624,10 @@ fun DirectoriesStorageSettingsScreen(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     storageOpts.forEach { st ->
                         NativeAdaptivePill(
-                            title = formatStorageLabel(st),
-                            selected = libraryStorage.equals(st, ignoreCase = true),
+                            title = formatStorageLabel(st, storages),
+                            selected = libraryStorage == st,
                             leadingContent = {
-                                NativeEntityLogo(kind = "storage", value = st, size = 18.dp, cornerRadius = 5.dp)
+                                NativeEntityLogo(kind = "storage", value = StorageIdentity.find(storages, st)?.type ?: st, size = 18.dp, cornerRadius = 5.dp)
                             },
                             onClick = { libraryStorage = st },
                         )
@@ -1537,7 +1636,7 @@ fun DirectoriesStorageSettingsScreen(
                 OutlinedTextField(value = libraryPath, onValueChange = { libraryPath = it }, label = { Text("媒体库目录路径") }, singleLine = true, colors = fieldColors, modifier = Modifier.fillMaxWidth())
                 Text("整理方式", color = colors.textSecondary, fontSize = 12.5.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("link" to "硬链接", "softlink" to "软链接", "move" to "移动", "copy" to "复制").forEach { (k, lbl) ->
+                    listOf("link" to "硬链接", "softlink" to "软链接", "move" to "移动", "copy" to "复制").filter { (mode, _) -> mode !in setOf("link", "softlink", "reflink") || StorageIdentity.allowsLinks(storages, storage, libraryStorage) }.forEach { (k, lbl) ->
                         NativeAdaptivePill(lbl, selected = transferType == k, onClick = { transferType = k })
                     }
                 }
@@ -1585,7 +1684,7 @@ fun DirectoriesStorageSettingsScreen(
                                         downloadPath = downloadPath,
                                         libraryStorage = libraryStorage,
                                         libraryPath = libraryPath,
-                                        transferType = transferType,
+                                        transferType = if (transferType in setOf("link", "softlink", "reflink") && !StorageIdentity.allowsLinks(storages, storage, libraryStorage)) "copy" else transferType,
                                         monitorType = monitorType,
                                         renaming = renaming,
                                         scraping = scraping,
@@ -1761,6 +1860,7 @@ fun NotificationsSettingsScreen(
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val scope = rememberCoroutineScope()
     val snackbar = LocalSnackbarHostState.current
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
 
     var channels by remember { mutableStateOf<List<ServiceConfigDto>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
@@ -1853,9 +1953,10 @@ fun NotificationsSettingsScreen(
                                 NativeAdaptiveBadge(if (ch.enabled) "已启用" else "已停用", tint = if (ch.enabled) colors.success else colors.warning)
                                 Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(18.dp))
                             }
-                            if (ch.switchs.isNotEmpty()) {
+                            val visibleSwitchs = ch.switchs.filter { resourceSearchEnabled || it != "站点" }
+                            if (visibleSwitchs.isNotEmpty()) {
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    ch.switchs.forEach { sw -> NativeAdaptiveBadge(sw) }
+                                    visibleSwitchs.forEach { sw -> NativeAdaptiveBadge(sw) }
                                 }
                             }
                         }
@@ -1945,7 +2046,7 @@ fun NotificationsSettingsScreen(
                 }
                 Text("推送消息场景（多选）", color = colors.textSecondary, fontSize = 12.5.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    NOTIFICATION_SCENARIOS.forEach { sc ->
+                    NOTIFICATION_SCENARIOS.filter { resourceSearchEnabled || it != "站点" }.forEach { sc ->
                         val isSel = sc in switchs
                         NativeAdaptivePill(
                             title = sc,
@@ -2058,10 +2159,18 @@ fun ChannelAuthorizationScreen(
     var isLoadingRecords by remember { mutableStateOf(true) }
     var confirmRemoveRecord by remember { mutableStateOf<ChannelAuthRecordDto?>(null) }
 
+    /** 列表异常保留已有结果并提示用户，不让网络错误终止页面协程。 */
     suspend fun reloadRecords() {
         isLoadingRecords = true
-        records = repository.fetchChannelAuthorizations()
-        isLoadingRecords = false
+        try {
+            records = repository.fetchChannelAuthorizations()
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            snackbar?.showSnackbar(error.message ?: "加载渠道授权失败")
+        } finally {
+            isLoadingRecords = false
+        }
     }
 
     LaunchedEffect(Unit) { reloadRecords() }
@@ -2278,8 +2387,14 @@ fun ChannelAuthorizationScreen(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     NativeAdaptiveBadge(
-                                        text = if (isPending) "待审批" else "已授权",
-                                        tint = if (isPending) colors.warning else colors.success,
+                                        text = when (rec.status) {
+                                            "pending" -> "待审批"
+                                            "approved" -> "已授权"
+                                            "disabled" -> "已停用"
+                                            "rejected" -> "已拒绝"
+                                            else -> rec.status
+                                        },
+                                        tint = if (rec.status == "approved") colors.success else colors.warning,
                                     )
                                 }
                                 val sub = buildList {
@@ -2617,13 +2732,30 @@ fun PlaybackPreferencesScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text("默认调用外部播放器", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                                Text("点播影片时优先唤起系统外部播放器列表（仅传递无主凭据安全地址）", color = colors.textMuted, fontSize = 12.sp)
+                                Text("点播影片时优先使用外部播放器；鉴权由本机转发，外部观看进度不回传", color = colors.textMuted, fontSize = 12.sp)
                             }
                             Switch(
                                 checked = store.defaultExternalPlayer,
                                 onCheckedChange = { store.updateDefaultExternalPlayer(it) },
                                 colors = SwitchDefaults.colors(checkedTrackColor = colors.accent, checkedThumbColor = colors.primaryButtonFg),
                             )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text("已记住的外部播放器", color = colors.textPrimary, fontSize = 15.sp)
+                                Text(
+                                    store.preferredExternalPlayerLabel.ifBlank { "每次播放时选择" },
+                                    color = colors.textMuted, fontSize = 12.sp,
+                                )
+                            }
+                            TextButton(
+                                enabled = store.preferredExternalPlayer.isNotBlank(),
+                                onClick = { store.clearPreferredExternalPlayer() },
+                            ) { Text("清除选择") }
                         }
                         HorizontalDivider(color = colors.divider, modifier = Modifier.padding(horizontal = 16.dp))
                         Row(
@@ -3467,6 +3599,197 @@ private fun DanmakuAdminConfigSheet(
     }
 }
 
+/**
+ * 个人媒体服务器账号绑定页（面向所有已登录用户，包括非超级管理员与超级管理员）：
+ * 汇总当前实例已启用的媒体服务器列表，支持一次性凭据验证换取个人同步令牌与随时解绑。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MediaServerAccountBindingsScreen(
+    repository: MoviePilotRepository,
+    onBack: () -> Unit,
+) {
+    val colors = LocalMoviePilotColors.current
+    val margin = AdaptiveDeviceLayout.horizontalMargin()
+    val bottomOverlayInset = LocalBottomOverlayInset.current
+    val scope = rememberCoroutineScope()
+    val snackbar = LocalSnackbarHostState.current
+
+    var bindings by remember { mutableStateOf<List<MediaServerAccountBindingDto>>(emptyList()) }
+    var bindingsLoading by remember { mutableStateOf(true) }
+    var bindingsError by remember { mutableStateOf<String?>(null) }
+    var activeBindTarget by remember { mutableStateOf<MediaServerAccountBindingDto?>(null) }
+    var pendingUnbindTarget by remember { mutableStateOf<MediaServerAccountBindingDto?>(null) }
+    var isUnbinding by remember { mutableStateOf(false) }
+
+    suspend fun reloadBindings() {
+        bindingsLoading = true
+        bindingsError = null
+        repository.fetchMediaServerAccountBindings()
+            .onSuccess { bindings = it }
+            .onFailure { bindingsError = it.message ?: "加载媒体服务器同步状态失败" }
+        bindingsLoading = false
+    }
+
+    LaunchedEffect(repository) {
+        reloadBindings()
+    }
+
+    ExpressiveTintedScaffold(
+        title = "绑定媒体服务器账号",
+        subtitle = "Emby · Jellyfin · Plex 实时播放会话同步",
+        onBack = onBack,
+        actions = {
+            ExpressiveHeaderActionButton(
+                icon = Icons.Rounded.Refresh,
+                contentDescription = "刷新媒体服务器绑定状态",
+                onClick = {
+                    if (!bindingsLoading) {
+                        scope.launch { reloadBindings() }
+                    }
+                },
+            )
+        },
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = margin,
+                end = margin,
+                top = 14.dp,
+                bottom = bottomOverlayInset + 28.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "ms_account_bindings_panel") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CinematicPanel(padding = 0.dp) {
+                        when {
+                            bindingsLoading && bindings.isEmpty() -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accent,
+                                    )
+                                    Text(
+                                        "正在加载媒体服务器同步状态…",
+                                        color = colors.textMuted,
+                                        fontSize = 13.5.sp,
+                                    )
+                                }
+                            }
+                            bindingsError != null && bindings.isEmpty() -> {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        bindingsError.orEmpty(),
+                                        color = colors.danger,
+                                        fontSize = 13.5.sp,
+                                    )
+                                    TextButton(onClick = { scope.launch { reloadBindings() } }) {
+                                        Text("重试", color = colors.accent)
+                                    }
+                                }
+                            }
+                            bindings.isEmpty() -> {
+                                Text(
+                                    "暂无已启用的媒体服务器",
+                                    color = colors.textMuted,
+                                    fontSize = 13.5.sp,
+                                    modifier = Modifier.padding(16.dp),
+                                )
+                            }
+                            else -> {
+                                Column {
+                                    bindings.forEachIndexed { idx, item ->
+                                        if (idx > 0) {
+                                            HorizontalDivider(
+                                                color = colors.divider,
+                                                modifier = Modifier.padding(horizontal = 16.dp),
+                                            )
+                                        }
+                                        MediaServerBindingRow(
+                                            item = item,
+                                            isUnbinding = isUnbinding,
+                                            onBindClick = { activeBindTarget = item },
+                                            onUnbindClick = { pendingUnbindTarget = item },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        "绑定 Emby、Jellyfin 或 Plex 个人账号后，播放进度将实时显示在媒体服务器「正在播放」仪表盘中；密码仅用于一次性换取加密令牌，绝不保存在本地。",
+                        color = colors.textMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    val bindTarget = activeBindTarget
+    if (bindTarget != null) {
+        MediaServerAccountBindSheet(
+            repository = repository,
+            target = bindTarget,
+            onDismiss = { activeBindTarget = null },
+            onBound = { updated ->
+                bindings = bindings.map { if (it.server == updated.server) updated else it }
+                activeBindTarget = null
+                scope.launch {
+                    snackbar?.showSnackbar("已绑定 ${updated.server}，实时会话同步已启用")
+                }
+            },
+        )
+    }
+
+    val unbindTarget = pendingUnbindTarget
+    if (unbindTarget != null) {
+        AlertDialog(
+            onDismissRequest = { if (!isUnbinding) pendingUnbindTarget = null },
+            title = { Text("解除 ${unbindTarget.server} 绑定？") },
+            text = { Text("解绑后将清除已保存的个人同步令牌，恢复为服务器默认进度同步模式。") },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingUnbindTarget = null },
+                    enabled = !isUnbinding,
+                ) { Text("取消") }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !isUnbinding,
+                    onClick = {
+                        isUnbinding = true
+                        scope.launch {
+                            val res = repository.unbindMediaServerAccount(unbindTarget.server)
+                            isUnbinding = false
+                            pendingUnbindTarget = null
+                            res.onSuccess { msg ->
+                                reloadBindings()
+                                snackbar?.showSnackbar(msg)
+                            }.onFailure { err ->
+                                snackbar?.showSnackbar(err.message ?: "解绑失败")
+                            }
+                        }
+                    },
+                ) {
+                    Text("确认解绑", color = colors.danger)
+                }
+            },
+        )
+    }
+}
+
 @Composable
 private fun MediaServerBindingRow(
     item: MediaServerAccountBindingDto,
@@ -3579,8 +3902,10 @@ private fun MediaServerAccountBindSheet(
 
     val canSubmit = !submitting && if (isPlex && usePlexToken) {
         plexToken.trim().isNotEmpty()
-    } else {
+    } else if (isPlex) {
         username.trim().isNotEmpty() && password.isNotEmpty()
+    } else {
+        username.trim().isNotEmpty()
     }
 
     NativeGlassSheet(onDismissRequest = { if (!submitting) onDismiss() }) {
