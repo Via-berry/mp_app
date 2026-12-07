@@ -29,15 +29,27 @@
     "safeArea.update",
     "nav.back",
     "host.action",
+    "capsule.action",
     "bridge.response",
-    "device.event"
+    "device.event",
+    "agent.state",
+    "agent.event"
   ],
   "webToHostTypes": [
     "shell.ready",
     "plugin.mounted",
     "plugin.error",
     "plugin.close",
+    "plugin.minimize",
+    "plugin.capsule.update",
+    "plugin.restore",
     "plugin.action",
+    "agent.open",
+    "agent.close",
+    "agent.emit",
+    "agent.pet.anchor",
+    "agent.pet.interacting",
+    "agent.pet.say",
     "api.request",
     "api.abort",
     "ui.toast",
@@ -73,19 +85,30 @@
     "audio.seek",
     "audio.setRate",
     "audio.setVolume",
+    "audio.getSystemVolume",
+    "audio.setSystemVolume",
+    "audio.setSpectrum",
     "audio.status",
     "audio.setNowPlaying",
     "audio.clearNowPlaying",
-    "media.playNative"
+    "media.playNative",
+    "widget.update",
+    "widget.remove",
+    "widget.list"
   ],
   "deviceEventNames": [
     "audio.record.state",
     "audio.record.level",
     "audio.play.state",
     "audio.play.progress",
+    "audio.play.spectrum",
     "audio.play.ended",
     "audio.play.error",
-    "audio.remoteCommand"
+    "audio.remoteCommand",
+    "audio.systemVolume",
+    "capsule.action",
+    "capsule.state",
+    "widget.action"
   ],
   "visualTokens": {
     "requiredFields": [

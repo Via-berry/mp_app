@@ -38,6 +38,7 @@ struct NativeTransferHistoryPage: View {
   @State private var isDeleting = false
   @State private var showsQueueSheet = false
   @State private var feedback: NativeHistoryFeedback?
+  @Namespace private var detailZoomNamespace
 
   /// 初始化整理历史页，支持由 `moviepilot://history?search=...` 预填筛选关键词。
   init(session: NativeSession, initialSearch: String = "") {
@@ -157,7 +158,7 @@ struct NativeTransferHistoryPage: View {
         defaultMediaType: record.type,
         defaultMediaSource: record.mediaSource,
         defaultMediaID: record.mediaID
-      ) { message in
+      ) { message, _ in
         feedback = NativeHistoryFeedback(isError: false, message: message)
         Task { await reload(forceRefresh: true) }
       }
@@ -274,6 +275,7 @@ struct NativeTransferHistoryPage: View {
     let poster = NativeMediaDetailPage.resolveArtwork(
       record.image, source: record.mediaSource ?? "themoviedb")
     let expanded = expandedIDs.contains(record.id)
+    let zoomSourceID = record.detailIdentity != nil ? "transfer|\(record.id)" : nil
     return CinematicPanel(padding: 12) {
       VStack(alignment: .leading, spacing: 10) {
         HStack(alignment: .top, spacing: 11) {
@@ -284,11 +286,13 @@ struct NativeTransferHistoryPage: View {
               RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(NativeTheme.chipBorder, lineWidth: 0.5)
             }
+            .nativeMediaZoomSource(id: zoomSourceID, in: detailZoomNamespace, cornerRadius: 9)
           VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 6) {
               if let identity = record.detailIdentity {
                 NavigationLink {
                   NativeMediaDetailPage(session: session, identity: identity)
+                    .nativeMediaZoomDestination(sourceID: zoomSourceID, in: detailZoomNamespace)
                 } label: {
                   Text(record.displayTitle)
                     .font(.subheadline.weight(.semibold))
@@ -638,11 +642,16 @@ struct NativeTransferHistoryPage: View {
     }
   }
 
+  /// 精确实例显示账号名称，旧类型只登记配置首项且不改写历史。
   private func loadStorageNames() async {
     guard let endpoint = try? APIEndpoint(path: ["storage", "options"]),
       let loaded = try? await session.request(endpoint, as: [NativeStorageOption].self).value
     else { return }
-    storageNames = Dictionary(uniqueKeysWithValues: loaded.map { ($0.value, $0.title) })
+    guard !Task.isCancelled else { return }
+    var names: [String: String] = [:]
+    for option in loaded { names[option.value] = option.title }
+    for option in loaded where names[option.type] == nil { names[option.type] = option.title }
+    storageNames = names
   }
 
   /// 从第一页重新拉取整理历史；命中页面缓存时静默复用，下拉刷新强制重拉。

@@ -6,8 +6,8 @@ plugins {
 
 android {
     namespace = "com.moviepilot.media"
-    compileSdk = 35
-    buildToolsVersion = "35.0.0"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
     defaultConfig { minSdk = 29 }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -29,4 +29,6 @@ dependencies {
     api(libs.media3.session)
     implementation(libs.media3.ffmpeg.decoder)
     implementation(libs.mpv.libmpv)
+    testImplementation(libs.junit)
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

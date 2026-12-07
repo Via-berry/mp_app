@@ -53,6 +53,7 @@ struct NativeDiscoverFeature: Identifiable, Hashable {
   let subtitle: String
   let synopsis: String
   let rating: String?
+  let ratings: [NativeMediaRatingBadge]
   let backdropReference: String?
   let logoReference: String?
   let logoLanguage: String?
@@ -61,7 +62,8 @@ struct NativeDiscoverFeature: Identifiable, Hashable {
   /// 图片引用不在此处请求或解释成任意 URL，图像边界交由认证宿主处理。
   init(
     id: String, title: String, subtitle: String, synopsis: String,
-    rating: String? = nil, backdropReference: String? = nil, logoReference: String? = nil,
+    rating: String? = nil, ratings: [NativeMediaRatingBadge] = [],
+    backdropReference: String? = nil, logoReference: String? = nil,
     logoLanguage: String? = nil, originalLanguage: String? = nil
   ) {
     self.id = id
@@ -69,6 +71,7 @@ struct NativeDiscoverFeature: Identifiable, Hashable {
     self.subtitle = subtitle
     self.synopsis = synopsis
     self.rating = rating
+    self.ratings = ratings
     self.backdropReference = backdropReference
     self.logoReference = logoReference
     self.logoLanguage = logoLanguage
@@ -108,19 +111,24 @@ struct NativeDiscoverMedia: Identifiable, Hashable {
   let detail: String?
   let posterReference: String?
   let backdropReference: String?
+  /// 图片是否需要由后端携带媒体服务器 Cookie 拉取。
+  let useCookies: Bool
   let identity: NativeMediaIdentity?
   let mediaServerItemID: String?
   let mediaServerName: String?
   let mediaServerItemType: String?
+  let watchState: MediaServerWatchState?
 
   /// 后端尚无海报时 posterReference 可为空，卡片显示克制的原生缺图态。
   init(
     id: String, title: String, year: String? = nil, detail: String? = nil,
     posterReference: String? = nil, backdropReference: String? = nil,
+    useCookies: Bool = false,
     identity: NativeMediaIdentity? = nil,
     mediaServerItemID: String? = nil,
     mediaServerName: String? = nil,
-    mediaServerItemType: String? = nil
+    mediaServerItemType: String? = nil,
+    watchState: MediaServerWatchState? = nil
   ) {
     self.id = id
     self.title = title
@@ -128,10 +136,12 @@ struct NativeDiscoverMedia: Identifiable, Hashable {
     self.detail = detail
     self.posterReference = posterReference
     self.backdropReference = backdropReference
+    self.useCookies = useCookies
     self.identity = identity
     self.mediaServerItemID = mediaServerItemID
     self.mediaServerName = mediaServerName
     self.mediaServerItemType = mediaServerItemType
+    self.watchState = watchState
   }
 }
 
@@ -143,6 +153,7 @@ struct NativeDiscoverProgress: Identifiable {
   let itemID: String?
   let server: String?
 
+  /// 保留媒体图片鉴权语义与后端返回的观看进度。
   init(
     media: NativeDiscoverMedia, progress: Double, progressLabel: String,
     itemID: String? = nil, server: String? = nil
@@ -168,6 +179,8 @@ struct NativeDiscoverProvider: Identifiable {
   let name: String
   let itemCount: Int?
   let artworkReference: String?
+  /// 主封面和封面组均沿用媒体库返回的 Cookie 代理标记。
+  let useCookies: Bool
   let server: String?
   let serverType: String?
   let serverID: String?
@@ -178,6 +191,7 @@ struct NativeDiscoverProvider: Identifiable {
   /// 负数量代表无有效计数时按缺失处理，不显示伪造的零片目。
   init(
     id: String, name: String, itemCount: Int? = nil, artworkReference: String? = nil,
+    useCookies: Bool = false,
     server: String? = nil, serverType: String? = nil, serverID: String? = nil,
     itemID: String? = nil, libraryType: String? = nil, link: String? = nil
   ) {
@@ -185,6 +199,7 @@ struct NativeDiscoverProvider: Identifiable {
     self.name = name
     self.itemCount = itemCount.flatMap { $0 >= 0 ? $0 : nil }
     self.artworkReference = artworkReference
+    self.useCookies = useCookies
     self.server = server
     self.serverType = serverType
     self.serverID = serverID
@@ -298,14 +313,16 @@ final class NativeDiscoverHeroPager: ObservableObject {
   }
 }
 
-/// 主视觉背景条带：按轮播连续翻页位置横向平移相邻背景图，与前景标题同步滑动。
+/// 主视觉背景条带：按轮播连续翻页位置横向平移相邻背景图，上滑时同步跟随放大，并作为点击头图进详情的原生缩放源。
 private struct NativeDiscoverHeroBackdropStrip: View {
   @ObservedObject var pager: NativeDiscoverHeroPager
   let items: [NativeDiscoverFeature]
   let fallbackIndex: Int
   let width: CGFloat
   let height: CGFloat
-  let artwork: (String?, NativeDiscoverArtworkRole) -> AnyView
+  let scale: CGFloat
+  let zoomNamespace: Namespace.ID?
+  let artwork: (String?, NativeDiscoverArtworkRole, Bool) -> AnyView
 
   /// 只渲染当前页及左右相邻页：既保证滑动中两张图无缝衔接，也让下一张背景提前就绪；首尾回弹时背景保持不动。
   var body: some View {
@@ -315,9 +332,12 @@ private struct NativeDiscoverHeroBackdropStrip: View {
     ZStack {
       ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
         if abs(index - center) <= 1 {
-          artwork(item.backdropReference, .backdrop)
+          artwork(item.backdropReference, .backdrop, false)
             .frame(width: width, height: height)
+            .scaleEffect(scale, anchor: UnitPoint(x: 0.5, y: 0.38))
             .clipped()
+            .nativeMediaZoomSource(
+              id: "discover-hero|\(index)|\(item.id)", in: zoomNamespace, cornerRadius: 0)
             .offset(x: (CGFloat(index) - position) * width)
         }
       }
@@ -365,19 +385,20 @@ struct NativeDiscoverPage: View {
   let session: NativeSession
   let content: NativeDiscoverContent
   let isPreview: Bool
-  let artwork: (String?, NativeDiscoverArtworkRole) -> AnyView
+  let artwork: (String?, NativeDiscoverArtworkRole, Bool) -> AnyView
   let onOpenSearch: (() -> Void)?
   let onSearchMedia: ((NativeDiscoverMedia) -> Void)?
   let onSubscribeMedia: ((NativeDiscoverMedia) -> Void)?
-  let onOpenMedia: (String) -> Void
+  let onOpenMedia: (String, String?) -> Void
   let onOpenRail: ((String) -> Void)?
   let onOpenProvider: ((String) -> Void)?
   let onOpenCategory: ((String) -> Void)?
   let onPlayContinueWatching: ((NativeDiscoverProgress) -> Void)?
-  let onOpenContinueWatchingDetail: ((NativeDiscoverProgress) -> Void)?
+  let onOpenContinueWatchingDetail: ((NativeDiscoverProgress, String?) -> Void)?
   let onManageModules: (() -> Void)?
   let onLoadMoreRail: ((String) -> Void)?
   let loadingRailIDs: Set<String>
+  let zoomNamespace: Namespace.ID?
   let onRefresh: (() async -> Void)?
   let onRetry: () -> Void
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -395,21 +416,23 @@ struct NativeDiscoverPage: View {
     session: NativeSession,
     content: NativeDiscoverContent,
     isPreview: Bool = false,
-    artwork: @escaping (String?, NativeDiscoverArtworkRole) -> AnyView = {
-      reference, role in AnyView(NativeDiscoverArtworkPlaceholder(reference: reference, role: role))
+    artwork: @escaping (String?, NativeDiscoverArtworkRole, Bool) -> AnyView = {
+      reference, role, _ in
+      AnyView(NativeDiscoverArtworkPlaceholder(reference: reference, role: role))
     },
     onOpenSearch: (() -> Void)? = nil,
     onSearchMedia: ((NativeDiscoverMedia) -> Void)? = nil,
     onSubscribeMedia: ((NativeDiscoverMedia) -> Void)? = nil,
-    onOpenMedia: @escaping (String) -> Void = { _ in },
+    onOpenMedia: @escaping (String, String?) -> Void = { _, _ in },
     onOpenRail: ((String) -> Void)? = nil,
     onOpenProvider: ((String) -> Void)? = nil,
     onOpenCategory: ((String) -> Void)? = nil,
     onPlayContinueWatching: ((NativeDiscoverProgress) -> Void)? = nil,
-    onOpenContinueWatchingDetail: ((NativeDiscoverProgress) -> Void)? = nil,
+    onOpenContinueWatchingDetail: ((NativeDiscoverProgress, String?) -> Void)? = nil,
     onManageModules: (() -> Void)? = nil,
     onLoadMoreRail: ((String) -> Void)? = nil,
     loadingRailIDs: Set<String> = [],
+    zoomNamespace: Namespace.ID? = nil,
     onRefresh: (() async -> Void)? = nil,
     onRetry: @escaping () -> Void = {}
   ) {
@@ -429,6 +452,7 @@ struct NativeDiscoverPage: View {
     self.onManageModules = onManageModules
     self.onLoadMoreRail = onLoadMoreRail
     self.loadingRailIDs = loadingRailIDs
+    self.zoomNamespace = zoomNamespace
     self.onRefresh = onRefresh
     self.onRetry = onRetry
   }
@@ -514,7 +538,9 @@ struct NativeDiscoverPage: View {
                   height: heroHeight, originX: carouselOriginX,
                   isCompactLandscape: isCompactLandscape)
               }
-              LazyVStack(alignment: .leading, spacing: 26) {
+              // 发现页纵向仅包含有限个模块（横向滚动栏已各自使用 LazyHStack），
+              // 直接使用 VStack 避免 iPad 宽屏下嵌套于 VStack+ScrollView 内的 LazyVStack 触发无限布局循环。
+              VStack(alignment: .leading, spacing: 26) {
                 if isPreview, content.featuredItems.isEmpty {
                   previewMarker.padding(.horizontal, horizontalMargin)
                 }
@@ -578,12 +604,13 @@ struct NativeDiscoverPage: View {
     .accessibilityIdentifier("native-discover-page")
   }
 
-  /// 按用户持久化的模块顺序渲染发现区块，先过滤出非空项避免 LazyVStack 产生空占位节点。
+  /// 按用户持久化的模块顺序渲染发现区块，先过滤出非空项避免产生空占位节点。
   @ViewBuilder
   private func orderedSections(
     populatedRails: [NativeDiscoverRail], hasLibrary: Bool
   ) -> some View {
-    let railsByID = Dictionary(uniqueKeysWithValues: populatedRails.map { ($0.id, $0) })
+    let railsByID = Dictionary(
+      populatedRails.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     let activeModules = content.moduleOrder.filter { module in
       switch module {
       case .continueWatching: !content.continueWatching.isEmpty
@@ -596,6 +623,7 @@ struct NativeDiscoverPage: View {
       case .latest: railsByID["latest"] != nil
       case .mediaLibrary: hasLibrary && !content.providers.isEmpty
       case .categories: !content.categories.isEmpty
+      default: railsByID[module.rawValue] != nil
       }
     }
     ForEach(activeModules, id: \.self) { module in
@@ -620,11 +648,16 @@ struct NativeDiscoverPage: View {
         mediaLibrarySection
       case .categories:
         categoriesSection
+      default:
+        if let rail = railsByID[module.rawValue] { posterRail(rail) }
       }
     }
-    let knownRailIDs: Set<String> = [
-      "movies", "television", "trending", "doubanMusic", "doubanShowing", "doubanTop250", "latest",
-    ]
+    let knownRailIDs: Set<String> = Set(
+      [
+        "movies", "television", "trending", "doubanMusic", "doubanShowing", "doubanTop250",
+        "latest",
+      ] + activeModules.map(\.rawValue)
+    )
     let extraRails = populatedRails.filter { !knownRailIDs.contains($0.id) }
     if !extraRails.isEmpty {
       ForEach(extraRails) { rail in
@@ -652,9 +685,9 @@ struct NativeDiscoverPage: View {
   private func ambientSurface(progress: CGFloat) -> some View {
     ZStack {
       CinematicBackground()
-      if colorScheme == .dark {
-        Color(red: 10 / 255, green: 10 / 255, blue: 22 / 255)
-          .opacity(max(0, 1 - Double(progress) * 1.15) * 0.55)
+      if colorScheme == .dark && !appearance.pureBlackDark {
+        Color(red: 10 / 255, green: 11 / 255, blue: 18 / 255)
+          .opacity(max(0, 1 - Double(progress) * 1.15) * 0.45)
       }
     }
   }
@@ -664,7 +697,7 @@ struct NativeDiscoverPage: View {
     min(max(-scrollOffset / max(height * 0.62, 1), 0), 1)
   }
 
-  /// 主视觉固定于滚动层后方，上滚时轻视差 + 渐进柔焦 + 多段软边溶解，下拉时自然延展；横滑轮播时背景图随页同步平移。
+  /// 主视觉固定于滚动层后方，上滚时轻视差 + 轻微放大 + 渐进柔焦 + 多段软边溶解，下拉时自然延展；横滑轮播时背景图随页同步平移。
   private func featureBackground(
     width: CGFloat, height: CGFloat,
     progress: CGFloat, eased: CGFloat
@@ -673,32 +706,36 @@ struct NativeDiscoverPage: View {
     let pullDown = max(scrollOffset, 0)
     let backdropHeight = height * 1.08 + pullDown
     let parallax = reduceMotion ? 0 : -min(scrollUp, height) * 0.07
+    let heroScale = MediaDetailHeroMotion.scrollUpScale(
+      scrollOffset: scrollOffset, heroHeight: height, reduceMotion: reduceMotion)
     let blurRadius: CGFloat = (reduceMotion || reduceTransparency) ? 0 : eased * 18
     let visibility = max(0, 1 - Double(eased) * 0.94)
     let isLight = colorScheme == .light
     let fadeBase =
       isLight
       ? NativeTheme.topVeilColor(for: .light, appearance: appearance)
-      : Color(red: 10 / 255, green: 10 / 255, blue: 22 / 255)
+      : (appearance.pureBlackDark
+        ? Color.black : NativeTheme.topVeilColor(for: .dark, appearance: appearance))
     return ZStack(alignment: .bottom) {
       NativeDiscoverHeroBackdropStrip(
         pager: heroPager, items: content.featuredItems, fallbackIndex: selectedFeatureIndex,
-        width: width, height: backdropHeight, artwork: artwork
+        width: width, height: backdropHeight, scale: heroScale,
+        zoomNamespace: zoomNamespace, artwork: artwork
       )
       .blur(radius: blurRadius, opaque: false)
-      // 仅底部多段平滑融底：默认首屏顶部保持 100% 无遮挡，仅在向上滚动后呈现顶部渐变模糊。
+      // 仅底部多段平滑融底：默认首屏顶部保持 100% 无遮挡，中下段适度提前承托确保片名与海报画面层次清晰。
       LinearGradient(
         stops: isLight
           ? [
             .init(color: .clear, location: 0.34),
-            .init(color: fadeBase.opacity(0.56), location: 0.62),
-            .init(color: fadeBase.opacity(0.92), location: 0.82),
+            .init(color: fadeBase.opacity(0.58), location: 0.60),
+            .init(color: fadeBase.opacity(0.92), location: 0.80),
             .init(color: fadeBase, location: 1),
           ]
           : [
-            .init(color: .clear, location: 0.36),
-            .init(color: fadeBase.opacity(0.45), location: 0.64),
-            .init(color: fadeBase.opacity(0.86), location: 0.86),
+            .init(color: .clear, location: 0.34),
+            .init(color: fadeBase.opacity(0.54), location: 0.60),
+            .init(color: fadeBase.opacity(0.90), location: 0.82),
             .init(color: fadeBase, location: 1),
           ], startPoint: .top, endPoint: .bottom
       )
@@ -792,7 +829,7 @@ struct NativeDiscoverPage: View {
         TabView(selection: $selectedFeatureIndex) {
           ForEach(Array(content.featuredItems.enumerated()), id: \.element.id) { index, item in
             featureForeground(
-              item, height: pageHeight, isCompactLandscape: isCompactLandscape
+              item, index: index, height: pageHeight, isCompactLandscape: isCompactLandscape
             )
             .background {
               // 每页上报相对轮播容器的横向偏移，驱动固定背景层随横滑同步平移。
@@ -811,7 +848,7 @@ struct NativeDiscoverPage: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: selectedFeatureIndex)
         carouselIndicators
       } else if let item = content.featuredItems.first {
-        featureForeground(item, height: height, isCompactLandscape: isCompactLandscape)
+        featureForeground(item, index: 0, height: height, isCompactLandscape: isCompactLandscape)
       }
     }
     .frame(maxWidth: .infinity)
@@ -838,10 +875,11 @@ struct NativeDiscoverPage: View {
 
   /// 标题、评分与简介浮于独立背景上方，随列表正常上移，深浅色自适应高对比前景。
   private func featureForeground(
-    _ item: NativeDiscoverFeature, height: CGFloat, isCompactLandscape: Bool = false
+    _ item: NativeDiscoverFeature, index: Int, height: CGFloat, isCompactLandscape: Bool = false
   ) -> some View {
-    Button {
-      onOpenMedia(item.id)
+    let zoomSourceID = "discover-hero|\(index)|\(item.id)"
+    return Button {
+      onOpenMedia(item.id, zoomSourceID)
     } label: {
       VStack(spacing: 0) {
         Spacer(minLength: isCompactLandscape ? 36 : 0)
@@ -913,32 +951,33 @@ struct NativeDiscoverPage: View {
     .padding(.bottom, isCompactLandscape ? 6 : 10)
   }
 
-  /// 紧凑评分微标排布：深/浅色均保持高对比可读性。
+  /// 紧凑多元评分微标排布：深/浅色均保持高对比可读性。
   @ViewBuilder private func featureLabels(_ item: NativeDiscoverFeature) -> some View {
     let isLight = colorScheme == .light
-    if let rating = item.rating, !rating.isEmpty {
-      HStack(spacing: 5) {
-        Text("TheMovieDB")
-          .font(.system(size: 9.5, weight: .heavy))
-          .foregroundStyle(.black)
-          .padding(.horizontal, 6)
-          .padding(.vertical, 2)
-          .background(
-            Color(red: 0.42, green: 0.86, blue: 0.78),
-            in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-        Text(rating)
-          .font(.caption.monospacedDigit().weight(.bold))
-          .foregroundStyle(isLight ? Color.primary : Color.white)
+    let resolvedBadges: [NativeMediaRatingBadge] =
+      if !item.ratings.isEmpty {
+        item.ratings
+      } else if let rating = item.rating, !rating.isEmpty {
+        [NativeMediaRatingBadge(source: .tmdb, displayText: rating)]
+      } else {
+        []
       }
-    }
-    HStack(spacing: 4) {
-      Image(systemName: "star.fill")
-        .font(.caption2)
-        .foregroundStyle(
-          isLight
-            ? Color(red: 0.84, green: 0.56, blue: 0.04) : Color(red: 0.98, green: 0.78, blue: 0.30))
-      Text("查看详情")
-        .foregroundStyle(isLight ? Color.primary.opacity(0.82) : Color.white.opacity(0.88))
+    if !resolvedBadges.isEmpty {
+      NativeMediaRatingsRow(
+        badges: resolvedBadges,
+        textColor: isLight ? Color.primary : Color.white
+      )
+    } else {
+      HStack(spacing: 4) {
+        Image(systemName: "star.fill")
+          .font(.caption2)
+          .foregroundStyle(
+            isLight
+              ? Color(red: 0.84, green: 0.56, blue: 0.04)
+              : Color(red: 0.98, green: 0.78, blue: 0.30))
+        Text("查看详情")
+          .foregroundStyle(isLight ? Color.primary.opacity(0.82) : Color.white.opacity(0.88))
+      }
     }
   }
 
@@ -949,27 +988,43 @@ struct NativeDiscoverPage: View {
       ScrollView(.horizontal) {
         LazyHStack(alignment: .top, spacing: 13) {
           ForEach(content.continueWatching) { item in
+            let zoomSourceID = "discover-cw|\(item.id)"
             Button {
               if item.itemID != nil, let onPlayContinueWatching {
                 onPlayContinueWatching(item)
               } else {
-                onOpenMedia(item.media.id)
+                onOpenMedia(item.media.id, zoomSourceID)
               }
             } label: {
               VStack(alignment: .leading, spacing: 7) {
                 ZStack(alignment: .bottomLeading) {
-                  artwork(item.media.posterReference, .continueWatching)
+                  artwork(item.media.posterReference, .continueWatching, item.media.useCookies)
                     .aspectRatio(16.0 / 9.0, contentMode: .fill)
-                    .frame(width: cardWidth, height: cardWidth * 9.0 / 16.0).clipped()
+                    .frame(width: cardWidth, height: cardHeight).clipped()
                   LinearGradient(
-                    colors: [.clear, .black.opacity(0.68)], startPoint: .center, endPoint: .bottom)
+                    colors: [.clear, .black.opacity(0.72)], startPoint: .center, endPoint: .bottom)
                   VStack(alignment: .leading, spacing: 6) {
-                    Text(item.progressLabel)
-                      .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                    HStack(alignment: .bottom, spacing: 8) {
+                      Text(item.progressLabel)
+                        .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                      Spacer(minLength: 4)
+                      Image(systemName: "play.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .offset(x: 0.6)
+                        .frame(width: 24, height: 24)
+                        .background {
+                          Circle()
+                            .fill(.ultraThinMaterial)
+                            .overlay { Circle().fill(Color.black.opacity(0.28)) }
+                            .overlay { Circle().strokeBorder(.white.opacity(0.24), lineWidth: 0.6) }
+                        }
+                        .accessibilityHidden(true)
+                    }
                     GeometryReader { bar in
                       ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.28))
-                        Capsule().fill(.white.opacity(0.92))
+                        Capsule().fill(.white.opacity(0.26))
+                        Capsule().fill(.white.opacity(0.94))
                           .frame(width: bar.size.width * item.normalizedProgress)
                       }
                     }
@@ -982,6 +1037,7 @@ struct NativeDiscoverPage: View {
                   RoundedRectangle(cornerRadius: 15, style: .continuous)
                     .strokeBorder(.white.opacity(0.12), lineWidth: 0.6)
                 }
+                .nativeMediaZoomSource(id: zoomSourceID, in: zoomNamespace, cornerRadius: 15)
                 Text(item.media.title).font(.subheadline.weight(.medium)).lineLimit(1)
                 if let detail = item.media.detail, !detail.isEmpty {
                   Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1001,9 +1057,9 @@ struct NativeDiscoverPage: View {
               }
               Button {
                 if let onOpenContinueWatchingDetail {
-                  onOpenContinueWatchingDetail(item)
+                  onOpenContinueWatchingDetail(item, zoomSourceID)
                 } else {
-                  onOpenMedia(item.media.id)
+                  onOpenMedia(item.media.id, zoomSourceID)
                 }
               } label: {
                 Label("查看详情", systemImage: "info.circle")
@@ -1028,17 +1084,20 @@ struct NativeDiscoverPage: View {
       ScrollView(.horizontal) {
         LazyHStack(alignment: .top, spacing: rail.style == .backdrop ? 13 : 11) {
           ForEach(Array(rail.items.enumerated()), id: \.element.id) { index, item in
+            let zoomSourceID = "discover-rail|\(rail.id)|\(item.id)"
             Group {
               if item.identity != nil || item.mediaServerItemID != nil {
                 Button {
-                  onOpenMedia(item.id)
+                  onOpenMedia(item.id, zoomSourceID)
                 } label: {
-                  railCard(item, style: rail.style, showExistsBadge: rail.id != "latest")
+                  railCard(
+                    item, style: rail.style, showExistsBadge: rail.id != "latest",
+                    zoomSourceID: zoomSourceID)
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
                   Button {
-                    onOpenMedia(item.id)
+                    onOpenMedia(item.id, zoomSourceID)
                   } label: {
                     Label("查看详情", systemImage: "info.circle")
                   }
@@ -1069,6 +1128,7 @@ struct NativeDiscoverPage: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("native-discover-poster-\(item.id)")
+            .accessibilityValue(item.watchState?.accessibilityLabel ?? "")
             .onAppear {
               if rail.hasMore && !loadingRailIDs.contains(rail.id)
                 && index >= max(rail.items.count - 3, 0)
@@ -1093,29 +1153,31 @@ struct NativeDiscoverPage: View {
   /// 按轨道样式选择 2:3 竖版居中海报或 16:9 宽幅趋势横卡。
   @ViewBuilder
   private func railCard(
-    _ item: NativeDiscoverMedia, style: NativeDiscoverRail.Style, showExistsBadge: Bool = true
+    _ item: NativeDiscoverMedia, style: NativeDiscoverRail.Style, showExistsBadge: Bool = true,
+    zoomSourceID: String? = nil
   ) -> some View {
     switch style {
     case .poster:
-      poster(item, showExistsBadge: showExistsBadge)
+      poster(item, showExistsBadge: showExistsBadge, zoomSourceID: zoomSourceID)
     case .backdrop:
-      backdropCard(item, showExistsBadge: showExistsBadge)
+      backdropCard(item, showExistsBadge: showExistsBadge, zoomSourceID: zoomSourceID)
     case .square:
-      squareCard(item)
+      squareCard(item, zoomSourceID: zoomSourceID)
     }
   }
 
   /// 1:1 音乐专辑方卡：方形封面居中展示，下方呈现专辑名与艺人/年份副标。
-  private func squareCard(_ item: NativeDiscoverMedia) -> some View {
+  private func squareCard(_ item: NativeDiscoverMedia, zoomSourceID: String? = nil) -> some View {
     let side = max(posterWidth + 14, 122)
     return VStack(alignment: .leading, spacing: 6) {
-      artwork(item.posterReference, .poster)
+      artwork(item.posterReference, .poster, item.useCookies)
         .frame(width: side, height: side).clipped()
         .clipShape(.rect(cornerRadius: 14))
         .overlay {
           RoundedRectangle(cornerRadius: 14, style: .continuous)
             .strokeBorder(.primary.opacity(0.10), lineWidth: 0.5)
         }
+        .nativeMediaZoomSource(id: zoomSourceID, in: zoomNamespace, cornerRadius: 14)
       Text(item.title)
         .font(.footnote.weight(.medium))
         .foregroundStyle(.primary.opacity(0.95))
@@ -1134,12 +1196,13 @@ struct NativeDiscoverPage: View {
   }
 
   /// 16:9 宽幅趋势横卡：背景剧照为主视觉，下方左对齐标题与年份/类型摘要。
-  private func backdropCard(_ item: NativeDiscoverMedia, showExistsBadge: Bool = true) -> some View
-  {
+  private func backdropCard(
+    _ item: NativeDiscoverMedia, showExistsBadge: Bool = true, zoomSourceID: String? = nil
+  ) -> some View {
     VStack(alignment: .leading, spacing: 7) {
-      artwork(item.backdropReference ?? item.posterReference, .continueWatching)
+      artwork(item.backdropReference ?? item.posterReference, .continueWatching, item.useCookies)
         .aspectRatio(16.0 / 9.0, contentMode: .fill)
-        .frame(width: cardWidth, height: cardWidth * 9.0 / 16.0).clipped()
+        .frame(width: cardWidth, height: cardHeight).clipped()
         .clipShape(.rect(cornerRadius: 15))
         .overlay {
           RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -1154,6 +1217,8 @@ struct NativeDiscoverPage: View {
           type: item.identity?.type,
           enabled: showExistsBadge
         )
+        .overlay(alignment: .topTrailing) { latestWatchBadge(item) }
+        .nativeMediaZoomSource(id: zoomSourceID, in: zoomNamespace, cornerRadius: 15)
       Text(item.title)
         .font(.subheadline.weight(.medium))
         .foregroundStyle(.primary.opacity(0.95))
@@ -1172,9 +1237,11 @@ struct NativeDiscoverPage: View {
   }
 
   /// Cinematic 居中排版海报卡：2:3 比例、细微边缘高光、居中标题与克制年份。
-  private func poster(_ item: NativeDiscoverMedia, showExistsBadge: Bool = true) -> some View {
+  private func poster(
+    _ item: NativeDiscoverMedia, showExistsBadge: Bool = true, zoomSourceID: String? = nil
+  ) -> some View {
     VStack(alignment: .center, spacing: 6) {
-      artwork(item.posterReference, .poster)
+      artwork(item.posterReference, .poster, item.useCookies)
         .frame(width: posterWidth, height: posterWidth * 1.5).clipped()
         .clipShape(.rect(cornerRadius: 13))
         .overlay {
@@ -1190,6 +1257,8 @@ struct NativeDiscoverPage: View {
           type: item.identity?.type,
           enabled: showExistsBadge
         )
+        .overlay(alignment: .topTrailing) { latestWatchBadge(item) }
+        .nativeMediaZoomSource(id: zoomSourceID, in: zoomNamespace, cornerRadius: 13)
       Text(item.title)
         .font(.footnote.weight(.medium))
         .foregroundStyle(.primary.opacity(0.95))
@@ -1207,6 +1276,29 @@ struct NativeDiscoverPage: View {
     .contentShape(Rectangle())
   }
 
+  /// 最新入库独立展示未看集数或明确看完状态，普通推荐仍使用原有库存角标。
+  @ViewBuilder
+  private func latestWatchBadge(_ item: NativeDiscoverMedia) -> some View {
+    if let state = item.watchState,
+      state.accessibilityLabel != nil
+    {
+      Group {
+        if let count = state.unplayedEpisodeCount, count > 0 {
+          Text(String(count)).font(.system(size: 11, weight: .bold)).monospacedDigit()
+        } else {
+          Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+        }
+      }
+      .foregroundStyle(.white)
+      .padding(.horizontal, 5)
+      .frame(minWidth: 21, minHeight: 21)
+      .background(Color(red: 0.17, green: 0.78, blue: 0.34), in: Capsule())
+      .overlay { Capsule().strokeBorder(.white.opacity(0.92), lineWidth: 1.4) }
+      .padding(6)
+      .accessibilityHidden(true)
+    }
+  }
+
   /// 优先展示简洁年份，缺少年份时才回退展示评分等简短摘要。
   private func posterCaption(for item: NativeDiscoverMedia) -> String? {
     if let year = item.year, !year.isEmpty { return year }
@@ -1219,7 +1311,7 @@ struct NativeDiscoverPage: View {
     VStack(alignment: .leading, spacing: 14) {
       sectionHeader("媒体库")
       ScrollView(.horizontal) {
-        LazyHStack(spacing: 12) {
+        LazyHStack(alignment: .top, spacing: 12) {
           ForEach(content.providers) { provider in
             Group {
               if let onOpenProvider {
@@ -1279,7 +1371,11 @@ struct NativeDiscoverPage: View {
             }
             if row.count < perRow {
               ForEach(0..<(perRow - row.count), id: \.self) { _ in
-                Color.clear.frame(maxWidth: .infinity)
+                // 固定占位高度，避免未约束垂直尺寸的 Color.clear 在 LazyVStack 中引发 iPad 宽屏无限布局循环。
+                Color.clear
+                  .frame(maxWidth: .infinity, minHeight: 1, maxHeight: 1)
+                  .allowsHitTesting(false)
+                  .accessibilityHidden(true)
               }
             }
           }
@@ -1289,12 +1385,11 @@ struct NativeDiscoverPage: View {
     }
   }
 
-  /// 媒体库卡片直接呈现服务端封面原图，不叠加名称遮罩，仅在右上角以轻透角标展示入库数量。
+  /// 媒体库卡片直接呈现服务端封面原图，不叠加名称遮罩，仅在右上角以轻透角标展示入库数量；与继续观看/本周趋势共用 16:9 尺寸。
   private func providerArtwork(_ provider: NativeDiscoverProvider) -> some View {
-    let providerHeight: CGFloat = NativeDeviceLayout.isWideCanvas(effectiveWidth) ? 136 : 112
-    return ZStack(alignment: .topTrailing) {
-      artwork(provider.artworkReference, .provider)
-        .frame(width: cardWidth, height: providerHeight).clipped()
+    ZStack(alignment: .topTrailing) {
+      artwork(provider.artworkReference, .provider, provider.useCookies)
+        .frame(width: cardWidth, height: cardHeight).clipped()
       if let count = provider.itemCount {
         Text(count.formatted(.number))
           .font(.caption2.monospacedDigit().weight(.bold))
@@ -1315,7 +1410,7 @@ struct NativeDiscoverPage: View {
       RoundedRectangle(cornerRadius: 19, style: .continuous)
         .strokeBorder(.white.opacity(0.16), lineWidth: 0.7)
     }
-    .frame(width: cardWidth, height: providerHeight)
+    .frame(width: cardWidth, height: cardHeight)
     .accessibilityLabel(provider.name)
     .accessibilityValue(provider.itemCount.map { "\($0) 项内容" } ?? "")
   }
@@ -1324,7 +1419,7 @@ struct NativeDiscoverPage: View {
   private func categoryArtwork(_ category: NativeDiscoverCategory) -> some View {
     let parts = category.title.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
     return HStack(spacing: 9) {
-      artwork(category.posterReference, .poster)
+      artwork(category.posterReference, .poster, false)
         .aspectRatio(2.0 / 3.0, contentMode: .fill)
         .frame(width: 44, height: 66).clipped()
         .clipShape(.rect(cornerRadius: 9))
@@ -1356,9 +1451,9 @@ struct NativeDiscoverPage: View {
     }
     .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
     .padding(.horizontal, 9)
-    .padding(.vertical, 10)
-    .contentShape(.rect(cornerRadius: CinematicStyle.radius))
-    .background { CinematicPanel(padding: 0) { Color.clear } }
+    .padding(.vertical, 9)
+    .contentShape(.rect(cornerRadius: 18))
+    .background { CinematicPanel(padding: 0, cornerRadius: 18, style: .subtle) { Color.clear } }
   }
 
   /// 区块头部遵循 Cinematic 极简层级：左侧粗标题、右侧单个原生箭头并保留 44pt 触控区。
@@ -1446,6 +1541,12 @@ struct NativeDiscoverPage: View {
     NativeDeviceLayout.discoverCardWidth(
       for: effectiveWidth, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
   }
+
+  /// 按当前画布宽度自适应 16:9 横幅卡统一高度（继续观看、本周趋势、我的媒体库共用）。
+  private var cardHeight: CGFloat {
+    NativeDeviceLayout.discoverCardHeight(
+      for: effectiveWidth, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
+  }
 }
 
 /// 发现栏目的完整海报网格从首屏快照开始，保留已浏览作品并独立翻页。
@@ -1463,6 +1564,7 @@ struct NativeDiscoverRailGrid<Destination: View>: View {
   @State private var loadRequest: UUID?
   @State private var loadFailed = false
   @ScaledMetric(relativeTo: .body) private var tileWidth = 104.0
+  @Namespace private var detailZoomNamespace
 
   /// 沿用当前栏目第一页，下一页才向相同实例请求，浏览详情期间保留网格状态。
   init(
@@ -1488,15 +1590,18 @@ struct NativeDiscoverRailGrid<Destination: View>: View {
       ScrollView {
         VStack(spacing: 24) {
           LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 11)], spacing: 18
+            columns: [GridItem(.adaptive(minimum: tileWidth), spacing: 11, alignment: .top)],
+            spacing: 18
           ) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+              let zoomSourceID = "discover-grid|\(rail.id)|\(item.id)"
               Group {
                 if let identity = item.identity {
                   NavigationLink {
                     destination(identity)
+                      .nativeMediaZoomDestination(sourceID: zoomSourceID, in: detailZoomNamespace)
                   } label: {
-                    tile(item)
+                    tile(item, zoomSourceID: zoomSourceID)
                   }
                   .buttonStyle(.plain)
                 } else if let msItemID = item.mediaServerItemID, !msItemID.isEmpty {
@@ -1509,8 +1614,9 @@ struct NativeDiscoverRailGrid<Destination: View>: View {
                       fallbackItemType: item.mediaServerItemType,
                       fallbackPoster: item.posterReference
                     )
+                    .nativeMediaZoomDestination(sourceID: zoomSourceID, in: detailZoomNamespace)
                   } label: {
-                    tile(item)
+                    tile(item, zoomSourceID: zoomSourceID)
                   }
                   .buttonStyle(.plain)
                 } else {
@@ -1540,12 +1646,13 @@ struct NativeDiscoverRailGrid<Destination: View>: View {
   }
 
   /// 作品缺少规范详情身份时仍保留可浏览的海报和居中元数据。
-  private func tile(_ item: NativeDiscoverMedia) -> some View {
+  private func tile(_ item: NativeDiscoverMedia, zoomSourceID: String? = nil) -> some View {
     VStack(spacing: 6) {
       Color.clear.aspectRatio(rail.style == .square ? 1.0 : 2.0 / 3.0, contentMode: .fit)
         .overlay {
           NativeMediaArtwork(
-            session: session, reference: item.posterReference, role: .poster, maximumWidth: 420)
+            session: session, reference: item.posterReference, role: .poster, maximumWidth: 420,
+            useCookies: item.useCookies)
         }
         .clipShape(.rect(cornerRadius: 13))
         .overlay {
@@ -1561,6 +1668,7 @@ struct NativeDiscoverRailGrid<Destination: View>: View {
           type: item.identity?.type,
           enabled: rail.id != "latest" && rail.style != .square
         )
+        .nativeMediaZoomSource(id: zoomSourceID, in: detailZoomNamespace, cornerRadius: 13)
       Text(item.title).font(.footnote.weight(.medium)).lineLimit(2)
       if let year = item.year { Text(year).font(.caption).foregroundStyle(.secondary) }
     }
@@ -1786,18 +1894,6 @@ struct NativeHeroPosterTitleView: View {
 /// 主视觉与详情页共用透明标题 Logo 视图：仅当 Logo 语言适配当前用户的媒体语言设置时展示图片，否则回退为海报级大字标题。
 @MainActor
 struct NativeDiscoverLogoBanner: View {
-  nonisolated private static let publicLogoHosts: Set<String> = [
-    "assets.fanart.tv", "image.tmdb.org",
-  ]
-  nonisolated private static let publicLogoSession: URLSession = {
-    let config = URLSessionConfiguration.ephemeral
-    config.httpShouldSetCookies = false
-    config.httpCookieStorage = nil
-    config.urlCredentialStorage = nil
-    config.timeoutIntervalForRequest = 12
-    config.timeoutIntervalForResource = 15
-    return URLSession(configuration: config)
-  }()
   nonisolated private static let languageVerdictCache = OSAllocatedUnfairLock<[String: Bool]>(
     initialState: [:])
 
@@ -1814,7 +1910,7 @@ struct NativeDiscoverLogoBanner: View {
   var textAlignment: TextAlignment = .center
   var fallbackColor: Color? = nil
   @ObservedObject private var mediaLanguageStore = NativeMediaLanguageStore.shared
-  @State private var logoImage: UIImage?
+  @State private var logoImage: NativeImageAsset?
 
   var body: some View {
     let preferredLanguage = mediaLanguageStore.preferredMediaLanguage(for: session)
@@ -1826,7 +1922,7 @@ struct NativeDiscoverLogoBanner: View {
     let verdictKey =
       "\(key)|\(NativeMediaLogoLanguagePolicy.baseLanguageCode(preferredLanguage) ?? preferredLanguage)"
     let cachedVerdict = Self.languageVerdictCache.withLock { $0[verdictKey] }
-    let resolved: UIImage? = {
+    let resolved: NativeImageAsset? = {
       switch decision {
       case .confirmedMismatch:
         return nil
@@ -1840,9 +1936,7 @@ struct NativeDiscoverLogoBanner: View {
 
     return Group {
       if let resolved {
-        Image(uiImage: resolved)
-          .resizable()
-          .scaledToFit()
+        NativeImageView(asset: resolved, contentMode: .fit)
           .frame(maxWidth: maxWidth, maxHeight: maxHeight)
           .shadow(color: .black.opacity(0.55), radius: 12, y: 4)
           .accessibilityLabel(fallbackTitle)
@@ -1877,7 +1971,7 @@ struct NativeDiscoverLogoBanner: View {
         return
       }
 
-      let candidate: UIImage?
+      let candidate: NativeImageAsset?
       if let cached = NativeMediaArtworkCache.shared.memoryImage(for: key) {
         candidate = cached
       } else {
@@ -1887,10 +1981,12 @@ struct NativeDiscoverLogoBanner: View {
         {
           candidate = disk
         } else {
+          let settings = await NativeGlobalImageSettingsStore.shared.ensureLoaded(using: session)
           let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
           let normalized: String
           if trimmed.hasPrefix("/") {
-            normalized = "https://image.tmdb.org/t/p/w500" + trimmed
+            let domain = APIImageSettings.normalizeTMDBDomain(settings.tmdbImageDomain)
+            normalized = "https://\(domain)/t/p/w500" + trimmed
           } else {
             normalized = trimmed
           }
@@ -1898,22 +1994,9 @@ struct NativeDiscoverLogoBanner: View {
           candidate = await NativeMediaArtworkCache.shared.fetchAndCache(
             key: key, scopeDir: scopeDir, limit: 640
           ) {
-            if let response = try? await session.requestImage(url, maximumWidth: 640),
-              !response.data.isEmpty
-            {
-              return response.data
-            }
-            guard url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
-              Self.publicLogoHosts.contains(host)
-            else { throw URLError(.badURL) }
-            var req = URLRequest(url: url)
-            req.httpShouldHandleCookies = false
-            let (data, response) = try await Self.publicLogoSession.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              !data.isEmpty, data.count <= 4 * 1024 * 1024
-            else { throw URLError(.badServerResponse) }
-            return data
+            let response = try await session.requestDisplayImage(url, maximumWidth: 640)
+            guard !response.data.isEmpty else { throw URLError(.badServerResponse) }
+            return response.data
           }
         }
       }
@@ -1930,7 +2013,7 @@ struct NativeDiscoverLogoBanner: View {
         return
       }
 
-      guard let cgImage = candidate.cgImage else { return }
+      guard let cgImage = candidate.firstFrame.cgImage else { return }
       let origLang = originalLanguage
       let accepted = await Task.detached(priority: .userInitiated) {
         Self.verifyLogoMatchesMediaLanguage(

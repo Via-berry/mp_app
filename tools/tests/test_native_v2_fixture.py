@@ -31,18 +31,144 @@ class NativeFixtureTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join()
 
-    def request(self, path, body=None, content="application/json", token=None):
+    def request(self, path, body=None, content="application/json", token=None, method=None):
         """只收集状态和 JSON；不将认证输入输出到日志。"""
         headers = {"Content-Type": content}
         if token:
             headers["Authorization"] = "Bearer " + token
-        request = Request(self.base + path, data=body, headers=headers)
+        request = Request(self.base + path, data=body, headers=headers, method=method)
         try:
             response = urlopen(request, timeout=5)
         except HTTPError as error:
             response = error
         with response:
             return response.status, json.load(response)
+
+    def test_latest_watch_state_distinguishes_counts_and_unknown(self):
+        """观看状态夹具允许真实 HTTP 刷新，不把未知值补成零或勾选。"""
+        for mode, expected in [("watch-state", 8), ("watch-state-refreshed", 7)]:
+            with self.server.lock:
+                self.server.profiles["a"]["mode"] = mode
+            status, response = self.request("/a/api/v1/mediaserver/latest?server=Emby", token="synthetic-native-a")
+            self.assertEqual(status, 200)
+            rows = response["data"]
+            self.assertEqual(rows[0]["unplayed_count"], expected)
+            self.assertTrue(rows[1]["played"])
+            self.assertNotIn("unplayed_count", rows[2])
+            self.assertNotIn("played", rows[2])
+            status, browse = self.request("/a/api/v1/mediaserver/browse?server=Emby&library_id=lib-tv", token="synthetic-native-a")
+            self.assertEqual(status, 200)
+            cards = browse["data"]["items"]
+            self.assertEqual(cards[0]["unplayed_count"], expected)
+            self.assertTrue(cards[0]["played"])
+            self.assertEqual(cards[1]["unplayed_count"], 3)
+            self.assertTrue(cards[2]["played"])
+            self.assertNotIn("unplayed_count", cards[3])
+            self.assertNotIn("played", cards[3])
+        self.assertEqual(self.request("/a/api/v1/mediaserver/latest?server=Emby", token="synthetic-native-b")[0], 401)
+
+    def test_storage_instances_keep_identity_case_paths_and_legacy_first(self):
+        """真实回环验证同路径删除不跨账号、类型别名取首项且未知 ID 不回退。"""
+        self.assertEqual(self.request("/__native/config", b'{"profile":"a","mode":"storage-instances","reset":true}')[0], 200)
+        _, response = self.request("/a/api/v1/storage/options", token="synthetic-native-a")
+        self.assertEqual([row.get("id") for row in response["data"]], ["local", "account-SMB-a", "account-SMB-A"])
+        _, setting = self.request("/a/api/v1/system/setting/Storages", token="synthetic-native-a")
+        self.assertEqual(setting["data"]["value"], response["data"])
+        self.assertEqual(self.request("/a/api/v1/system/setting/Directories", json.dumps([{
+            "storage": "account-SMB-A", "library_storage": "account-SMB-a", "transfer_type": "copy",
+        }]).encode(), token="synthetic-native-a")[0], 200)
+        _, counts = self.request("/__native/stats")
+        self.assertEqual(counts["a"]["DIRECTORY account-SMB-A|account-SMB-a|copy"], 1)
+
+        def storage(action, reference):
+            """用与原生客户端相同的 JSON 结构调用存储端点。"""
+            return self.request("/a/api/v1/storage/" + action, json.dumps({
+                "storage": reference, "type": "file", "path": "/sample.mkv", "fileid": "shared-file",
+            }).encode(), token="synthetic-native-a")
+
+        self.assertEqual(storage("delete", "account-SMB-A")[0], 200)
+        _, work = storage("list", "account-SMB-A")
+        _, home = storage("list", "account-SMB-a")
+        _, legacy = storage("list", "smb")
+        self.assertFalse(any(row["fileid"] == "shared-file" for row in work["data"]))
+        self.assertTrue(any(row["fileid"] == "shared-file" for row in home["data"]))
+        self.assertEqual(home["data"], legacy["data"])
+        self.assertEqual(storage("delete", "missing-id")[0], 422)
+        self.assertEqual(self.request("/__native/config", b'{"profile":"a","mode":"storage-instances","reset":true}')[0], 200)
+        self.assertTrue(any(row["fileid"] == "shared-file" for row in storage("list", "account-SMB-A")[1]["data"]))
+
+    def test_agent_and_dashboard_use_current_routes(self):
+        """当前 Agent 命名空间和首页遥测均有显式夹具，旧接口不能悄悄继续成功。"""
+        for endpoint in ("message/agent/commands", "message/agent/sessions", "dashboard/cpu",
+                         "dashboard/memory", "dashboard/network", "dashboard/downloader",
+                         "dashboard/system", "dashboard/transfer", "github/community", "rule/groups"):
+            self.assertEqual(self.request("/a/api/v1/" + endpoint, token="synthetic-native-a")[0], 200)
+        self.assertEqual(self.request("/a/api/v1/agent/commands", token="synthetic-native-a")[0], 404)
+
+    def test_settings_update_status_is_explicit_and_admin_only(self):
+        """设置页附带的只读更新状态有明确合同，不静默忽略未声明请求。"""
+        path = "/a/api/v1/system/update/status"
+        status, response = self.request(path, token="synthetic-native-a")
+        self.assertEqual(status, 200)
+        self.assertEqual(response["data"]["state"], "idle")
+        self.assertFalse(response["data"]["can_install"])
+        self.assertEqual(self.request(path, token="synthetic-native-b")[0], 401)
+        self.assertEqual(self.request("/b/api/v1/system/update/status", token="synthetic-native-b")[0], 403)
+        _, counts = self.request("/__native/stats")
+        self.assertEqual(counts["unexpected"], {})
+
+    def test_calendar_requires_window_and_search_only_has_no_subscription(self):
+        """夹具保持真实日期必填合同，搜索专用账号不隐式授予订阅。"""
+        path = "/a/api/v1/subscribe/calendar"
+        self.assertEqual(self.request(path, token="synthetic-native-a")[0], 422)
+        status, result = self.request(path + "?start=2026-11-01&end=2026-11-08", token="synthetic-native-a")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["data"]["items"][0]["date"], "2026-11-01")
+        with self.server.lock:
+            self.server.profiles["b"]["mode"] = "resource-search-only"
+        _, result = self.request("/b/api/v1/user/current", token="synthetic-native-b")
+        self.assertTrue(result["data"]["permissions"]["search"])
+        self.assertFalse(result["data"]["permissions"]["subscribe"])
+        self.assertFalse(result["data"]["permissions"]["discovery"])
+
+    def test_subscription_schedule_and_editor_groups_are_reachable(self):
+        """排期与规则编辑使用真实 HTTP 路由，不能因处理器未登记而静默返回 404。"""
+        status, season = self.request("/a/api/v1/tmdb/111/1", token="synthetic-native-a")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["episode_number"] for item in season["data"]], list(range(1, 13)))
+        self.assertTrue(all(item["air_date"] for item in season["data"]))
+        status, groups = self.request("/a/api/v1/media/groups/111", token="synthetic-native-a")
+        self.assertEqual(status, 200)
+        self.assertEqual(groups["data"][0]["id"], "eg-1")
+        _, counts = self.request("/__native/stats")
+        self.assertEqual(counts["unexpected"], {})
+
+    def test_agent_display_snapshot_round_trips_and_checks_token(self):
+        """展示快照更新必须实际保存且保持实例鉴权，不能用成功空响应掩盖陈旧夹具。"""
+        path = "/a/api/v1/message/agent/sessions/sess-1/display"
+        payload = {"title": "合成展示", "messages": [{"role": "user", "content": "合成消息"}]}
+        body = json.dumps(payload).encode()
+        self.assertEqual(self.request(path, body, token="synthetic-native-b", method="PUT")[0], 401)
+        status, summary = self.request(path, body, token="synthetic-native-a", method="PUT")
+        self.assertEqual(status, 200)
+        self.assertEqual(summary["data"]["message_count"], 1)
+        _, detail = self.request(path.removesuffix("/display"), token="synthetic-native-a")
+        self.assertEqual(detail["data"]["messages"], payload["messages"])
+        self.assertEqual(detail["data"]["title"], payload["title"])
+        _, stats = self.request("/__native/stats")
+        self.assertEqual(stats["unexpected"], {})
+
+    def test_user_fixture_does_not_preserve_omitted_fields_for_client(self):
+        """完整替换语义与后端一致，禁止夹具替客户端保留 OTP 而掩盖丢字段回归。"""
+        status, _ = self.request("/a/api/v1/user/", body=json.dumps({
+            "id": 20, "name": "native-b", "email": "edited@example.test"
+        }).encode(), token="synthetic-native-a", method="PUT")
+        self.assertEqual(status, 200)
+        _, result = self.request("/a/api/v1/user/", token="synthetic-native-a")
+        member = next(row for row in result["data"] if row["id"] == 20)
+        self.assertFalse(member["is_otp"])
+        self.assertIsNone(member["avatar"])
+        self.assertEqual(member["settings"], {})
 
     def test_frontend_is_unavailable_and_recorded(self):
         """HTML、JS 和未声明路径只能返回 404，不能靠假前端使 UI 测试通过。"""
@@ -113,6 +239,79 @@ class NativeFixtureTests(unittest.TestCase):
         _, dashboard = self.request("/a/api/v1/dashboard/statistic", token="synthetic-native-a")
         self.assertIsNone(dashboard["data"]["episode_count"])
         self.assertEqual(dashboard["data"]["episode_count_month"], 4)
+
+    def test_media_server_cookie_artwork_requires_explicit_proxy_flag(self):
+        """资源会话有效仍须传递媒体服务器 Cookie 标记，否则不能把错误响应当图片。"""
+        self.request("/__native/config", b'{"profile":"a","mode":"cookie-artwork"}')
+        _, response = self.request("/a/api/v1/mediaserver/library?server=Trim", token="synthetic-native-a")
+        self.assertTrue(all(row["use_cookies"] for row in response["data"]))
+        reference = response["data"][1]["image_list"][0]
+        path = self.base + "/a/api/v1/system/img/0?imgurl=" + reference
+        headers = {"Cookie": "MoviePilot=" + MODULE.NativeHandler.resource_token("a")}
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(Request(path, headers=headers), timeout=2)
+        self.assertEqual(rejected.exception.code, 403)
+        with urlopen(Request(path + "&use_cookies=true", headers=headers), timeout=2) as image:
+            self.assertEqual(image.headers["Content-Type"], "image/png")
+            self.assertTrue(image.read().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_animated_images_preserve_bytes_and_resource_authentication(self):
+        """三端共用动画经真实 HTTP 返回原始字节，仍拒绝用主令牌替代资源 Cookie。"""
+        self.request("/__native/config", b'{"profile":"a","mode":"animated-images"}')
+        status, page = self.request("/a/api/v1/plugin/page/DemoPlugin", token="synthetic-native-a")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(page["data"]["page"]), 4)
+        cookie = "MoviePilot=" + MODULE.NativeHandler.resource_token("a")
+        for name, mime in [("two-frames.gif", "image/gif"), ("two-frames.png", "image/png"),
+                           ("two-frames.webp", "image/webp"), ("static.png", "image/png")]:
+            path = self.base + "/a/api/v1/system/img/0?imgurl=https://images.example.test/animated/" + name
+            with urlopen(Request(path, headers={"Cookie": cookie}), timeout=2) as response:
+                expected = (Path(__file__).resolve().parents[2] / "shared/fixtures/animated-images" / name).read_bytes()
+                self.assertEqual(response.headers.get_content_type(), mime)
+                self.assertEqual(response.read(), expected)
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(Request(path, headers={"Authorization": "Bearer synthetic-native-a"}), timeout=2)
+            self.assertEqual(rejected.exception.code, 401)
+            rejected.exception.close()
+
+    def test_log_snapshot_is_finite_newest_first_and_resource_authenticated(self):
+        """有限日志文本必须使用资源 Cookie，并保持后端倒序与管理员边界。"""
+        path = self.base + "/a/api/v1/system/logging?length=-1&logfile=plugins/demoplugin.log"
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(Request(path, headers={"Authorization": "Bearer synthetic-native-a"}), timeout=2)
+        self.assertEqual(rejected.exception.code, 401)
+        rejected.exception.close()
+        cookie = "MoviePilot=" + MODULE.NativeHandler.resource_token("a")
+        with urlopen(Request(path, headers={"Cookie": cookie}), timeout=2) as response:
+            self.assertEqual(response.headers.get_content_type(), "text/plain")
+            lines = [line for line in response.read().decode().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 450)
+        self.assertTrue(lines[0].endswith("合成插件日志 450"))
+        self.assertTrue(lines[-1].endswith("合成插件日志 001"))
+        member_cookie = "MoviePilot=" + MODULE.NativeHandler.resource_token("b")
+        with self.assertRaises(HTTPError) as forbidden:
+            urlopen(Request(path.replace("/a/", "/b/"), headers={"Cookie": member_cookie}), timeout=2)
+        self.assertEqual(forbidden.exception.code, 403)
+        forbidden.exception.close()
+
+    def test_log_stream_empty_failure_and_explicit_retry(self):
+        """正数仍为带心跳的 SSE；空日志、暂时失败和显式重试均有独立真实响应。"""
+        path = self.base + "/a/api/v1/system/logging?length="
+        headers = {"Cookie": "MoviePilot=" + MODULE.NativeHandler.resource_token("a")}
+        with urlopen(Request(path + "200", headers=headers), timeout=2) as response:
+            self.assertEqual(response.headers.get_content_type(), "text/event-stream")
+            self.assertTrue(response.readline().startswith(b"data: "))
+        self.request("/__native/config", b'{"profile":"a","mode":"logs-empty"}')
+        with urlopen(Request(path + "-1", headers=headers), timeout=2) as response:
+            self.assertEqual(response.read(), b"")
+        self.request("/__native/config", b'{"profile":"a","mode":"logs-failed"}')
+        with self.assertRaises(HTTPError) as failed:
+            urlopen(Request(path + "-1", headers=headers), timeout=2)
+        self.assertEqual(failed.exception.code, 503)
+        failed.exception.close()
+        self.request("/__native/config", b'{"profile":"a","mode":"ready"}')
+        with urlopen(Request(path + "-1", headers=headers), timeout=2) as response:
+            self.assertIn("合成系统日志 450", response.read().decode())
 
     def test_initialization_needs_confirmation_and_never_returns_token(self):
         """创建、重复创建与普通登录分开，完整确认字段不可缺少。"""
@@ -217,6 +416,10 @@ class NativeFixtureTests(unittest.TestCase):
             self.base + "/a/api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js",
             headers={"Authorization": "Bearer synthetic-native-a"},
         )
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(js_req, timeout=5)
+        self.assertEqual(denied.exception.code, 401)
+        js_req.add_header("Cookie", f"MoviePilot={MODULE.NativeHandler.resource_token('a')}")
         with urlopen(js_req, timeout=5) as js_resp:
             self.assertEqual(js_resp.status, 200)
             self.assertIn("javascript", js_resp.headers.get("Content-Type", ""))
@@ -232,3 +435,68 @@ class NativeFixtureTests(unittest.TestCase):
         self.assertEqual(status_code, 200)
         self.assertTrue(payload["success"])
         self.assertEqual(payload["data"]["items"], 42)
+
+    def test_non_superuser_can_bind_and_unbind_mediaserver_account_without_admin_or_discovery(self):
+        """非超级管理员即使无发现和管理权限，也可查询、绑定与解绑个人媒体服务器账号，而系统级配置仍返回 403。"""
+        self.request("/__native/config", b'{"profile":"b","mode":"resource-search-only","reset":true}')
+        self.assertEqual(
+            self.request("/b/api/v1/system/setting/MediaServers", token="synthetic-native-b")[0],
+            403,
+        )
+        status_code, initial = self.request(
+            "/b/api/v1/mediaserver/account-bindings",
+            token="synthetic-native-b",
+        )
+        self.assertEqual(status_code, 200)
+        self.assertEqual(len(initial["data"]), 1)
+        self.assertFalse(initial["data"][0]["bound"])
+        self.assertEqual(initial["data"][0]["sync_mode"], "userdata")
+
+        bind_status, bound = self.request(
+            "/b/api/v1/mediaserver/account-bindings",
+            body=json.dumps({
+                "server": "Emby",
+                "username": "member-emby",
+                "password": "synthetic-password",
+            }).encode(),
+            token="synthetic-native-b",
+            method="POST",
+        )
+        self.assertEqual(bind_status, 200)
+        self.assertTrue(bound["data"]["bound"])
+        self.assertEqual(bound["data"]["sync_mode"], "session")
+        self.assertEqual(bound["data"]["remote_username"], "member-emby")
+        self.assertIsInstance(bound["data"]["updated_at"], int)
+
+        unbind_status, unbound = self.request(
+            "/b/api/v1/mediaserver/account-bindings/Emby",
+            token="synthetic-native-b",
+            method="DELETE",
+        )
+        self.assertEqual(unbind_status, 200)
+        self.assertTrue(unbound["success"])
+
+        _, after = self.request(
+            "/b/api/v1/mediaserver/account-bindings",
+            token="synthetic-native-b",
+        )
+        self.assertFalse(after["data"][0]["bound"])
+
+        # Emby 无密码账号仅提供用户名即可完成绑定；缺少用户名仍返回 422
+        missing_user_status, _ = self.request(
+            "/b/api/v1/mediaserver/account-bindings",
+            body=json.dumps({"server": "Emby", "username": "", "password": ""}).encode(),
+            token="synthetic-native-b",
+            method="POST",
+        )
+        self.assertEqual(missing_user_status, 422)
+
+        nopwd_status, nopwd_bound = self.request(
+            "/b/api/v1/mediaserver/account-bindings",
+            body=json.dumps({"server": "Emby", "username": "guest-emby"}).encode(),
+            token="synthetic-native-b",
+            method="POST",
+        )
+        self.assertEqual(nopwd_status, 200)
+        self.assertTrue(nopwd_bound["data"]["bound"])
+        self.assertEqual(nopwd_bound["data"]["remote_username"], "guest-emby")

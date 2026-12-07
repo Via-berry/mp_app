@@ -75,6 +75,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -106,7 +107,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
-import coil.compose.AsyncImage
+import com.moviepilot.designsystem.NativeAsyncImage as AsyncImage
 import com.moviepilot.designsystem.AdaptiveDeviceLayout
 import com.moviepilot.designsystem.CinematicPanel
 import com.moviepilot.designsystem.ExpressiveHeaderActionButton
@@ -164,6 +165,8 @@ fun AgentChatScreen(
     repository: MoviePilotRepository,
     initialPrompt: String = "",
     onBack: () -> Unit,
+    activePetName: String? = null,
+    onOpenPetPicker: (() -> Unit)? = null,
 ) {
     val colors = LocalMoviePilotColors.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
@@ -172,10 +175,18 @@ fun AgentChatScreen(
     val listState = rememberLazyListState()
     val json = remember { Json { ignoreUnknownKeys = true; isLenient = true } }
     val prefs = remember(context) { context.getSharedPreferences("mp_agent_state_v3", Context.MODE_PRIVATE) }
+    val authState = repository.session.collectAsState().value as? com.moviepilot.rustbridge.SessionState.Authenticated
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
+    val accountScopeKey = remember(authState?.serverUrl, authState?.identity?.id, authState?.identity?.name) {
+        val srv = authState?.serverUrl?.trim()?.lowercase().orEmpty()
+        val uid = authState?.identity?.id?.takeIf { it > 0 }?.toString()
+            ?: authState?.identity?.name?.trim()?.lowercase().orEmpty()
+        if (srv.isNotEmpty() && uid.isNotEmpty()) "last_session_id|$srv|$uid" else null
+    }
 
-    var activeSessionId by remember {
+    var activeSessionId by remember(accountScopeKey) {
         mutableStateOf(
-            prefs.getString("last_session_id", null)?.takeIf { it.isNotBlank() }
+            accountScopeKey?.let { key -> prefs.getString(key, null)?.takeIf { it.isNotBlank() } }
                 ?: "android-${UUID.randomUUID().toString().take(12)}",
         )
     }
@@ -204,12 +215,27 @@ fun AgentChatScreen(
 
     val messages = remember { mutableStateListOf<AgentChatMessageDto>() }
 
-    fun welcomeMessage(): AgentChatMessageDto = AgentChatMessageDto(
-        id = "welcome-${System.currentTimeMillis()}",
-        role = "assistant",
-        content = "## 智能助手\n\n我可以帮你搜索影片、管理追剧订阅、查看站点流量、上传图片或文件分析，并执行 `/skills` 命令。\n\n1. 发送 `/skills` 查看已安装技能与市场\n2. 询问「查看最近入库和下载队列状态」\n3. 点击左下角 `+` 上传图片/文件，或点击麦克风发送语音",
-        quickOptions = listOf("/skills", "查看最近入库", "检查站点健康状态", "推荐高分 4K 电影"),
-    )
+    fun welcomeMessage(allowResourceSearch: Boolean = resourceSearchEnabled): AgentChatMessageDto = if (allowResourceSearch) {
+        AgentChatMessageDto(
+            id = "welcome-${System.currentTimeMillis()}",
+            role = "assistant",
+            content = "## 智能助手\n\n我可以帮你搜索影片、管理追剧订阅、查看站点流量、上传图片或文件分析，并执行 `/skills` 命令。\n\n1. 发送 `/skills` 查看已安装技能与市场\n2. 询问「查看最近入库和下载队列状态」\n3. 点击左下角 `+` 上传图片/文件，或点击麦克风发送语音",
+            quickOptions = listOf("/skills", "查看最近入库", "检查站点健康状态", "推荐高分 4K 电影"),
+        )
+    } else {
+        AgentChatMessageDto(
+            id = "welcome-${System.currentTimeMillis()}",
+            role = "assistant",
+            content = "## 智能助手\n\n我可以帮你搜索影片、管理追剧订阅、查看整理记录与媒体库状态、上传图片或文件分析，并执行 `/skills` 命令。\n\n1. 发送 `/skills` 查看已安装技能与市场\n2. 询问「查看今日整理记录与媒体库状态」\n3. 点击左下角 `+` 上传图片/文件，或点击麦克风发送语音",
+            quickOptions = listOf("/skills", "查看最近入库", "查看今日整理记录与媒体库状态", "推荐高分 4K 电影"),
+        )
+    }
+
+    LaunchedEffect(resourceSearchEnabled) {
+        if (messages.size == 1 && messages[0].id.startsWith("welcome-")) {
+            messages[0] = welcomeMessage(resourceSearchEnabled)
+        }
+    }
 
     val tts = remember {
         var engine: TextToSpeech? = null
@@ -251,7 +277,7 @@ fun AgentChatScreen(
         val detail = repository.fetchAgentSessionDetail(sessionId)
         if (detail != null) {
             activeSessionId = sessionId
-            prefs.edit().putString("last_session_id", sessionId).apply()
+            accountScopeKey?.let { key -> prefs.edit().putString(key, sessionId).apply() }
             messages.clear()
             if (detail.first.isEmpty()) {
                 messages.add(welcomeMessage())
@@ -270,7 +296,7 @@ fun AgentChatScreen(
         streamJob = null
         isStreaming = false
         activeSessionId = "android-${UUID.randomUUID().toString().take(12)}"
-        prefs.edit().remove("last_session_id").apply()
+        accountScopeKey?.let { key -> prefs.edit().remove(key).apply() }
         messages.clear()
         messages.add(welcomeMessage())
         pendingUploads.clear()
@@ -331,14 +357,21 @@ fun AgentChatScreen(
         repository.saveAgentSessionDisplay(activeSessionId, title, arr.toString())
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(accountScopeKey) {
+        streamJob?.cancel()
+        streamJob = null
+        isStreaming = false
+        messages.clear()
+        sessions = emptyList()
+        commands = emptyList()
+        isInitialLoading = true
         coroutineScope {
             val cmdDef = async { repository.fetchAgentCommands() }
             val sessDef = async { refreshSessions() }
             commands = cmdDef.await()
             sessDef.await()
         }
-        val savedId = prefs.getString("last_session_id", null)?.takeIf { it.isNotBlank() }
+        val savedId = accountScopeKey?.let { key -> prefs.getString(key, null)?.takeIf { it.isNotBlank() } }
         val targetId = when {
             savedId != null && sessions.any { it.sessionId == savedId } -> savedId
             sessions.isNotEmpty() -> sessions.first().sessionId
@@ -346,6 +379,9 @@ fun AgentChatScreen(
         }
         if (targetId != null && initialPrompt.isBlank()) {
             openSession(targetId, silentOnEmpty = true)
+        } else if (targetId == null) {
+            activeSessionId = "android-${UUID.randomUUID().toString().take(12)}"
+            accountScopeKey?.let { key -> prefs.edit().remove(key).apply() }
         }
         if (messages.isEmpty()) {
             messages.add(welcomeMessage())
@@ -541,7 +577,7 @@ fun AgentChatScreen(
                         "start" -> {
                             dataObj?.get("session_id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { sid ->
                                 activeSessionId = sid
-                                prefs.edit().putString("last_session_id", sid).apply()
+                                accountScopeKey?.let { key -> prefs.edit().putString(key, sid).apply() }
                             }
                         }
                         "thinking" -> {
@@ -725,10 +761,17 @@ fun AgentChatScreen(
     }
 
     ExpressiveTintedScaffold(
-        title = "智能助手",
+        title = activePetName?.takeIf { it.isNotBlank() } ?: "智能助手",
         subtitle = currentSessionTitle,
         onBack = onBack,
         actions = {
+            if (onOpenPetPicker != null) {
+                ExpressiveHeaderActionButton(
+                    icon = Icons.Rounded.AutoAwesome,
+                    contentDescription = "更换助手形象",
+                    onClick = onOpenPetPicker,
+                )
+            }
             ExpressiveHeaderActionButton(
                 icon = Icons.Rounded.EditNote,
                 contentDescription = "新对话",

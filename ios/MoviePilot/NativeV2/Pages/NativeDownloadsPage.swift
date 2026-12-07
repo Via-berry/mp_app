@@ -39,6 +39,7 @@ struct NativeDownloadsPage: View {
   @State private var feedback: NativeDownloadFeedback?
   @State private var containerWidth: CGFloat = 0
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Namespace private var detailZoomNamespace
 
   /// 连续紫玫瑰渐变背景、下载器筛选胶囊、16:9 缩略图进度玻璃卡与原生刷新工具栏。
   var body: some View {
@@ -226,6 +227,7 @@ struct NativeDownloadsPage: View {
       source: task.media?.mediaSource ?? "themoviedb")
     let isMutating = mutatingHash == task.hash
     let progressTint: Color = task.isPaused ? NativeTheme.badgeMutedText : appearance.accentColor
+    let zoomSourceID = "download|\(task.id)"
     return CinematicPanel(padding: 13) {
       VStack(alignment: .leading, spacing: 11) {
         HStack(alignment: .top, spacing: 12) {
@@ -233,8 +235,11 @@ struct NativeDownloadsPage: View {
             if let identity = task.detailIdentity {
               NavigationLink {
                 NativeMediaDetailPage(session: session, identity: identity)
+                  .nativeMediaZoomDestination(sourceID: zoomSourceID, in: detailZoomNamespace)
               } label: {
                 thumbnail(url: artworkURL, isPaused: task.isPaused)
+                  .nativeMediaZoomSource(
+                    id: zoomSourceID, in: detailZoomNamespace, cornerRadius: 11)
               }
               .buttonStyle(.plain)
             } else {
@@ -245,6 +250,7 @@ struct NativeDownloadsPage: View {
             if let identity = task.detailIdentity {
               NavigationLink {
                 NativeMediaDetailPage(session: session, identity: identity)
+                  .nativeMediaZoomDestination(sourceID: zoomSourceID, in: detailZoomNamespace)
               } label: {
                 Text(task.displayTitle)
                   .font(.headline)
@@ -362,71 +368,53 @@ struct NativeDownloadsPage: View {
             .truncationMode(.tail)
           Spacer(minLength: 6)
           if canManage {
-            HStack(spacing: 8) {
-              Button {
-                Task { await toggleTaskState(task) }
-              } label: {
-                HStack(spacing: 4) {
-                  if isMutating {
-                    ProgressView().controlSize(.mini).tint(.primary)
-                  } else {
-                    Image(systemName: task.isPaused ? "play.fill" : "pause.fill")
-                      .font(.caption2.weight(.semibold))
-                  }
-                  Text(task.isPaused ? "继续" : "暂停")
-                    .font(.caption.weight(.semibold))
+            Button {
+              Task { await toggleTaskState(task) }
+            } label: {
+              HStack(spacing: 4) {
+                if isMutating {
+                  ProgressView().controlSize(.mini).tint(.primary)
+                } else {
+                  Image(systemName: task.isPaused ? "play.fill" : "pause.fill")
+                    .font(.caption2.weight(.semibold))
                 }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background {
-                  Capsule()
-                    .fill(.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
-                    .overlay {
-                      Capsule().strokeBorder(.primary.opacity(0.18), lineWidth: 0.6)
-                    }
-                }
-                .frame(minHeight: 32)
-              }
-              .buttonStyle(.plain)
-              .disabled(mutatingHash != nil)
-              .accessibilityIdentifier("native-download-toggle-\(task.hash)")
-
-              Button {
-                pendingDelete = task
-              } label: {
-                Image(systemName: "trash")
+                Text(task.isPaused ? "继续" : "暂停")
                   .font(.caption.weight(.semibold))
-                  .foregroundStyle(.primary.opacity(0.72))
-                  .frame(width: 32, height: 32)
-                  .background {
-                    Circle()
-                      .fill(.primary.opacity(colorScheme == .dark ? 0.11 : 0.07))
-                      .overlay {
-                        Circle().strokeBorder(.primary.opacity(0.15), lineWidth: 0.6)
-                      }
+              }
+              .foregroundStyle(.primary)
+              .padding(.horizontal, 11)
+              .padding(.vertical, 6)
+              .background {
+                Capsule()
+                  .fill(.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
+                  .overlay {
+                    Capsule().strokeBorder(.primary.opacity(0.18), lineWidth: 0.6)
                   }
               }
-              .buttonStyle(.plain)
-              .disabled(mutatingHash != nil)
-              .accessibilityLabel("删除任务")
-              .accessibilityIdentifier("native-download-delete-\(task.hash)")
+              .frame(minHeight: 32)
             }
+            .buttonStyle(.plain)
+            .disabled(mutatingHash != nil)
+            .accessibilityIdentifier("native-download-toggle-\(task.hash)")
           }
         }
       }
     }
     .contextMenu {
-      Button {
-        Task { await toggleTaskState(task) }
-      } label: {
-        Label(
-          task.isPaused ? "恢复下载" : "暂停下载", systemImage: task.isPaused ? "play.fill" : "pause.fill")
-      }
-      Button(role: .destructive) {
-        pendingDelete = task
-      } label: {
-        Label("删除任务", systemImage: "trash")
+      if canManage {
+        Button {
+          Task { await toggleTaskState(task) }
+        } label: {
+          Label(
+            task.isPaused ? "恢复下载" : "暂停下载",
+            systemImage: task.isPaused ? "play.fill" : "pause.fill"
+          )
+        }
+        Button(role: .destructive) {
+          pendingDelete = task
+        } label: {
+          Label("删除任务", systemImage: "trash")
+        }
       }
     }
     .accessibilityElement(children: .contain)

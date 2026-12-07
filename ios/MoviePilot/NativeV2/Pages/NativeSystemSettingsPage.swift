@@ -16,6 +16,10 @@ struct NativeSystemSettingsPage: View {
   @State private var isSaving = false
   @State private var attempt = 0
   @State private var feedback: NativeSettingsFeedback?
+  @State private var serverUpdateStatus: NativeSystemUpdateStatus?
+  @State private var showServerUpdate = false
+  @Environment(\.scenePhase) private var scenePhase
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
 
   /// 连续渐变背景、弱化层次分组玻璃卡（网络与代理、媒体与元数据、性能订阅、更新与日志）与原生保存按钮。
   var body: some View {
@@ -68,6 +72,18 @@ struct NativeSystemSettingsPage: View {
       }
     }
     .task(id: attempt) { await load(forceRefresh: attempt > 0) }
+    .task { await loadServerUpdateStatus() }
+    .onChange(of: scenePhase) { phase in
+      if phase == .active {
+        Task { await loadServerUpdateStatus() }
+      }
+    }
+    .sheet(
+      isPresented: $showServerUpdate,
+      onDismiss: { Task { await loadServerUpdateStatus() } }
+    ) {
+      NativeServerUpdateSheet(session: session)
+    }
   }
 
   /// 当前草稿相对已载入快照是否存在变更。
@@ -124,7 +140,7 @@ struct NativeSystemSettingsPage: View {
     Divider().overlay(.primary.opacity(0.08))
   }
 
-  /// 统一文本输入配置行（适合代理地址、域名、镜像源等较长配置）。
+  /// 统一文本输入配置行（无内嵌边框，与设置页分组列表 1:1 对齐）。
   private func textSettingRow(
     title: String,
     placeholder: String,
@@ -132,32 +148,67 @@ struct NativeSystemSettingsPage: View {
     isURL: Bool = true,
     id: String
   ) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
+    HStack(spacing: 12) {
       Text(title)
-        .font(.subheadline)
-        .foregroundStyle(.primary.opacity(0.84))
+        .font(.body)
+        .foregroundStyle(.primary)
+        .layoutPriority(1)
+      Spacer(minLength: 8)
       TextField(
         placeholder,
         text: text,
-        prompt: Text(placeholder).foregroundColor(.secondary.opacity(0.75))
+        prompt: Text(placeholder).foregroundColor(.secondary.opacity(0.7))
       )
-      .font(.footnote.monospaced())
-      .foregroundStyle(.primary.opacity(0.88))
+      .textFieldStyle(.plain)
+      .font(.subheadline)
+      .foregroundStyle(.primary)
+      .multilineTextAlignment(.trailing)
       .textInputAutocapitalization(.never)
       .autocorrectionDisabled()
       .keyboardType(isURL ? .URL : .default)
-      .padding(.horizontal, 10)
-      .padding(.vertical, 8)
-      .background {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-          .fill(.primary.opacity(0.06))
-          .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .strokeBorder(.primary.opacity(0.10), lineWidth: 0.6)
-          }
-      }
       .accessibilityIdentifier(id)
     }
+    .frame(minHeight: 30)
+  }
+
+  /// 统一下拉菜单配置行（无边框，带 `.buttonStyle(.plain)` 保持高清晰文字对比度）。
+  private func menuSettingRow(
+    title: String,
+    value: String,
+    options: [(value: String, label: String)],
+    selection: Binding<String>,
+    id: String
+  ) -> some View {
+    Menu {
+      ForEach(options, id: \.value) { item in
+        Button {
+          selection.wrappedValue = item.value
+        } label: {
+          if selection.wrappedValue == item.value {
+            Label(item.label, systemImage: "checkmark")
+          } else {
+            Text(item.label)
+          }
+        }
+      }
+    } label: {
+      HStack(spacing: 10) {
+        Text(title)
+          .font(.body)
+          .foregroundStyle(.primary)
+        Spacer(minLength: 8)
+        Text(value)
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+        Image(systemName: "chevron.up.chevron.down")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(.secondary.opacity(0.65))
+      }
+      .frame(minHeight: 30)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier(id)
   }
 
   /// 统一切换开关行。
@@ -167,8 +218,8 @@ struct NativeSystemSettingsPage: View {
     id: String
   ) -> some View {
     Toggle(title, isOn: isOn)
-      .font(.subheadline)
-      .foregroundStyle(.primary.opacity(0.84))
+      .font(.body)
+      .foregroundStyle(.primary)
       .tint(NativeAppearanceStore.shared.accentColor)
       .accessibilityIdentifier(id)
   }
@@ -237,26 +288,22 @@ struct NativeSystemSettingsPage: View {
       mutedSectionHeader("媒体与元数据")
       CinematicPanel {
         VStack(spacing: 14) {
-          HStack {
-            Text("主识别来源").font(.subheadline).foregroundStyle(.primary.opacity(0.84))
-            Spacer()
-            Picker("主识别来源", selection: $draft.recognizeSource) {
-              Text("TheMovieDB").tag("themoviedb")
-              Text("豆瓣").tag("douban")
-            }
-            .tint(.secondary)
-            .accessibilityIdentifier("native-settings-recognize-source")
-          }
-          rowDivider
-          HStack {
-            Text("搜索数据源").font(.subheadline).foregroundStyle(.primary.opacity(0.84))
-            Spacer()
-            Picker("搜索数据源", selection: $draft.searchSource) {
-              Text("TheMovieDB").tag("themoviedb")
-              Text("豆瓣").tag("douban")
-            }
-            .tint(.secondary)
-            .accessibilityIdentifier("native-settings-search-source")
+          menuSettingRow(
+            title: "主识别来源",
+            value: draft.recognizeSource == "douban" ? "豆瓣" : "TheMovieDB",
+            options: [("themoviedb", "TheMovieDB"), ("douban", "豆瓣")],
+            selection: $draft.recognizeSource,
+            id: "native-settings-recognize-source"
+          )
+          if policyStore.isResourceSearchEnabled {
+            rowDivider
+            menuSettingRow(
+              title: "搜索数据源",
+              value: draft.searchSource == "douban" ? "豆瓣" : "TheMovieDB",
+              options: [("themoviedb", "TheMovieDB"), ("douban", "豆瓣")],
+              selection: $draft.searchSource,
+              id: "native-settings-search-source"
+            )
           }
           rowDivider
           textSettingRow(
@@ -313,17 +360,16 @@ struct NativeSystemSettingsPage: View {
       mutedSectionHeader("性能、订阅与同步")
       CinematicPanel {
         VStack(spacing: 14) {
-          HStack {
-            Text("订阅模式").font(.subheadline).foregroundStyle(.primary.opacity(0.84))
-            Spacer()
-            Picker("订阅模式", selection: $draft.subscribeMode) {
-              Text("站点爬虫").tag("spider")
-              Text("RSS 订阅").tag("rss")
-            }
-            .tint(.secondary)
-            .accessibilityIdentifier("native-settings-subscribe-mode")
+          if policyStore.isResourceSearchEnabled {
+            menuSettingRow(
+              title: "订阅模式",
+              value: draft.subscribeMode == "rss" ? "RSS 订阅" : "站点爬虫",
+              options: [("spider", "站点爬虫"), ("rss", "RSS 订阅")],
+              selection: $draft.subscribeMode,
+              id: "native-settings-subscribe-mode"
+            )
+            rowDivider
           }
-          rowDivider
           Stepper(value: $draft.subscribeRssInterval, in: 5...720, step: 5) {
             HStack {
               Text("订阅刷新周期").font(.subheadline).foregroundStyle(.primary.opacity(0.84))
@@ -343,22 +389,24 @@ struct NativeSystemSettingsPage: View {
                 .foregroundStyle(.secondary)
             }
           }
-          rowDivider
-          HStack {
-            Text("种子标签").font(.subheadline).foregroundStyle(.primary.opacity(0.84))
-            Spacer()
-            TextField(
-              "MOVIEPILOT",
-              text: $draft.torrentTag,
-              prompt: Text("MOVIEPILOT").foregroundColor(.secondary)
-            )
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.trailing)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .frame(maxWidth: 160)
-            .accessibilityIdentifier("native-settings-torrent-tag")
+          if policyStore.isResourceSearchEnabled {
+            rowDivider
+            HStack {
+              Text("种子标签").font(.subheadline).foregroundStyle(.primary.opacity(0.84))
+              Spacer()
+              TextField(
+                "MOVIEPILOT",
+                text: $draft.torrentTag,
+                prompt: Text("MOVIEPILOT").foregroundColor(.secondary)
+              )
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+              .multilineTextAlignment(.trailing)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+              .frame(maxWidth: 160)
+              .accessibilityIdentifier("native-settings-torrent-tag")
+            }
           }
           rowDivider
           Stepper(value: $draft.transferThreads, in: 1...16) {
@@ -399,31 +447,54 @@ struct NativeSystemSettingsPage: View {
       mutedSectionHeader("更新与日志")
       CinematicPanel {
         VStack(spacing: 14) {
-          toggleSettingRow(
-            "自动检查站点资源更新",
-            isOn: $draft.autoUpdateResource,
-            id: "native-settings-auto-update-resource"
-          )
-          rowDivider
+          if policyStore.isResourceSearchEnabled {
+            toggleSettingRow(
+              "自动检查站点资源更新",
+              isOn: $draft.autoUpdateResource,
+              id: "native-settings-auto-update-resource"
+            )
+            rowDivider
+          }
           toggleSettingRow(
             "自动检查主程序版本更新",
             isOn: $draft.moviePilotAutoUpdate,
             id: "native-settings-auto-update-app"
           )
           rowDivider
+          Button {
+            showServerUpdate = true
+          } label: {
+            HStack(spacing: 10) {
+              Image(systemName: "arrow.down.circle")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+              VStack(alignment: .leading, spacing: 2) {
+                Text("服务器更新")
+                  .font(.subheadline)
+                  .foregroundStyle(.primary.opacity(0.84))
+                Text(serverUpdateSubtitle)
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              }
+              Spacer(minLength: 0)
+              Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("native-settings-server-update")
+          rowDivider
           toggleSettingRow("调试模式", isOn: $draft.debug, id: "native-settings-debug")
           rowDivider
-          HStack {
-            Text("日志级别").font(.subheadline).foregroundStyle(.primary.opacity(0.84))
-            Spacer()
-            Picker("日志级别", selection: $draft.logLevel) {
-              ForEach(["DEBUG", "INFO", "WARNING", "ERROR"], id: \.self) { level in
-                Text(level).tag(level)
-              }
-            }
-            .tint(.secondary)
-            .accessibilityIdentifier("native-settings-log-level")
-          }
+          menuSettingRow(
+            title: "日志级别",
+            value: draft.logLevel,
+            options: ["DEBUG", "INFO", "WARNING", "ERROR"].map { ($0, $0) },
+            selection: $draft.logLevel,
+            id: "native-settings-log-level"
+          )
           if !draft.timezone.isEmpty {
             rowDivider
             HStack {
@@ -517,6 +588,23 @@ struct NativeSystemSettingsPage: View {
     }
   }
 
+  /// 服务器更新入口副标题，完全跟随服务端状态，不在客户端本地判断版本。
+  private var serverUpdateSubtitle: String {
+    serverUpdateStatus?.entrySummary(resourceSearchEnabled: policyStore.isResourceSearchEnabled)
+      ?? "检查服务端版本与更新"
+  }
+
+  /// 自动读取服务端后台检查结果；读取失败时保持静默，入口仍可打开查看原因。
+  private func loadServerUpdateStatus() async {
+    do {
+      serverUpdateStatus = try await NativeSystemUpdateAPI.status(session: session)
+    } catch is CancellationError {
+      return
+    } catch {
+      return
+    }
+  }
+
   /// 仅将已修改的白名单字段单次提交到 `POST /api/v1/system/env`，不自动重试。
   private func save() async {
     guard hasChanges else { return }
@@ -531,6 +619,12 @@ struct NativeSystemSettingsPage: View {
       try Task.checkCancellation()
       loaded = draft
       NativePageDataCache.shared.set(draft, for: "systemSettings|env", session: session)
+      NativeGlobalImageSettingsStore.shared.applySystemEnvUpdate(
+        globalImageCache: draft.globalImageCache,
+        tmdbImageDomain: draft.tmdbImageDomain,
+        bangumiProxyEnable: draft.bangumiProxyEnable,
+        for: session
+      )
       feedback = NativeSettingsFeedback(isError: false, message: "系统设置已保存。")
     } catch is CancellationError {
       return
@@ -841,5 +935,857 @@ private struct NativeSystemEnvSnapshot: Equatable {
     if debug != baseline.debug { payload["DEBUG"] = debug }
     if logLevel != baseline.logLevel { payload["LOG_LEVEL"] = logLevel }
     return payload
+  }
+}
+
+/// 服务端单类更新状态（主程序或站点资源），由服务端后台检查维护。
+struct NativeSystemUpdateItem: Decodable, Sendable {
+  let type: String
+  let state: String
+  let currentVersion: String?
+  let version: String?
+  let frontendVersion: String?
+  let currentAuthVersion: String?
+  let authVersion: String?
+  let currentIndexerVersion: String?
+  let indexerVersion: String?
+  let releaseName: String?
+  let releaseNotes: String?
+  let publishedAt: String?
+  let checkedAt: String?
+  let downloadedBytes: Int?
+  let totalBytes: Int?
+  let progress: Int?
+  let error: String?
+  let canUpdate: Bool?
+  let canInstall: Bool?
+
+  enum CodingKeys: String, CodingKey {
+    case type, state, version, progress, error
+    case currentVersion = "current_version"
+    case frontendVersion = "frontend_version"
+    case currentAuthVersion = "current_auth_version"
+    case authVersion = "auth_version"
+    case currentIndexerVersion = "current_indexer_version"
+    case indexerVersion = "indexer_version"
+    case releaseName = "release_name"
+    case releaseNotes = "release_notes"
+    case publishedAt = "published_at"
+    case checkedAt = "checked_at"
+    case downloadedBytes = "downloaded_bytes"
+    case totalBytes = "total_bytes"
+    case canUpdate = "can_update"
+    case canInstall = "can_install"
+  }
+}
+
+/// 服务器后台更新聚合状态，App 只读取服务端状态，不自行判断版本。
+struct NativeSystemUpdateStatus: Decodable, Sendable {
+  let supportsBatchUpdate: Bool?
+  let autoUpdate: Bool?
+  let autoUpdateResource: Bool?
+  let state: String
+  let currentVersion: String
+  let version: String?
+  let frontendVersion: String?
+  let releaseName: String?
+  let releaseNotes: String?
+  let publishedAt: String?
+  let checkedAt: String?
+  let downloadedBytes: Int?
+  let totalBytes: Int?
+  let progress: Int?
+  let error: String?
+  let canUpdate: Bool?
+  let canInstall: Bool?
+  let updates: [NativeSystemUpdateItem]?
+
+  enum CodingKeys: String, CodingKey {
+    case state, version, progress, error, updates
+    case supportsBatchUpdate = "supports_batch_update"
+    case autoUpdate = "auto_update"
+    case autoUpdateResource = "auto_update_resource"
+    case currentVersion = "current_version"
+    case frontendVersion = "frontend_version"
+    case releaseName = "release_name"
+    case releaseNotes = "release_notes"
+    case publishedAt = "published_at"
+    case checkedAt = "checked_at"
+    case downloadedBytes = "downloaded_bytes"
+    case totalBytes = "total_bytes"
+    case canUpdate = "can_update"
+    case canInstall = "can_install"
+  }
+
+  /// 主程序更新项。
+  var applicationUpdate: NativeSystemUpdateItem? {
+    (updates ?? []).first { $0.type == "application" }
+  }
+
+  /// 站点资源更新项。
+  var resourcesUpdate: NativeSystemUpdateItem? {
+    (updates ?? []).first { $0.type == "resources" }
+  }
+
+  /// 规范化服务端版本号前缀：已带 `v`/`V` 时不再重复拼接，空值返回 `--`。
+  static func formattedVersion(_ raw: String?) -> String {
+    let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "--" }
+    if trimmed.hasPrefix("v") { return trimmed }
+    if trimmed.hasPrefix("V") { return "v" + trimmed.dropFirst() }
+    return "v\(trimmed)"
+  }
+
+  /// 设置入口统一展示的状态摘要，完全依据服务端返回的聚合状态生成。
+  var entrySummary: String {
+    entrySummary(resourceSearchEnabled: true)
+  }
+
+  /// 按站点资源策略过滤后的设置入口状态摘要，避免关闭资源搜索时泄露站点资源状态。
+  func entrySummary(resourceSearchEnabled: Bool) -> String {
+    let plan = NativeServerUpdatePlan.resolve(
+      status: self,
+      resourceSearchEnabled: resourceSearchEnabled
+    )
+    let ver = Self.formattedVersion(plan.currentVersion)
+    switch plan.state {
+    case "available":
+      return "\(ver) · 有可用更新"
+    case "downloading":
+      return "正在下载更新 \(plan.progress)%"
+    case "ready":
+      if let targetVersion = plan.targetVersion, !targetVersion.isEmpty {
+        return "待安装 · \(Self.formattedVersion(targetVersion))"
+      }
+      return "更新包已就绪 · 待安装"
+    case "installing":
+      return "正在安装更新…"
+    case "failed":
+      return "更新失败 · 点击查看"
+    default:
+      return "\(ver) · 已是最新"
+    }
+  }
+}
+
+/// 单卡片服务器更新聚合视图模型：合并主程序与站点资源状态，并在多类均有更新时走合并目标同时更新。
+struct NativeServerUpdatePlan: Sendable {
+  let state: String
+  let currentVersion: String
+  let targetVersion: String?
+  let progress: Int
+  let downloadedBytes: Int
+  let totalBytes: Int
+  let downloadSizeBytes: Int
+  let downloadTarget: String?
+  let installTarget: String?
+  let updatesBoth: Bool
+  let error: String?
+  let releaseNotes: String?
+
+  /// 根据服务端状态快照与资源搜索策略计算单卡片的统一展示与操作目标。
+  static func resolve(
+    status: NativeSystemUpdateStatus,
+    resourceSearchEnabled: Bool
+  ) -> NativeServerUpdatePlan {
+    let app = status.applicationUpdate
+    let resources = resourceSearchEnabled ? status.resourcesUpdate : nil
+    let visibleItems: [NativeSystemUpdateItem] = [app, resources].compactMap { $0 }
+    let supportsBatch = status.supportsBatchUpdate == true
+    let currentVersion =
+      !(app?.currentVersion ?? "").isEmpty
+      ? (app?.currentVersion ?? status.currentVersion)
+      : status.currentVersion
+
+    let state: String
+    if visibleItems.isEmpty {
+      state = status.state
+    } else if visibleItems.contains(where: { $0.state == "installing" }) {
+      state = "installing"
+    } else if visibleItems.contains(where: { $0.state == "downloading" }) {
+      state = "downloading"
+    } else if visibleItems.contains(where: { $0.state == "failed" }) {
+      state = "failed"
+    } else if visibleItems.contains(where: { $0.state == "available" }) {
+      state = "available"
+    } else if visibleItems.contains(where: { $0.state == "ready" }) {
+      state = "ready"
+    } else {
+      state = "idle"
+    }
+
+    let needsDownload = visibleItems.filter { $0.state == "available" || $0.state == "failed" }
+    let readyItems = visibleItems.filter { $0.state == "ready" }
+
+    let downloadTarget: String?
+    if visibleItems.isEmpty {
+      downloadTarget = (state == "available" || state == "failed") ? "application" : nil
+    } else if needsDownload.count >= 2 {
+      downloadTarget = supportsBatch ? "all" : "application"
+    } else {
+      downloadTarget = needsDownload.first?.type
+    }
+
+    let installTarget: String?
+    if visibleItems.isEmpty {
+      installTarget = state == "ready" ? "application" : nil
+    } else if !needsDownload.isEmpty {
+      installTarget = nil
+    } else if readyItems.count >= 2 {
+      installTarget = supportsBatch ? "all" : "application"
+    } else {
+      installTarget = readyItems.first?.type
+    }
+
+    let activeCount = visibleItems.filter { $0.state != "idle" }.count
+    let updatesBoth = resourceSearchEnabled && supportsBatch && activeCount >= 2
+
+    let downloadedBytes: Int
+    let totalBytes: Int
+    let progress: Int
+    if !resourceSearchEnabled, let app {
+      downloadedBytes = app.downloadedBytes ?? status.downloadedBytes ?? 0
+      totalBytes = app.totalBytes ?? status.totalBytes ?? 0
+      progress = app.progress ?? status.progress ?? 0
+    } else {
+      downloadedBytes = status.downloadedBytes ?? 0
+      totalBytes = status.totalBytes ?? 0
+      progress = status.progress ?? 0
+    }
+
+    let downloadSizeBytes: Int
+    if visibleItems.isEmpty {
+      downloadSizeBytes = max(0, status.totalBytes ?? 0)
+    } else {
+      downloadSizeBytes = needsDownload.reduce(0) { $0 + max(0, $1.totalBytes ?? 0) }
+    }
+
+    let error: String?
+    if !resourceSearchEnabled {
+      error =
+        (app?.error?.isEmpty == false ? app?.error : nil)
+        ?? (visibleItems.isEmpty && status.error?.isEmpty == false ? status.error : nil)
+    } else {
+      error =
+        visibleItems.first(where: { $0.error?.isEmpty == false })?.error
+        ?? (status.error?.isEmpty == false ? status.error : nil)
+    }
+
+    let appNotes = (app?.releaseNotes ?? status.releaseNotes ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let resNotes = (resources?.releaseNotes ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let releaseNotes: String?
+    if !appNotes.isEmpty && !resNotes.isEmpty {
+      releaseNotes = "【主程序】\n\(appNotes)\n\n【站点资源】\n\(resNotes)"
+    } else if !appNotes.isEmpty {
+      releaseNotes = appNotes
+    } else if !resNotes.isEmpty {
+      releaseNotes = resNotes
+    } else {
+      releaseNotes = nil
+    }
+
+    let targetVersion: String?
+    if let appVer = app?.version, !appVer.isEmpty {
+      targetVersion = appVer
+    } else if let topVer = status.version, !topVer.isEmpty,
+      !resourceSearchEnabled || resources?.state != "ready"
+    {
+      targetVersion = topVer
+    } else {
+      targetVersion = nil
+    }
+
+    return NativeServerUpdatePlan(
+      state: state,
+      currentVersion: currentVersion,
+      targetVersion: targetVersion,
+      progress: progress,
+      downloadedBytes: downloadedBytes,
+      totalBytes: totalBytes,
+      downloadSizeBytes: downloadSizeBytes,
+      downloadTarget: downloadTarget,
+      installTarget: installTarget,
+      updatesBoth: updatesBoth,
+      error: error,
+      releaseNotes: releaseNotes
+    )
+  }
+}
+
+/// 服务端统一响应包装，更新动作需要保留顶层 message。
+private struct NativeSystemUpdateEnvelope: Decodable, Sendable {
+  let success: Bool
+  let message: String?
+  let data: NativeSystemUpdateStatus?
+}
+
+/// 更新接口错误，直接展示服务端返回的提示。
+private enum NativeSystemUpdateError: LocalizedError {
+  case failed(String)
+
+  var errorDescription: String? {
+    switch self {
+    case .failed(let message):
+      return message
+    }
+  }
+}
+
+/// 服务器更新接口：检查、下载与安装全部由服务端执行，客户端不直接访问 GitHub。
+enum NativeSystemUpdateAPI {
+  static func status(session: NativeSession) async throws -> NativeSystemUpdateStatus {
+    try await request(
+      session: session,
+      path: ["system", "update", "status"],
+      method: .get,
+      target: nil
+    )
+  }
+
+  static func check(session: NativeSession) async throws -> NativeSystemUpdateStatus {
+    try await request(
+      session: session,
+      path: ["system", "update", "check"],
+      method: .post,
+      target: nil
+    )
+  }
+
+  static func download(target: String, session: NativeSession) async throws
+    -> NativeSystemUpdateStatus
+  {
+    try await request(
+      session: session,
+      path: ["system", "update", "download"],
+      method: .post,
+      target: target
+    )
+  }
+
+  static func install(target: String, session: NativeSession) async throws -> String {
+    let body = try JSONSerialization.data(withJSONObject: ["target": target])
+    let endpoint = try APIEndpoint(
+      path: ["system", "update", "install"],
+      method: .post,
+      body: body,
+      responseContract: .payload
+    )
+    let envelope = try await session.request(endpoint, as: NativeSystemUpdateEnvelope.self).value
+    guard envelope.success else {
+      throw NativeSystemUpdateError.failed(envelope.message ?? "安装失败")
+    }
+    if let message = envelope.message, !message.isEmpty {
+      return message
+    }
+    return "已触发重启安装"
+  }
+
+  private static func request(
+    session: NativeSession,
+    path: [String],
+    method: APIMethod,
+    target: String?
+  ) async throws -> NativeSystemUpdateStatus {
+    let body: Data?
+    if let target {
+      body = try JSONSerialization.data(withJSONObject: ["target": target])
+    } else if method == .post {
+      body = try JSONSerialization.data(withJSONObject: [String: Any]())
+    } else {
+      body = nil
+    }
+    let endpoint = try APIEndpoint(
+      path: path,
+      method: method,
+      body: body,
+      responseContract: .payload
+    )
+    let envelope = try await session.request(endpoint, as: NativeSystemUpdateEnvelope.self).value
+    guard envelope.success, let status = envelope.data else {
+      throw NativeSystemUpdateError.failed(envelope.message ?? "服务器更新操作失败")
+    }
+    return status
+  }
+}
+
+/// 服务器更新半屏面板：单卡片聚合展示主程序与站点资源版本，统一检测与同时更新，所有操作转交服务端。
+@MainActor
+struct NativeServerUpdateSheet: View {
+  let session: NativeSession
+
+  @Environment(\.dismiss) private var dismiss
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
+  @State private var status: NativeSystemUpdateStatus?
+  @State private var isLoading = true
+  @State private var errorMessage: String?
+  @State private var busyLabel: String?
+  @State private var toast: String?
+  @State private var confirmTarget: String?
+  @State private var pollTask: Task<Void, Never>?
+  @State private var notesExpanded = false
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          if let toast {
+            banner(toast, isError: false)
+          }
+          unifiedCard
+          Text("状态来自服务端检查结果；下载与安装均由服务端执行，安装会重启服务并短暂断连。")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
+        }
+        .padding(.horizontal, CinematicStyle.margin)
+        .padding(.vertical, 16)
+        .frame(maxWidth: 820)
+        .frame(maxWidth: .infinity)
+      }
+      .scrollIndicators(.hidden)
+      .navigationTitle("服务器更新")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("完成") { dismiss() }
+        }
+      }
+      .task { await reload(showLoading: true) }
+      .onChange(of: policyStore.isResourceSearchEnabled) { enabled in
+        if !enabled && (confirmTarget == "resources" || confirmTarget == "all") {
+          confirmTarget = nil
+        }
+      }
+      .onDisappear { pollTask?.cancel() }
+      .alert("确认安装更新？", isPresented: installAlertBinding) {
+        Button("取消", role: .cancel) { confirmTarget = nil }
+        Button("重启并安装", role: .destructive) {
+          if let target = confirmTarget {
+            Task { await install(target) }
+          }
+        }
+      } message: {
+        Text(installConfirmMessage)
+      }
+    }
+  }
+
+  private var installAlertBinding: Binding<Bool> {
+    Binding(
+      get: { confirmTarget != nil },
+      set: { if !$0 { confirmTarget = nil } }
+    )
+  }
+
+  private var installConfirmMessage: String {
+    if confirmTarget == "all" && policyStore.isResourceSearchEnabled {
+      return "将重启服务并一次性安装主程序与站点资源更新，重启期间会短暂断连。"
+    }
+    if confirmTarget == "resources" {
+      return "将重启服务并安装站点资源更新，重启期间会短暂断连。"
+    }
+    return "将重启服务并安装主程序更新，重启期间会短暂断连。"
+  }
+
+  /// 唯一聚合更新卡片：顶部状态、版本号、各组件明细、更新日志、进度条与统一主操作按钮。
+  @ViewBuilder
+  private var unifiedCard: some View {
+    CinematicPanel {
+      if isLoading && status == nil {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(spacing: 8) {
+            Circle().fill(NativeTheme.success).frame(width: 8, height: 8)
+            Text("MoviePilot 服务器").font(.subheadline.weight(.medium))
+            Spacer(minLength: 0)
+          }
+          HStack(spacing: 8) {
+            ProgressView()
+            Text("正在读取服务端更新状态…").font(.footnote).foregroundStyle(.secondary)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      } else if let status {
+        let plan = NativeServerUpdatePlan.resolve(
+          status: status,
+          resourceSearchEnabled: policyStore.isResourceSearchEnabled
+        )
+        let app = status.applicationUpdate
+        let resources = policyStore.isResourceSearchEnabled ? status.resourcesUpdate : nil
+        VStack(alignment: .leading, spacing: 14) {
+          HStack(spacing: 8) {
+            Circle().fill(stateColor(plan.state)).frame(width: 8, height: 8)
+            Text("MoviePilot 服务器").font(.subheadline.weight(.medium))
+            Spacer(minLength: 0)
+            statusBadge(plan.state)
+          }
+
+          VStack(alignment: .leading, spacing: 6) {
+            Text(NativeSystemUpdateStatus.formattedVersion(plan.currentVersion))
+              .font(.title2.weight(.bold))
+              .monospacedDigit()
+            HStack(spacing: 8) {
+              Text("上次检查：\(formatTime(status.checkedAt))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              Spacer(minLength: 0)
+              Text(status.autoUpdate == true ? "自动检查已开启" : "自动检查未开启")
+                .font(.caption)
+                .foregroundStyle(status.autoUpdate == true ? Color.accentColor : .secondary)
+            }
+          }
+
+          Divider().opacity(0.45)
+
+          VStack(spacing: 8) {
+            let appCurrent =
+              (app?.currentVersion?.isEmpty == false)
+              ? app?.currentVersion : status.currentVersion
+            versionRow(
+              "主程序后端",
+              versionText(current: appCurrent, target: app?.version),
+              highlighted: hasVersionUpgrade(current: appCurrent, target: app?.version)
+            )
+            versionRow(
+              "配套前端",
+              frontendText(app),
+              highlighted: !(app?.frontendVersion ?? "").isEmpty
+            )
+            if policyStore.isResourceSearchEnabled {
+              versionRow(
+                "认证资源",
+                versionText(current: resources?.currentAuthVersion, target: resources?.authVersion),
+                highlighted: hasVersionUpgrade(
+                  current: resources?.currentAuthVersion, target: resources?.authVersion
+                )
+              )
+              versionRow(
+                "索引资源",
+                versionText(
+                  current: resources?.currentIndexerVersion, target: resources?.indexerVersion
+                ),
+                highlighted: hasVersionUpgrade(
+                  current: resources?.currentIndexerVersion, target: resources?.indexerVersion
+                )
+              )
+            }
+          }
+
+          if let notes = plan.releaseNotes, !notes.isEmpty {
+            Divider().opacity(0.45)
+            Button {
+              notesExpanded.toggle()
+            } label: {
+              HStack {
+                Text("更新内容").font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Image(systemName: notesExpanded ? "chevron.up" : "chevron.down")
+                  .font(.caption2.weight(.semibold))
+                  .foregroundStyle(.secondary)
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("native-server-update-notes")
+            if notesExpanded {
+              ScrollView {
+                Text(notes)
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .padding(10)
+              }
+              .frame(maxHeight: 200)
+              .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+            }
+          }
+
+          if plan.state == "downloading" {
+            VStack(alignment: .leading, spacing: 6) {
+              ProgressView(value: Double(plan.progress), total: 100)
+              HStack {
+                Text("\(byteText(plan.downloadedBytes)) / \(byteText(plan.totalBytes))")
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Text("\(plan.progress)%")
+                  .font(.caption.monospacedDigit())
+                  .foregroundStyle(Color.accentColor)
+              }
+            }
+          }
+
+          if let displayError = errorMessage ?? plan.error, !displayError.isEmpty {
+            Text(displayError).font(.caption).foregroundStyle(NativeTheme.danger)
+          }
+
+          actionSection(plan)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      } else if let errorMessage {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(spacing: 8) {
+            Circle().fill(NativeTheme.danger).frame(width: 8, height: 8)
+            Text("MoviePilot 服务器").font(.subheadline.weight(.medium))
+            Spacer(minLength: 0)
+            statusBadge("failed")
+          }
+          Text(errorMessage).font(.caption).foregroundStyle(NativeTheme.danger)
+          Button {
+            Task { await reload(showLoading: true) }
+          } label: {
+            Text("检测更新").frame(maxWidth: .infinity)
+          }
+          .buttonStyle(.bordered)
+          .disabled(busyLabel != nil)
+          .accessibilityIdentifier("native-server-update-check")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+  }
+
+  /// 卡片底部唯一操作区：无更新时仅展示检测按钮；有更新时一键同时下载/安装并保留轻量重新检测。
+  @ViewBuilder
+  private func actionSection(_ plan: NativeServerUpdatePlan) -> some View {
+    VStack(spacing: 8) {
+      if plan.state == "available", let target = plan.downloadTarget {
+        Button {
+          Task { await download(target: target, label: downloadLabel(plan)) }
+        } label: {
+          Text(downloadLabel(plan)).frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(busyLabel != nil)
+        .accessibilityIdentifier("native-server-update-action")
+        secondaryRecheckButton
+      } else if plan.state == "downloading" {
+        Button("下载中 \(plan.progress)%") {}
+          .buttonStyle(.bordered)
+          .disabled(true)
+          .frame(maxWidth: .infinity)
+      } else if plan.state == "ready", let target = plan.installTarget {
+        Button {
+          confirmTarget = target
+        } label: {
+          Text("立即重启安装").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(busyLabel != nil)
+        .accessibilityIdentifier("native-server-update-action")
+        Text("重启期间服务会短暂中断，完成后自动恢复新版本。")
+          .font(.caption2)
+          .foregroundStyle(NativeTheme.warning)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        secondaryRecheckButton
+      } else if plan.state == "installing" {
+        Button("正在安装…") {}
+          .buttonStyle(.bordered)
+          .disabled(true)
+          .frame(maxWidth: .infinity)
+      } else if plan.state == "failed", let target = plan.downloadTarget {
+        Button {
+          Task { await download(target: target, label: "重试下载") }
+        } label: {
+          Text("重试下载").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(busyLabel != nil)
+        .accessibilityIdentifier("native-server-update-action")
+        secondaryRecheckButton
+      } else {
+        Button {
+          Task { await check() }
+        } label: {
+          Text(busyLabel == "检测更新" ? "正在检测…" : "检测更新")
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .disabled(busyLabel != nil)
+        .accessibilityIdentifier("native-server-update-check")
+      }
+    }
+  }
+
+  private var secondaryRecheckButton: some View {
+    Button {
+      Task { await check() }
+    } label: {
+      Text(busyLabel == "检测更新" ? "正在检测…" : "重新检测")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 4)
+    }
+    .buttonStyle(.plain)
+    .disabled(busyLabel != nil)
+    .accessibilityIdentifier("native-server-update-check")
+  }
+
+  private func statusBadge(_ state: String) -> some View {
+    Text(stateLabel(state))
+      .font(.caption.weight(.medium))
+      .padding(.horizontal, 8)
+      .padding(.vertical, 3)
+      .background(stateColor(state).opacity(0.16), in: Capsule())
+      .foregroundStyle(stateColor(state))
+  }
+
+  private func versionRow(
+    _ label: String, _ value: String, highlighted: Bool = false
+  ) -> some View {
+    HStack {
+      Text(label).font(.caption).foregroundStyle(.secondary)
+      Spacer(minLength: 0)
+      Text(value)
+        .font(.caption.monospacedDigit().weight(highlighted ? .medium : .regular))
+        .foregroundStyle(highlighted ? Color.accentColor : .primary)
+    }
+  }
+
+  private func banner(_ message: String, isError: Bool) -> some View {
+    HStack(spacing: 8) {
+      Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+        .foregroundStyle(isError ? NativeTheme.danger : NativeTheme.success)
+      Text(message).font(.caption).foregroundStyle(.primary.opacity(0.9))
+      Spacer(minLength: 0)
+    }
+    .padding(10)
+    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+  }
+
+  private func reload(showLoading: Bool) async {
+    if showLoading { isLoading = true }
+    do {
+      status = try await NativeSystemUpdateAPI.status(session: session)
+      errorMessage = nil
+    } catch is CancellationError {
+      return
+    } catch {
+      if status == nil { errorMessage = error.localizedDescription }
+    }
+    isLoading = false
+    startPollingIfNeeded()
+  }
+
+  private func check() async {
+    await run("检测更新") { try await NativeSystemUpdateAPI.check(session: session) }
+  }
+
+  private func download(target: String, label: String) async {
+    await run(label) {
+      try await NativeSystemUpdateAPI.download(target: target, session: session)
+    }
+  }
+
+  private func install(_ target: String) async {
+    guard busyLabel == nil else { return }
+    busyLabel = "安装更新"
+    defer { busyLabel = nil }
+    do {
+      toast = try await NativeSystemUpdateAPI.install(target: target, session: session)
+      errorMessage = nil
+    } catch is CancellationError {
+      return
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  private func run(
+    _ label: String,
+    _ operation: @escaping () async throws -> NativeSystemUpdateStatus
+  ) async {
+    guard busyLabel == nil else { return }
+    busyLabel = label
+    defer { busyLabel = nil }
+    do {
+      status = try await operation()
+      errorMessage = nil
+      startPollingIfNeeded()
+    } catch is CancellationError {
+      return
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  /// 下载中每 2 秒刷新一次服务端状态，结束或离开页面即停止。
+  private func startPollingIfNeeded() {
+    pollTask?.cancel()
+    guard let status, isDownloading(status) else { return }
+    pollTask = Task {
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(2))
+        if Task.isCancelled { return }
+        guard let next = try? await NativeSystemUpdateAPI.status(session: session) else { continue }
+        self.status = next
+        if !isDownloading(next) { return }
+      }
+    }
+  }
+
+  private func isDownloading(_ status: NativeSystemUpdateStatus) -> Bool {
+    NativeServerUpdatePlan.resolve(
+      status: status,
+      resourceSearchEnabled: policyStore.isResourceSearchEnabled
+    ).state == "downloading"
+  }
+
+  private func downloadLabel(_ plan: NativeServerUpdatePlan) -> String {
+    let base = plan.updatesBoth ? "同时下载更新" : "下载更新"
+    if plan.downloadSizeBytes > 0 {
+      return "\(base) · \(byteText(plan.downloadSizeBytes))"
+    }
+    return base
+  }
+
+  private func frontendText(_ item: NativeSystemUpdateItem?) -> String {
+    let frontend = item?.frontendVersion ?? ""
+    return frontend.isEmpty ? "随主程序" : frontend
+  }
+
+  private func hasVersionUpgrade(current: String?, target: String?) -> Bool {
+    let targetText = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !targetText.isEmpty else { return false }
+    let currentText = (current ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return targetText != currentText
+  }
+
+  private func versionText(current: String?, target: String?) -> String {
+    let currentValue = current ?? ""
+    let currentText = currentValue.isEmpty ? "--" : currentValue
+    let targetText = target ?? ""
+    return targetText.isEmpty || targetText == currentText
+      ? currentText : "\(currentText) → \(targetText)"
+  }
+
+  private func formatTime(_ raw: String?) -> String {
+    guard let raw, !raw.isEmpty else { return "--" }
+    return String(raw.replacingOccurrences(of: "T", with: " ").prefix(16))
+  }
+
+  private func byteText(_ bytes: Int?) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(max(0, bytes ?? 0)), countStyle: .file)
+  }
+
+  private func stateLabel(_ state: String) -> String {
+    switch state {
+    case "available": return "有可用更新"
+    case "downloading": return "正在下载"
+    case "ready": return "待安装"
+    case "installing": return "正在安装"
+    case "failed": return "更新失败"
+    default: return "已是最新"
+    }
+  }
+
+  private func stateColor(_ state: String) -> Color {
+    switch state {
+    case "available", "ready": return NativeTheme.warning
+    case "downloading", "installing": return Color.accentColor
+    case "failed": return NativeTheme.danger
+    default: return NativeTheme.success
+    }
   }
 }

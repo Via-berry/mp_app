@@ -70,7 +70,7 @@ private class InMemoryCookieJar : CookieJar {
  */
 class NativeHttpTransport(
     private val allowSelfSignedTls: () -> Boolean = { false },
-    @Volatile var onAuthClassified: ((decision: String, status: Int, body: String) -> Unit)? = null,
+    @Volatile var authFailureHandlerProvider: ((requestUrl: String, token: String) -> (() -> Unit)?)? = null,
     @Volatile var cfAccessTokenProvider: ((requestUrl: String) -> String?)? = null,
 ) {
     private val cookieJar = InMemoryCookieJar()
@@ -105,14 +105,18 @@ class NativeHttpTransport(
         reqBuilder.header("cf-access-token", cfToken)
     }
 
-    private fun notifyAuthDecision(token: String?, status: Int, body: String): String {
+    /** 只通知发起请求时捕获的会话，不能用返回响应时的新会话处理旧 401。 */
+    private fun notifyAuthDecision(handler: (() -> Unit)?, status: Int, body: String): String {
         val decision = RustCoreBridge.classifyAuthStatus(status, body)
-        if (!token.isNullOrBlank() && decision != "valid") {
-            onAuthClassified?.invoke(decision, status, body)
-        }
+        if (decision == "logout") handler?.invoke()
         return decision
     }
 
+    /** 发请求前固定失效处理器，登录或实例切换后由仓库判定是否仍有权注销。 */
+    private fun authFailureHandler(url: String, token: String?): (() -> Unit)? =
+        token?.takeIf { it.isNotBlank() }?.let { authFailureHandlerProvider?.invoke(url, it) }
+
+    /** 释放当前会话短效资源 Cookie。 */
     fun clearCookies() {
         cookieJar.clear()
     }
@@ -148,6 +152,7 @@ class NativeHttpTransport(
         destFile: File,
         contentType: String = "application/json; charset=utf-8",
     ): Boolean = withContext(Dispatchers.IO) {
+        val onAuthFailure = authFailureHandler(url, token)
         val reqBuilder = Request.Builder().url(url)
         if (!token.isNullOrBlank()) {
             reqBuilder.header("Authorization", "Bearer $token")
@@ -162,7 +167,7 @@ class NativeHttpTransport(
         dlClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 val errBody = resp.body?.string().orEmpty()
-                notifyAuthDecision(token, resp.code, errBody)
+                notifyAuthDecision(onAuthFailure, resp.code, errBody)
                 return@use false
             }
             val stream = resp.body?.byteStream() ?: return@use false
@@ -174,10 +179,19 @@ class NativeHttpTransport(
         }
     }
 
-    /** 构造专供 Coil 复用的同源鉴权高并发图片加载 OkHttpClient（绝不向第三方域名泄漏 Bearer 令牌）。 */
+    /**
+     * 构造专供 Coil 复用的同源鉴权高并发图片加载 OkHttpClient（绝不向第三方域名泄漏 Bearer 令牌）：
+     * - 同源图片端点收到 401（短效资源 Cookie 未预热或已过期）时自动请求一次 `/api/v1/media/source` 续签并重试；
+     * - 同源 `/plugin_icon/<file>` 在直连后端端口或前端静态目录缺失（404 / SPA HTML 回退）时，对齐 iOS 回退官方插件仓库图标，并在直连受限时继续复用后端代理；
+     * - 未开启全局图片缓存时的公开外链直连若因手机网络受限失败，自动回退一次服务端代理（`/api/v1/system/img/1?cache=false`）。
+     */
     fun buildImageClient(
         serverUrlProvider: () -> String?,
         tokenProvider: () -> String?,
+        externalFallbackUrlProvider: ((externalUrl: String) -> String?)? = null,
+        pluginIconFallbackUrlProvider: ((encodedFileName: String) -> String?)? = { encodedFileName ->
+            "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/$encodedFileName"
+        },
     ): OkHttpClient {
         val imageDispatcher = Dispatcher().apply {
             maxRequests = 48
@@ -195,6 +209,61 @@ class NativeHttpTransport(
                 val server = serverUrlProvider()
                 val token = tokenProvider()
                 val isSameOrigin = !server.isNullOrBlank() && RustCoreBridge.containsUrl(server, reqUrl)
+                if (isSameOrigin) {
+                    val firstResp = chain.proceed(original)
+                    val isImageEndpoint =
+                        reqUrl.contains("/api/v1/system/img/") ||
+                            reqUrl.contains("/api/v1/system/cache/image") ||
+                            reqUrl.contains("/api/v1/mediaserver/chapter-image")
+                    if (firstResp.code == 401 && isImageEndpoint && !server.isNullOrBlank() && !token.isNullOrBlank()) {
+                        firstResp.close()
+                        primeMediaSourceCookie(server, token)
+                        return@addInterceptor chain.proceed(original)
+                    }
+                    val isHtmlSpaFallback = firstResp.isSuccessful &&
+                        firstResp.header("Content-Type")?.lowercase()?.contains("text/html") == true
+                    if (firstResp.code == 404 || isHtmlSpaFallback) {
+                        val encodedIconName = extractSameOriginPluginIconEncodedName(server!!, original.url)
+                        val fallbackExternalUrl = encodedIconName?.let { pluginIconFallbackUrlProvider?.invoke(it) }
+                        if (!fallbackExternalUrl.isNullOrBlank()) {
+                            firstResp.close()
+                            val externalReq = original.newBuilder().url(fallbackExternalUrl).build()
+                            return@addInterceptor executeExternalWithProxyFallback(
+                                chain = chain,
+                                request = externalReq,
+                                reqUrl = fallbackExternalUrl,
+                                server = server,
+                                token = token,
+                                externalFallbackUrlProvider = externalFallbackUrlProvider,
+                                skipProxyOnNotFound = true,
+                            )
+                        }
+                    }
+                    return@addInterceptor firstResp
+                }
+
+                executeExternalWithProxyFallback(
+                    chain = chain,
+                    request = original,
+                    reqUrl = reqUrl,
+                    server = server,
+                    token = token,
+                    externalFallbackUrlProvider = externalFallbackUrlProvider,
+                    skipProxyOnNotFound = false,
+                )
+            }
+            .addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                val body = response.body ?: return@addInterceptor response
+                response.newBuilder().body(ImageResponseBody(body)).build()
+            }
+            // 网络拦截器每一跳执行；应用拦截器只执行首跳，无法隔离重定向凭据。
+            .addNetworkInterceptor { chain ->
+                val original = chain.request()
+                val reqUrl = original.url.toString()
+                val server = serverUrlProvider()
+                val token = tokenProvider()
+                val isSameOrigin = !server.isNullOrBlank() && RustCoreBridge.containsUrl(server, reqUrl)
                 val nextReq = if (isSameOrigin) {
                     val rb = original.newBuilder()
                     if (!token.isNullOrBlank()) {
@@ -203,11 +272,97 @@ class NativeHttpTransport(
                     applyCloudflareAccessHeaders(rb, reqUrl, original.header("Cookie"))
                     rb.build()
                 } else {
-                    original
+                    original.newBuilder()
+                        .removeHeader("Authorization")
+                        .removeHeader("Cookie")
+                        .removeHeader("cf-access-token")
+                        .removeHeader("CF-Access-Client-Id")
+                        .removeHeader("CF-Access-Client-Secret")
+                        .build()
                 }
                 chain.proceed(nextReq)
             }
             .build()
+    }
+
+    /** 预热或续签同源短效媒体资源 Cookie（供 `/api/v1/system/img/` 与 `/system/cache/image` 401 自动重试使用）。 */
+    private fun primeMediaSourceCookie(server: String, token: String) {
+        runCatching {
+            val primeUrl = "${server.trimEnd('/')}/api/v1/media/source"
+            val primeBuilder = Request.Builder()
+                .url(primeUrl)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+            applyCloudflareAccessHeaders(primeBuilder, primeUrl)
+            client().newCall(primeBuilder.build()).execute().close()
+        }
+    }
+
+    /** 执行外部图片直连，失败时按配置回退至当前实例的服务端图片代理接口。 */
+    private fun executeExternalWithProxyFallback(
+        chain: okhttp3.Interceptor.Chain,
+        request: Request,
+        reqUrl: String,
+        server: String?,
+        token: String?,
+        externalFallbackUrlProvider: ((externalUrl: String) -> String?)?,
+        skipProxyOnNotFound: Boolean,
+    ): okhttp3.Response {
+        fun retryViaProxy(): okhttp3.Response {
+            val fallbackUrl = externalFallbackUrlProvider?.invoke(reqUrl)
+                ?: "${server!!.trimEnd('/')}/api/v1/system/img/1?imgurl=${java.net.URLEncoder.encode(reqUrl, "UTF-8")}&cache=false"
+            val fallbackReq = request.newBuilder().url(fallbackUrl).build()
+            val retryResp = chain.proceed(fallbackReq)
+            if (retryResp.code == 401 && !server.isNullOrBlank() && !token.isNullOrBlank()) {
+                retryResp.close()
+                primeMediaSourceCookie(server, token)
+                return chain.proceed(fallbackReq)
+            }
+            return retryResp
+        }
+        return try {
+            val directResp = chain.proceed(request)
+            if (
+                directResp.isSuccessful ||
+                (skipProxyOnNotFound && directResp.code == 404) ||
+                server.isNullOrBlank() ||
+                token.isNullOrBlank()
+            ) {
+                directResp
+            } else {
+                directResp.close()
+                retryViaProxy()
+            }
+        } catch (ioe: java.io.IOException) {
+            if (server.isNullOrBlank() || token.isNullOrBlank()) throw ioe
+            retryViaProxy()
+        }
+    }
+
+    /** 从同源 `/plugin_icon/<file>` 请求中提取合法单段编码文件名，供前端静态目录缺失时安全回退官方插件图标仓库。 */
+    private fun extractSameOriginPluginIconEncodedName(server: String, url: HttpUrl): String? {
+        if (url.encodedQuery != null || url.encodedFragment != null) return null
+        val serverUrl = server.trimEnd('/').toHttpUrlOrNull() ?: return null
+        if (
+            !url.scheme.equals(serverUrl.scheme, ignoreCase = true) ||
+            !url.host.equals(serverUrl.host, ignoreCase = true) ||
+            url.port != serverUrl.port
+        ) {
+            return null
+        }
+        val baseSegments = serverUrl.encodedPathSegments.filter { it.isNotEmpty() }
+        val reqSegments = url.encodedPathSegments.filter { it.isNotEmpty() }
+        if (reqSegments.size != baseSegments.size + 2) return null
+        for (i in baseSegments.indices) {
+            if (reqSegments[i] != baseSegments[i]) return null
+        }
+        if (reqSegments[baseSegments.size] != "plugin_icon") return null
+        val encodedName = reqSegments[baseSegments.size + 1]
+        val decodedName = runCatching {
+            java.net.URLDecoder.decode(encodedName.replace("+", "%2B"), "UTF-8")
+        }.getOrNull() ?: return null
+        if (MoviePilotRepository.extractSafePluginIconFileName(decodedName) == null) return null
+        return encodedName
     }
 
     private fun buildClient(trustAll: Boolean): OkHttpClient {
@@ -243,7 +398,9 @@ class NativeHttpTransport(
         body: String? = null,
         contentType: String = "application/json; charset=utf-8",
         extraHeaders: Map<String, String> = emptyMap(),
+        readTimeoutSeconds: Long? = null,
     ): NativeHttpResponse = withContext(Dispatchers.IO) {
+        val onAuthFailure = authFailureHandler(url, token)
         val reqBuilder = Request.Builder().url(url)
         if (!token.isNullOrBlank()) {
             reqBuilder.header("Authorization", "Bearer $token")
@@ -259,10 +416,15 @@ class NativeHttpTransport(
             "PATCH" -> reqBuilder.patch(requestBody ?: "".toRequestBody(contentType.toMediaType()))
             else -> reqBuilder.method(method.uppercase(), requestBody)
         }
-        client().newCall(reqBuilder.build()).execute().use { resp ->
+        val callClient = if (readTimeoutSeconds != null) {
+            client().newBuilder().readTimeout(readTimeoutSeconds, TimeUnit.SECONDS).build()
+        } else {
+            client()
+        }
+        callClient.newCall(reqBuilder.build()).execute().use { resp ->
             val headersMap = resp.headers.names().associateWith { resp.headers[it].orEmpty() }
             val bodyText = resp.body?.string().orEmpty()
-            notifyAuthDecision(token, resp.code, bodyText)
+            notifyAuthDecision(onAuthFailure, resp.code, bodyText)
             NativeHttpResponse(
                 status = resp.code,
                 body = bodyText,
@@ -281,6 +443,7 @@ class NativeHttpTransport(
         bytes: ByteArray,
         formFields: Map<String, String> = emptyMap(),
     ): NativeHttpResponse = withContext(Dispatchers.IO) {
+        val onAuthFailure = authFailureHandler(url, token)
         val bodyBuilder = okhttp3.MultipartBody.Builder()
             .setType(okhttp3.MultipartBody.FORM)
         formFields.forEach { (k, v) -> bodyBuilder.addFormDataPart(k, v) }
@@ -300,7 +463,7 @@ class NativeHttpTransport(
             .newCall(reqBuilder.build()).execute().use { resp ->
                 val headersMap = resp.headers.names().associateWith { resp.headers[it].orEmpty() }
                 val bodyText = resp.body?.string().orEmpty()
-                notifyAuthDecision(token, resp.code, bodyText)
+                notifyAuthDecision(onAuthFailure, resp.code, bodyText)
                 NativeHttpResponse(
                     status = resp.code,
                     body = bodyText,
@@ -319,6 +482,7 @@ class NativeHttpTransport(
         bodyJson: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
     ): Flow<SseEventFfi> = flow {
+        val onAuthFailure = authFailureHandler(url, token)
         val reqBuilder = Request.Builder()
             .url(url)
             .header("Accept", "text/event-stream")
@@ -337,7 +501,7 @@ class NativeHttpTransport(
         streamClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 val errBody = resp.body?.string().orEmpty()
-                val decision = notifyAuthDecision(token, resp.code, errBody)
+                val decision = notifyAuthDecision(onAuthFailure, resp.code, errBody)
                 throw IllegalStateException(
                     if (decision == "logout") "登录状态已过期" else "SSE 流式连接失败 (HTTP ${resp.code})",
                 )

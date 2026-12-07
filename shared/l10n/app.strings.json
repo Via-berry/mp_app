@@ -1746,6 +1746,16 @@
       "zh-Hant": "綁定媒體伺服器賬號",
       "en": "Bind Media Server Account"
     },
+    "Emby · Jellyfin · Plex 个人同步": {
+      "zh-Hans": "Emby · Jellyfin · Plex 个人同步",
+      "zh-Hant": "Emby · Jellyfin · Plex 個人同步",
+      "en": "Emby · Jellyfin · Plex Personal Sync"
+    },
+    "账号与绑定": {
+      "zh-Hans": "账号与绑定",
+      "zh-Hant": "賬號與綁定",
+      "en": "Account & Bindings"
+    },
     "绑定码已复制。请在主屏幕通知网页中粘贴。": {
       "zh-Hans": "绑定码已复制。请在主屏幕通知网页中粘贴。",
       "zh-Hant": "綁定碼已複製。請在主屏幕通知網頁中粘貼。",
@@ -2880,6 +2890,126 @@
       "zh-Hans": "删除订阅历史",
       "zh-Hant": "刪除訂閱歷史",
       "en": "Delete Subscription History"
+    },
+    "Cloudflare": {
+      "zh-Hans": "Cloudflare",
+      "zh-Hant": "Cloudflare",
+      "en": "Cloudflare"
+    },
+    "删除失败，请检查登录密码后重试。": {
+      "zh-Hans": "删除失败，请检查登录密码后重试。",
+      "zh-Hant": "刪除失敗，請檢查登入密碼後重試。",
+      "en": "Could not delete the passkey. Check your sign-in password."
+    },
+    "删除通行密钥": {
+      "zh-Hans": "删除通行密钥",
+      "zh-Hant": "刪除通行密鑰",
+      "en": "Delete passkey"
+    },
+    "实例认证选项无效，请检查实例入口配置。": {
+      "zh-Hans": "实例认证选项无效，请检查实例入口配置。",
+      "zh-Hant": "實例認證選項無效，請檢查實例入口設定。",
+      "en": "Invalid authentication options. Check the configured instance address."
+    },
+    "密钥名称": {
+      "zh-Hans": "密钥名称",
+      "zh-Hant": "密鑰名稱",
+      "en": "Passkey name"
+    },
+    "尚未添加通行密钥": {
+      "zh-Hans": "尚未添加通行密钥",
+      "zh-Hant": "尚未加入通行密鑰",
+      "en": "No passkeys yet"
+    },
+    "当前实例尚未启用原生通行密钥。": {
+      "zh-Hans": "当前实例尚未启用原生通行密钥。",
+      "zh-Hant": "目前實例尚未啟用原生通行密鑰。",
+      "en": "Native passkeys are not enabled for this instance."
+    },
+    "服务端尚未配置访问域名（APP_DOMAIN），请先在后端「系统设置 → 基础设置」中配置访问域名，或通过 PASSKEY_NATIVE_INSTANCE_URLS 添加允许地址。": {
+      "zh-Hans": "服务端尚未配置访问域名（APP_DOMAIN），请先在后端「系统设置 → 基础设置」中配置访问域名，或通过 PASSKEY_NATIVE_INSTANCE_URLS 添加允许地址。",
+      "zh-Hant": "伺服器尚未設定存取網域（APP_DOMAIN），請先在後端「系統設定 → 基礎設定」中設定存取網域，或透過 PASSKEY_NATIVE_INSTANCE_URLS 加入允許位址。",
+      "en": "Configure APP_DOMAIN in server System Settings -> Basic, or add allowed addresses via PASSKEY_NATIVE_INSTANCE_URLS."
+    },
+    "当前连接地址不在服务端配置的访问域名（APP_DOMAIN）或允许列表中，请使用已配置的域名连接，或在 PASSKEY_NATIVE_INSTANCE_URLS 中补充当前地址。": {
+      "zh-Hans": "当前连接地址不在服务端配置的访问域名（APP_DOMAIN）或允许列表中，请使用已配置的域名连接，或在 PASSKEY_NATIVE_INSTANCE_URLS 中补充当前地址。",
+      "zh-Hant": "目前連線位址不在伺服器設定的存取網域（APP_DOMAIN）或允許清單中，請使用已設定的網域連線，或在 PASSKEY_NATIVE_INSTANCE_URLS 中補充目前位址。",
+      "en": "Current server URL does not match the server APP_DOMAIN or PASSKEY_NATIVE_INSTANCE_URLS allowlist."
+    },
+    "当前服务端暂未开启此平台的原生通行密钥支持。": {
+      "zh-Hans": "当前服务端暂未开启此平台的原生通行密钥支持。",
+      "zh-Hant": "目前伺服器暫未開啟此平台的原生通行密鑰支援。",
+      "en": "Native passkeys are not yet enabled on this server for this platform."
+    },
+    "当前服务端版本暂不支持原生通行密钥，请先将 MoviePilot 升级到最新版本。": {
+      "zh-Hans": "当前服务端版本暂不支持原生通行密钥，请先将 MoviePilot 升级到最新版本。",
+      "zh-Hant": "目前伺服器版本暫不支援原生通行密鑰，請先將 MoviePilot 升級至最新版本。",
+      "en": "This server version does not support native passkeys. Upgrade MoviePilot to the latest version."
+    },
+    "当前设备系统暂不支持原生通行密钥（需 HarmonyOS 6.0 及以上）。": {
+      "zh-Hans": "当前设备系统暂不支持原生通行密钥（需 HarmonyOS 6.0 及以上）。",
+      "zh-Hant": "目前裝置系統暫不支援原生通行密鑰（需 HarmonyOS 6.0 及以上）。",
+      "en": "This device OS does not support native passkeys (requires HarmonyOS 6.0 or later)."
+    },
+    "当前系统无法完成注册，请检查系统版本、签名和域名关联。": {
+      "zh-Hans": "当前系统无法完成注册，请检查系统版本、签名和域名关联。",
+      "zh-Hant": "目前系統無法完成註冊，請檢查系統版本、簽名和網域關聯。",
+      "en": "Registration is unavailable. Check the OS version, app signing and domain association."
+    },
+    "无法确认当前实例账号身份，请重新登录。": {
+      "zh-Hans": "无法确认当前实例账号身份，请重新登录。",
+      "zh-Hant": "無法確認目前實例帳號身分，請重新登入。",
+      "en": "Could not verify this account. Sign in again."
+    },
+    "添加失败，请检查实例配置和 App 的域名关联后重试。": {
+      "zh-Hans": "添加失败，请检查实例配置和 App 的域名关联后重试。",
+      "zh-Hant": "加入失敗，請檢查實例設定和 App 的網域關聯後重試。",
+      "en": "Could not add the passkey. Check instance settings and the app domain association."
+    },
+    "添加通行密钥": {
+      "zh-Hans": "添加通行密钥",
+      "zh-Hant": "加入通行密鑰",
+      "en": "Add passkey"
+    },
+    "登录密码": {
+      "zh-Hans": "登录密码",
+      "zh-Hant": "登入密碼",
+      "en": "Sign-in password"
+    },
+    "确认后仅删除当前实例中的记录，系统密码管理器中的密钥可另行移除。": {
+      "zh-Hans": "确认后仅删除当前实例中的记录，系统密码管理器中的密钥可另行移除。",
+      "zh-Hant": "確認後只刪除目前實例中的記錄，系統密碼管理器中的密鑰可另行移除。",
+      "en": "This removes the record from this instance. You can remove the key separately in your password manager."
+    },
+    "管理当前账号的登录密钥": {
+      "zh-Hans": "管理当前账号的登录密钥",
+      "zh-Hant": "管理目前帳號的登入密鑰",
+      "en": "Manage sign-in keys for this account"
+    },
+    "网页": {
+      "zh-Hans": "网页",
+      "zh-Hant": "網頁",
+      "en": "Web"
+    },
+    "网页密钥继续保留。添加原生密钥后，即可在 App 内直接登录当前实例。": {
+      "zh-Hans": "网页密钥继续保留。添加原生密钥后，即可在 App 内直接登录当前实例。",
+      "zh-Hant": "網頁密鑰繼續保留。加入原生密鑰後，即可在 App 內直接登入目前實例。",
+      "en": "Existing web passkeys stay available. Add an app passkey to sign in directly to this instance."
+    },
+    "读取通行密钥失败，请稍后重试。": {
+      "zh-Hans": "读取通行密钥失败，请稍后重试。",
+      "zh-Hant": "讀取通行密鑰失敗，請稍後重試。",
+      "en": "Could not load passkeys. Try again later."
+    },
+    "通行密钥": {
+      "zh-Hans": "通行密钥",
+      "zh-Hant": "通行密鑰",
+      "en": "Passkeys"
+    },
+    "通行密钥已添加。": {
+      "zh-Hans": "通行密钥已添加。",
+      "zh-Hant": "通行密鑰已加入。",
+      "en": "Passkey added."
     }
   }
 }

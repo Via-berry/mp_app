@@ -1,6 +1,6 @@
 package com.moviepilot.feature.dashboard
 
-import android.content.Context
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -98,7 +99,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.moviepilot.designsystem.NativeAsyncImage as AsyncImage
 import com.moviepilot.designsystem.AdaptiveDeviceLayout
 import com.moviepilot.designsystem.CinematicGlassSurface
 import com.moviepilot.designsystem.CinematicPanel
@@ -106,6 +107,7 @@ import com.moviepilot.designsystem.ExpressiveHeaderActionButton
 import com.moviepilot.designsystem.ExpressivePillTabRow
 import com.moviepilot.designsystem.ExpressiveTintedScaffold
 import com.moviepilot.designsystem.LocalBottomOverlayInset
+import com.moviepilot.designsystem.LocalSnackbarHostState
 import com.moviepilot.designsystem.LocalMoviePilotColors
 import com.moviepilot.designsystem.NativeAdaptiveBadge
 import com.moviepilot.designsystem.NativeAdaptivePill
@@ -124,6 +126,7 @@ import com.moviepilot.rustbridge.DashboardStatsDto
 import com.moviepilot.rustbridge.MediaCardItem
 import com.moviepilot.rustbridge.MoviePilotRepository
 import com.moviepilot.rustbridge.NetTestResultDto
+import com.moviepilot.rustbridge.NetTestTargetDto
 import com.moviepilot.rustbridge.PluginDashboardMetaDto
 import com.moviepilot.rustbridge.RecognizeResultDto
 import com.moviepilot.rustbridge.ScheduledServiceDto
@@ -133,58 +136,16 @@ import com.moviepilot.rustbridge.SystemModuleStatusDto
 import com.moviepilot.rustbridge.UserIdentity
 import com.moviepilot.rustcore.PermissionsFfi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-
-/** 「我的」仪表盘可编排模块项（支持开关显隐与顺序持久化）。 */
-private data class DashboardModuleToggle(val id: String, val title: String, val enabled: Boolean)
-
-/** 返回「我的」仪表盘默认模块编排顺序（`社区勋章` 置顶紧随用户身份卡之后，对齐 iOS 布局）。 */
-fun defaultDashboardModuleIds(): List<String> = defaultDashboardModules().map { it.id }
-
-private const val DASHBOARD_MODULES_PREFS_NAME = "mp_dashboard_modules_v4"
-
-private fun defaultDashboardModules(): List<DashboardModuleToggle> = listOf(
-    DashboardModuleToggle("community", "社区勋章", true),
-    DashboardModuleToggle("media_stats", "媒体库统计", true),
-    DashboardModuleToggle("storage", "存储空间", true),
-    DashboardModuleToggle("downloader", "下载器", true),
-    DashboardModuleToggle("memory", "内存占用", true),
-    DashboardModuleToggle("trend", "整理趋势", true),
-    DashboardModuleToggle("bg_services", "后台服务", true),
-    DashboardModuleToggle("plugin_widgets", "插件仪表盘", true),
-)
-
-private fun loadPersistedDashboardModules(context: Context): List<DashboardModuleToggle> {
-    val defaults = defaultDashboardModules()
-    val raw = context.getSharedPreferences(DASHBOARD_MODULES_PREFS_NAME, Context.MODE_PRIVATE)
-        .getString("modules_spec", null)
-        ?.takeIf { it.isNotBlank() } ?: return defaults
-    val byId = defaults.associateBy { it.id }
-    val seen = LinkedHashSet<String>()
-    val result = mutableListOf<DashboardModuleToggle>()
-    raw.split(",").forEach { token ->
-        val parts = token.split(":")
-        val id = parts.getOrNull(0)?.trim().orEmpty()
-        val def = byId[id] ?: return@forEach
-        if (seen.add(id)) {
-            result += def.copy(enabled = parts.getOrNull(1)?.equals("1") ?: def.enabled)
-        }
-    }
-    defaults.forEach { if (seen.add(it.id)) result += it }
-    return result
-}
-
-private fun savePersistedDashboardModules(context: Context, list: List<DashboardModuleToggle>) {
-    val encoded = list.joinToString(",") { "${it.id}:${if (it.enabled) "1" else "0"}" }
-    context.getSharedPreferences(DASHBOARD_MODULES_PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .putString("modules_spec", encoded)
-        .apply()
-}
 
 /**
  * 「我的」个人中心与仪表盘：顶部展示用户头像与身份铭牌卡（`DashboardUserProfileCard`），
@@ -211,76 +172,175 @@ fun DashboardScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val session by repository.session.collectAsState()
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
     val auth = session as? SessionState.Authenticated
     val isAdmin = permissions?.admin != false
-    val initialCache = remember { repository.cachedDashboard }
+    val dashboardScopeKey = auth?.let {
+        dashboardModulesScopeKey(it.serverUrl, it.identity.id, it.identity.name)
+    } ?: "signed-out"
+    val initialCache = remember(repository, dashboardScopeKey) { repository.cachedDashboard }
 
-    var stats by remember { mutableStateOf(initialCache?.stats ?: DashboardStatsDto()) }
-    var communityProfile by remember {
+    var savedModules by remember(dashboardScopeKey) {
+        mutableStateOf(loadPersistedDashboardModules(context, dashboardScopeKey))
+    }
+    var pluginMetas by remember(dashboardScopeKey) {
+        mutableStateOf(initialCache?.pluginMetas.orEmpty().distinctBy(::pluginDashboardModuleId))
+    }
+    var stats by remember(dashboardScopeKey) { mutableStateOf(initialCache?.stats ?: DashboardStatsDto()) }
+    var communityProfile by remember(dashboardScopeKey) {
         mutableStateOf(
             initialCache?.communityProfileJson?.let { raw ->
                 runCatching { medalJson.decodeFromString<CommunityProfile>(raw) }.getOrNull()
             },
         )
     }
-    var bgServices by remember { mutableStateOf(initialCache?.schedules ?: emptyList()) }
-    var pluginWidgets by remember {
-        mutableStateOf<List<Pair<PluginDashboardMetaDto, String>>>(
-            initialCache?.pluginMetas?.mapNotNull { meta ->
-                initialCache.pluginWidgets["${meta.id}:${meta.key}"]?.let { Pair(meta, it) }
-            } ?: emptyList(),
+    var bgServices by remember(dashboardScopeKey) { mutableStateOf(initialCache?.schedules ?: emptyList()) }
+    var pluginWidgets by remember(dashboardScopeKey) {
+        mutableStateOf<Map<String, String>>(
+            initialCache?.pluginMetas.orEmpty()
+                .distinctBy(::pluginDashboardModuleId)
+                .mapNotNull { meta ->
+                    lookupCachedPluginWidget(initialCache?.pluginWidgets, meta)?.let { body ->
+                        pluginDashboardModuleId(meta) to body
+                    }
+                }
+                .toMap(),
         )
     }
-    var showModulesSheet by remember { mutableStateOf(false) }
-    var isInitialLoading by remember { mutableStateOf(initialCache == null) }
-    var isRefreshing by remember { mutableStateOf(false) }
-    val modules = remember {
+    var showModulesSheet by remember(dashboardScopeKey) { mutableStateOf(false) }
+    var isInitialLoading by remember(dashboardScopeKey) { mutableStateOf(initialCache == null) }
+    var isRefreshing by remember(dashboardScopeKey) { mutableStateOf(false) }
+    var dashboardRefreshRevision by remember(dashboardScopeKey) { mutableIntStateOf(0) }
+    var lastLoadedRevision by remember(dashboardScopeKey) {
+        mutableIntStateOf(if (initialCache != null) 0 else -1)
+    }
+    var loadedDownloaderStats by remember(dashboardScopeKey) {
+        mutableStateOf(initialCache?.includesDownloaderStats == true)
+    }
+    val modules = remember(dashboardScopeKey) {
         mutableStateListOf<DashboardModuleToggle>().apply {
-            addAll(loadPersistedDashboardModules(context))
+            addAll(mergeDashboardModules(savedModules, pluginMetas))
         }
     }
 
-    suspend fun loadDashboard() {
-        coroutineScope {
-            val statsDef = async { repository.fetchDashboardStats() }
-            val medalDef = async { repository.fetchCommunityProfileJson() }
-            val svcDef = async { if (isAdmin) repository.fetchScheduledServices() else emptyList() }
-            val metaDef = async { repository.fetchPluginDashboardMetas() }
+    fun isCurrentSessionScope(): Boolean {
+        val currentAuth = repository.session.value as? SessionState.Authenticated ?: return false
+        return dashboardModulesScopeKey(
+            currentAuth.serverUrl,
+            currentAuth.identity.id,
+            currentAuth.identity.name,
+        ) == dashboardScopeKey
+    }
 
-            val loadedStats = statsDef.await()
-            val rawMedal = medalDef.await()
-            val loadedServices = svcDef.await()
-            val metas = metaDef.await()
-
-            stats = loadedStats
-            rawMedal?.let { raw ->
-                communityProfile = runCatching { medalJson.decodeFromString<CommunityProfile>(raw) }.getOrNull()
-            }
-            bgServices = loadedServices
-            val loaded = mutableListOf<Pair<PluginDashboardMetaDto, String>>()
-            val widgetMap = mutableMapOf<String, String>()
-            metas.take(4).forEach { meta ->
-                repository.fetchPluginDashboardWidgetJson(meta.id, meta.key)?.let { body ->
-                    loaded += meta to body
-                    widgetMap["${meta.id}:${meta.key}"] = body
+    /** 以有界并发拉取指定插件仪表盘页面 JSON，解除 4 项上限同时避免高并发冲击后端。 */
+    suspend fun fetchPluginWidgetsConcurrently(metas: List<PluginDashboardMetaDto>): Map<String, String> = coroutineScope {
+        if (metas.isEmpty()) return@coroutineScope emptyMap()
+        val semaphore = Semaphore(4)
+        val results = metas.map { meta ->
+            async {
+                semaphore.withPermit {
+                    currentCoroutineContext().ensureActive()
+                    val body = repository.fetchPluginDashboardWidgetJson(meta.id, meta.key)
+                    currentCoroutineContext().ensureActive()
+                    body?.let { pluginDashboardModuleId(meta) to it }
                 }
             }
-            pluginWidgets = loaded
-            repository.cachedDashboard = DashboardSessionSnapshot(
-                stats = loadedStats,
-                communityProfileJson = rawMedal,
-                schedules = loadedServices,
-                pluginMetas = metas,
-                pluginWidgets = widgetMap,
-            )
-            isInitialLoading = false
-            isRefreshing = false
+        }.awaitAll()
+        buildMap {
+            results.forEach { entry ->
+                if (entry != null) put(entry.first, entry.second)
+            }
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (repository.cachedDashboard == null) {
-            loadDashboard()
+    fun persistVisibleModules(resetToDefaults: Boolean = false) {
+        val updatedPersisted = if (resetToDefaults) {
+            modules.map { PersistedDashboardModule(id = it.id, enabled = it.enabled) }
+        } else {
+            reconcilePersistedDashboardModules(savedModules, modules.toList())
+        }
+        savedModules = updatedPersisted
+        savePersistedDashboardModules(context, dashboardScopeKey, updatedPersisted)
+    }
+
+    /** 仅补拉新开启且尚未缓存的插件仪表盘，不触发整页重拉与下拉刷新闪烁。 */
+    suspend fun fetchMissingEnabledPluginWidgets() {
+        if (!isCurrentSessionScope()) return
+        val missing = missingEnabledPluginDashboardMetas(modules.toList(), pluginWidgets)
+        if (missing.isEmpty()) return
+        val fetched = fetchPluginWidgetsConcurrently(missing)
+        if (fetched.isEmpty() || !isCurrentSessionScope()) return
+        val mergedWidgets = pluginWidgets + fetched
+        pluginWidgets = mergedWidgets
+        repository.cachedDashboard?.let { cached ->
+            repository.cachedDashboard = cached.copy(
+                pluginMetas = pluginMetas,
+                pluginWidgets = cached.pluginWidgets + fetched,
+            )
+        }
+    }
+
+    suspend fun loadDashboard(requestRevision: Int) {
+        val allowDownloader = repository.resourceSearchEnabled.value
+        try {
+            coroutineScope {
+                val statsDef = async { repository.fetchDashboardStats(includeDownloader = allowDownloader) }
+                val medalDef = async { repository.fetchCommunityProfileJson() }
+                val svcDef = async { if (isAdmin) repository.fetchScheduledServices() else emptyList() }
+                val metaDef = async { repository.fetchPluginDashboardMetas() }
+
+                val loadedStats = statsDef.await()
+                val rawMedal = medalDef.await()
+                val loadedServices = svcDef.await()
+                val metas = metaDef.await().distinctBy(::pluginDashboardModuleId)
+                currentCoroutineContext().ensureActive()
+                if (requestRevision != dashboardRefreshRevision || !isCurrentSessionScope()) return@coroutineScope
+
+                stats = loadedStats
+                rawMedal?.let { raw ->
+                    communityProfile = runCatching { medalJson.decodeFromString<CommunityProfile>(raw) }.getOrNull()
+                }
+                bgServices = loadedServices
+                pluginMetas = metas
+                lastLoadedRevision = requestRevision
+                loadedDownloaderStats = allowDownloader
+
+                val mergedModules = mergeDashboardModules(savedModules, metas)
+                modules.clear()
+                modules.addAll(mergedModules)
+
+                val enabledMetas = enabledPluginDashboardMetas(mergedModules)
+                val widgetMap = fetchPluginWidgetsConcurrently(enabledMetas)
+                currentCoroutineContext().ensureActive()
+                if (requestRevision != dashboardRefreshRevision || !isCurrentSessionScope()) return@coroutineScope
+
+                pluginWidgets = widgetMap
+                repository.cachedDashboard = DashboardSessionSnapshot(
+                    stats = loadedStats,
+                    communityProfileJson = rawMedal,
+                    schedules = loadedServices,
+                    pluginMetas = metas,
+                    pluginWidgets = widgetMap,
+                    includesDownloaderStats = allowDownloader,
+                )
+            }
+        } finally {
+            if (requestRevision == dashboardRefreshRevision) {
+                isInitialLoading = false
+                isRefreshing = false
+            }
+        }
+    }
+
+    LaunchedEffect(dashboardScopeKey, dashboardRefreshRevision, resourceSearchEnabled) {
+        if (auth == null) return@LaunchedEffect
+        val needsRevisionLoad = dashboardRefreshRevision > lastLoadedRevision
+        val needsDownloaderLoad = resourceSearchEnabled && !loadedDownloaderStats
+        if (needsRevisionLoad || needsDownloaderLoad) {
+            isRefreshing = !isInitialLoading
+            loadDashboard(dashboardRefreshRevision)
+        } else {
+            fetchMissingEnabledPluginWidgets()
         }
     }
 
@@ -297,8 +357,7 @@ fun DashboardScreen(
         PullToRefreshBox(
             isRefreshing = isRefreshing,
             onRefresh = {
-                isRefreshing = true
-                scope.launch { loadDashboard() }
+                dashboardRefreshRevision += 1
             },
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -392,15 +451,36 @@ fun DashboardScreen(
                             }
                         }
                     }
-                    "memory" -> {
+                    "cpu" -> {
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            NativeSectionHeader(title = "内存占用", subtitle = "CPU ${stats.cpuPercent.toInt()}%")
+                            NativeSectionHeader(title = "CPU 占用")
                             CinematicPanel(padding = 16.dp, showsShadow = false) {
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Text(String.format("%.1f%%", stats.memoryPercent), color = colors.accent, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
-                                        Text("CPU ${String.format("%.1f%%", stats.cpuPercent)}", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        String.format("%.1f%%", stats.cpuPercent),
+                                        color = if (stats.cpuPercent >= 85.0) colors.warning else colors.accent,
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                    )
+                                    Box(modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape).background(colors.chipFill)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth((stats.cpuPercent / 100.0).toFloat().coerceIn(0.03f, 1f))
+                                                .height(7.dp)
+                                                .clip(CircleShape)
+                                                .background(Brush.horizontalGradient(listOf(colors.accent, colors.pink))),
+                                        )
                                     }
+                                }
+                            }
+                        }
+                    }
+                    "memory" -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            NativeSectionHeader(title = "内存占用")
+                            CinematicPanel(padding = 16.dp, showsShadow = false) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(String.format("%.1f%%", stats.memoryPercent), color = colors.accent, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
                                     Box(modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape).background(colors.chipFill)) {
                                         Box(
                                             modifier = Modifier
@@ -488,12 +568,13 @@ fun DashboardScreen(
             }
 
             fun isPairableModule(id: String): Boolean = when (id) {
-                "storage", "downloader", "memory", "trend" -> true
+                "storage", "cpu", "memory", "trend" -> true
+                DOWNLOADER_DASHBOARD_MODULE_ID -> resourceSearchEnabled
                 "bg_services" -> bgServices.isNotEmpty()
                 else -> false
             }
 
-            val enabledModules = modules.filter { it.enabled }
+            val enabledModules = visibleDashboardModules(modules, resourceSearchEnabled).filter { it.enabled }
 
             if (isInitialLoading) {
                 NativeDashboardSkeleton()
@@ -630,7 +711,7 @@ fun DashboardScreen(
                             }
                         }
 
-                        "storage", "downloader", "memory", "trend" -> {
+                        "storage", "downloader", "cpu", "memory", "trend" -> {
                             val singleId = mod.id
                             item(key = "dash_$singleId") {
                                 RenderPairableDashboardModule(singleId)
@@ -652,15 +733,18 @@ fun DashboardScreen(
                             }
                         }
 
-                        "plugin_widgets" -> pluginWidgets.forEach { (meta, widgetJson) ->
-                            item(key = "plugin-widget-${meta.id}-${meta.key}") {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    NativeSectionHeader(title = meta.name.ifBlank { meta.id }, subtitle = "插件仪表盘")
-                                    NativePluginDataPageView(
-                                        rawPageJson = widgetJson,
-                                        resolveImageUrl = { repository.resolveImageUrl(it) },
-                                        scrollable = false,
-                                    )
+                        else -> mod.pluginMeta?.let { meta ->
+                            val widgetJson = pluginWidgets[mod.id]
+                            if (widgetJson != null) {
+                                item(key = "plugin-widget-${mod.id}") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        NativeSectionHeader(title = meta.name.ifBlank { meta.id }, subtitle = "插件仪表盘")
+                                        NativePluginDataPageView(
+                                            rawPageJson = widgetJson,
+                                            resolveImageUrl = { repository.resolveImageUrl(it) },
+                                            scrollable = false,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -706,74 +790,114 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("编辑我的模块", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text("开关显隐并调整仪表盘组件展示顺序", color = colors.textSecondary, fontSize = 12.5.sp)
+                        Text("开关显隐并调整内置及插件仪表盘展示顺序", color = colors.textSecondary, fontSize = 12.5.sp)
                     }
                     NativeAdaptivePill(
                         title = "恢复默认",
                         selected = false,
                         onClick = {
+                            val reset = resetDashboardModulesPreservingGated(
+                                previousModules = modules.toList(),
+                                previousSaved = savedModules,
+                                pluginMetas = pluginMetas,
+                                resourceSearchEnabled = resourceSearchEnabled,
+                            )
                             modules.clear()
-                            modules.addAll(defaultDashboardModules())
-                            savePersistedDashboardModules(context, modules)
+                            modules.addAll(reset)
+                            persistVisibleModules(resetToDefaults = true)
+                            scope.launch { fetchMissingEnabledPluginWidgets() }
                         },
                     )
                 }
+                val editableModules = visibleDashboardModules(modules, resourceSearchEnabled)
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                 ) {
-                    items(modules.size, key = { modules[it].id }) { idx ->
-                        val mod = modules[idx]
+                    items(editableModules.size, key = { editableModules[it].id }) { visibleIdx ->
+                        val mod = editableModules[visibleIdx]
                         CinematicPanel(padding = 12.dp, showsShadow = false) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(mod.title, color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        mod.title,
+                                        color = colors.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    mod.subtitle?.let { subtitle ->
+                                        Text(
+                                            subtitle,
+                                            color = colors.textSecondary,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                                 IconButton(
                                     onClick = {
-                                        if (idx > 0) {
-                                            val item = modules.removeAt(idx)
-                                            modules.add(idx - 1, item)
-                                            savePersistedDashboardModules(context, modules)
-                                        }
+                                        val reordered = moveVisibleDashboardModule(
+                                            modules = modules.toList(),
+                                            moduleId = mod.id,
+                                            moveUp = true,
+                                            resourceSearchEnabled = resourceSearchEnabled,
+                                        )
+                                        modules.clear()
+                                        modules.addAll(reordered)
+                                        persistVisibleModules()
                                     },
-                                    enabled = idx > 0,
+                                    enabled = visibleIdx > 0,
                                     modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
                                         Icons.Rounded.ArrowUpward,
                                         contentDescription = "上移",
-                                        tint = if (idx > 0) colors.textSecondary else colors.textMuted.copy(alpha = 0.35f),
+                                        tint = if (visibleIdx > 0) colors.textSecondary else colors.textMuted.copy(alpha = 0.35f),
                                         modifier = Modifier.size(18.dp),
                                     )
                                 }
                                 IconButton(
                                     onClick = {
-                                        if (idx < modules.lastIndex) {
-                                            val item = modules.removeAt(idx)
-                                            modules.add(idx + 1, item)
-                                            savePersistedDashboardModules(context, modules)
-                                        }
+                                        val reordered = moveVisibleDashboardModule(
+                                            modules = modules.toList(),
+                                            moduleId = mod.id,
+                                            moveUp = false,
+                                            resourceSearchEnabled = resourceSearchEnabled,
+                                        )
+                                        modules.clear()
+                                        modules.addAll(reordered)
+                                        persistVisibleModules()
                                     },
-                                    enabled = idx < modules.lastIndex,
+                                    enabled = visibleIdx < editableModules.lastIndex,
                                     modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
                                         Icons.Rounded.ArrowDownward,
                                         contentDescription = "下移",
-                                        tint = if (idx < modules.lastIndex) colors.textSecondary else colors.textMuted.copy(alpha = 0.35f),
+                                        tint = if (visibleIdx < editableModules.lastIndex) colors.textSecondary else colors.textMuted.copy(alpha = 0.35f),
                                         modifier = Modifier.size(18.dp),
                                     )
                                 }
                                 Switch(
                                     checked = mod.enabled,
                                     onCheckedChange = { checked ->
-                                        modules[idx] = mod.copy(enabled = checked)
-                                        savePersistedDashboardModules(context, modules)
+                                        val rawIdx = modules.indexOfFirst { it.id == mod.id }
+                                        if (rawIdx >= 0) {
+                                            modules[rawIdx] = mod.copy(enabled = checked)
+                                            persistVisibleModules()
+                                            if (checked && mod.pluginMeta != null) {
+                                                scope.launch { fetchMissingEnabledPluginWidgets() }
+                                            }
+                                        }
                                     },
                                     colors = SwitchDefaults.colors(
                                         checkedTrackColor = colors.accent,
@@ -896,20 +1020,29 @@ private fun DashboardUserProfileCard(
                     }
 
                     if (earnedCount > 0) {
-                        Box(
+                        val champagne = Color(0xFFE8C678)
+                        val champagneInk = if (colors.isDark) Color(0xFFF5DE9A) else Color(0xFF8C6214)
+                        Row(
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .background(colors.warning.copy(alpha = if (colors.isDark) 0.20f else 0.14f))
-                                .border(0.7.dp, colors.warning.copy(alpha = 0.42f), CircleShape)
+                                .background(champagne.copy(alpha = if (colors.isDark) 0.16f else 0.14f))
+                                .border(0.65.dp, champagne.copy(alpha = 0.38f), CircleShape)
                                 .clickable(onClick = onOpenMedals)
-                                .padding(horizontal = 10.dp, vertical = 3.5.dp),
-                            contentAlignment = Alignment.Center,
+                                .padding(horizontal = 9.dp, vertical = 3.5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WorkspacePremium,
+                                contentDescription = null,
+                                tint = champagneInk,
+                                modifier = Modifier.size(12.dp),
+                            )
                             Text(
-                                text = "\uD83C\uDFC5 $earnedCount 枚勋章",
-                                color = colors.warning,
+                                text = "$earnedCount 枚勋章",
+                                color = champagneInk,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )
                         }
@@ -957,8 +1090,21 @@ fun MessagesCenterScreen(
     val cardCols = AdaptiveDeviceLayout.cardGridColumns()
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val scope = rememberCoroutineScope()
-    val categories = remember { listOf("全部", "订阅", "整理", "下载", "站点") }
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
+    val categories = remember(resourceSearchEnabled) {
+        if (resourceSearchEnabled) {
+            listOf("全部", "订阅", "整理", "下载", "站点")
+        } else {
+            listOf("全部", "订阅", "整理", "下载")
+        }
+    }
     val pagerState = rememberPagerState(pageCount = { categories.size })
+
+    LaunchedEffect(categories) {
+        if (pagerState.currentPage >= categories.size) {
+            pagerState.scrollToPage(0)
+        }
+    }
 
     var messages by remember { mutableStateOf<List<SystemMessageDto>>(emptyList()) }
     var page by remember { mutableIntStateOf(1) }
@@ -985,7 +1131,7 @@ fun MessagesCenterScreen(
         headerExtra = {
             ExpressivePillTabRow(
                 tabs = categories,
-                selectedIndex = pagerState.currentPage,
+                selectedIndex = pagerState.currentPage.coerceIn(0, (categories.size - 1).coerceAtLeast(0)),
                 onSelect = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } },
                 scrollable = true,
                 onTintedHeader = true,
@@ -998,7 +1144,7 @@ fun MessagesCenterScreen(
                 state = pagerState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) { pageIdx ->
-                val cat = categories[pageIdx]
+                val cat = categories.getOrElse(pageIdx) { "全部" }
                 val filtered = remember(messages, cat) {
                     if (cat == "全部") messages else messages.filter { it.category.contains(cat) }
                 }
@@ -1140,7 +1286,17 @@ private fun StatGridCard(
                     Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
                 }
             }
-            NativeAdaptiveBadge(delta, tint = tint)
+            if (delta.endsWith("+0")) {
+                Text(
+                    text = "本月无新增",
+                    color = colors.textMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(vertical = 3.dp),
+                )
+            } else {
+                NativeAdaptiveBadge(delta, tint = tint)
+            }
         }
     }
 }
@@ -1188,8 +1344,6 @@ private data class WordCategoryMeta(
     val guideNote: String,
 )
 
-private data class NetTargetPreset(val name: String, val url: String)
-
 private fun resolveModuleLogoKind(mod: SystemModuleStatusDto): Pair<String, String>? {
     val probe = "${mod.id} ${mod.name} ${mod.moduleType} ${mod.subType}".lowercase()
     return when {
@@ -1212,7 +1366,7 @@ private fun resolveModuleLogoKind(mod: SystemModuleStatusDto): Pair<String, Stri
  * 全量接入 MoviePilot V3 真实后端接口：
  * - `健康检查`：`GET /api/v1/module/modulelist` + `GET /api/v1/module/moduletest/{id}`；
  * - `名称识别`：`GET /api/v1/media/recognize?title=...`（支持副标题、一键执行与跳转影视详情）；
- * - `网络测试`：`GET /api/v1/system/nettest`（内置常用目标 + 自定义 URL + 代理开关）；
+ * - `网络测试`：`GET /api/v1/system/nettest/targets` + `GET /api/v1/system/nettest?target_id=...`（对齐 iOS）；
  * - `实时日志`：`GET /api/v1/system/logging`（支持日志级别胶囊过滤、关键字检索与手动刷新）；
  * - `定时服务`：`GET /api/v1/dashboard/schedule` + `/api/v1/system/runscheduler`；
  * - `词表`：5 类识别/屏蔽/剧集规则词表读取与保存。
@@ -1228,10 +1382,21 @@ fun ShortcutsDiagnosticsScreen(
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val scope = rememberCoroutineScope()
+    val snackbar = LocalSnackbarHostState.current
 
     val validTools = remember { listOf("健康检查", "名称识别", "网络测试", "实时日志", "定时服务", "词表") }
-    var activeTool by remember(initialTab) {
-        mutableStateOf(if (initialTab in validTools) initialTab else "健康检查")
+    val normalizedInitialTool = remember(initialTab) {
+        when (initialTab) {
+            "系统检查", "健康检查" -> "健康检查"
+            "词表管理", "词表" -> "词表"
+            else -> if (initialTab in validTools) initialTab else "健康检查"
+        }
+    }
+    val activeTool = normalizedInitialTool
+    val displayTitle = when (activeTool) {
+        "健康检查" -> "系统检查"
+        "词表" -> "词表管理"
+        else -> activeTool
     }
     var services by remember { mutableStateOf<List<ScheduledServiceDto>>(emptyList()) }
     var isLoadingServices by remember { mutableStateOf(false) }
@@ -1253,21 +1418,11 @@ fun ShortcutsDiagnosticsScreen(
     var recognizeResult by remember { mutableStateOf<RecognizeResultDto?>(null) }
     var recognizeError by remember { mutableStateOf<String?>(null) }
 
-    // 网络测试真实状态
-    val netPresets = remember {
-        listOf(
-            NetTargetPreset("TheMovieDB API", "https://api.themoviedb.org/3/configuration"),
-            NetTargetPreset("TheMovieDB 网站", "https://www.themoviedb.org"),
-            NetTargetPreset("TMDB 图片节点", "https://image.tmdb.org"),
-            NetTargetPreset("GitHub API", "https://api.github.com"),
-            NetTargetPreset("GitHub 主站", "https://github.com"),
-            NetTargetPreset("Telegram API", "https://api.telegram.org"),
-        )
-    }
-    var netUseProxy by remember { mutableStateOf(true) }
-    var customNetUrl by remember { mutableStateOf("") }
+    // 网络测试真实状态（严格对齐 iOS `nettestContent`：拉取服务端目标清单并逐项测速）
+    var netTargets by remember { mutableStateOf<List<NetTestTargetDto>>(emptyList()) }
+    var isLoadingNetTargets by remember { mutableStateOf(false) }
     var isTestingAllNet by remember { mutableStateOf(false) }
-    val testingNetUrls = remember { mutableStateMapOf<String, Boolean>() }
+    var testingNetTargetId by remember { mutableStateOf<String?>(null) }
     val netResults = remember { mutableStateMapOf<String, NetTestResultDto>() }
 
     var activeWordTab by remember { mutableStateOf("识别词") }
@@ -1356,6 +1511,20 @@ fun ShortcutsDiagnosticsScreen(
     val wordTabLabels = remember(wordMetas) { wordMetas.keys.toList() }
     val currentWordMeta = wordMetas[activeWordTab] ?: wordMetas.values.first()
 
+    /** 保留上次诊断内容并展示加载失败，取消旧请求时正常传递取消信号。 */
+    suspend fun reloadSystemModules() {
+        isLoadingModules = true
+        try {
+            systemModules = repository.fetchSystemModules()
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            snackbar?.showSnackbar(error.message ?: "加载系统模块失败")
+        } finally {
+            isLoadingModules = false
+        }
+    }
+
     suspend fun testSingleModule(moduleId: String) {
         testingModuleIds[moduleId] = true
         val (ok, msg) = repository.testSystemModule(moduleId)
@@ -1365,17 +1534,59 @@ fun ShortcutsDiagnosticsScreen(
         testingModuleIds.remove(moduleId)
     }
 
+    suspend fun runSingleNetTest(target: NetTestTargetDto) {
+        testingNetTargetId = target.id
+        try {
+            netResults[target.id] = repository.runNetworkTestTarget(target)
+        } finally {
+            if (testingNetTargetId == target.id) {
+                testingNetTargetId = null
+            }
+        }
+    }
+
+    suspend fun runAllNetTests(targets: List<NetTestTargetDto> = netTargets) {
+        if (isTestingAllNet || targets.isEmpty()) return
+        isTestingAllNet = true
+        netResults.clear()
+        try {
+            targets.forEach { target -> runSingleNetTest(target) }
+        } finally {
+            isTestingAllNet = false
+            testingNetTargetId = null
+        }
+    }
+
     LaunchedEffect(activeTool) {
         when (activeTool) {
             "健康检查" -> if (systemModules.isEmpty()) {
                 isLoadingModules = true
-                systemModules = repository.fetchSystemModules()
+                reloadSystemModules()
                 isLoadingModules = false
             }
             "定时服务" -> {
                 if (services.isEmpty()) isLoadingServices = true
                 services = repository.fetchScheduledServices()
                 isLoadingServices = false
+            }
+            "网络测试" -> {
+                if (netTargets.isEmpty()) {
+                    isLoadingNetTargets = true
+                    val loaded = try {
+                        repository.fetchNetworkTestTargets()
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        snackbar?.showSnackbar(error.message ?: "暂时无法载入网络测试目标")
+                        emptyList()
+                    } finally {
+                        isLoadingNetTargets = false
+                    }
+                    netTargets = loaded
+                    if (loaded.isNotEmpty() && netResults.isEmpty()) {
+                        runAllNetTests(loaded)
+                    }
+                }
             }
             "实时日志" -> {
                 isRefreshingLogs = true
@@ -1416,7 +1627,7 @@ fun ShortcutsDiagnosticsScreen(
     )
 
     ExpressiveTintedScaffold(
-        title = activeTool,
+        title = displayTitle,
         onBack = onBack,
         actions = when (activeTool) {
             "词表" -> {
@@ -1483,35 +1694,52 @@ fun ShortcutsDiagnosticsScreen(
                     )
                 }
             }
+            "网络测试" -> {
+                {
+                    Surface(
+                        onClick = {
+                            if (!isTestingAllNet && !isLoadingNetTargets) {
+                                scope.launch {
+                                    if (netTargets.isEmpty()) {
+                                        isLoadingNetTargets = true
+                                        netTargets = runCatching { repository.fetchNetworkTestTargets() }.getOrDefault(emptyList())
+                                        isLoadingNetTargets = false
+                                    }
+                                    runAllNetTests(netTargets)
+                                }
+                            }
+                        },
+                        shape = CircleShape,
+                        color = colors.accent,
+                        contentColor = colors.primaryButtonFg,
+                    ) {
+                        Text(
+                            if (isTestingAllNet) "测速中…" else "全部测速",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
             else -> null
         },
-        headerExtra = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val toolIdx = validTools.indexOf(activeTool).coerceAtLeast(0)
+        headerExtra = if (activeTool == "词表") {
+            {
+                val wIdx = wordTabLabels.indexOf(activeWordTab).coerceAtLeast(0)
                 ExpressivePillTabRow(
-                    tabs = validTools,
-                    selectedIndex = toolIdx,
+                    tabs = wordTabLabels,
+                    selectedIndex = wIdx,
                     onSelect = { idx ->
-                        activeTool = validTools[idx]
+                        activeWordTab = wordTabLabels[idx]
                         saveMsg = null
                     },
                     scrollable = true,
                     onTintedHeader = true,
                 )
-                if (activeTool == "词表") {
-                    val wIdx = wordTabLabels.indexOf(activeWordTab).coerceAtLeast(0)
-                    ExpressivePillTabRow(
-                        tabs = wordTabLabels,
-                        selectedIndex = wIdx,
-                        onSelect = { idx ->
-                            activeWordTab = wordTabLabels[idx]
-                            saveMsg = null
-                        },
-                        scrollable = true,
-                        onTintedHeader = true,
-                    )
-                }
             }
+        } else {
+            null
         },
     ) {
         Column(modifier = Modifier.fillMaxSize().imePadding()) {
@@ -1650,7 +1878,7 @@ fun ShortcutsDiagnosticsScreen(
                                             onClick = {
                                                 scope.launch {
                                                     isLoadingModules = true
-                                                    systemModules = repository.fetchSystemModules()
+                                                    reloadSystemModules()
                                                     isLoadingModules = false
                                                 }
                                             },
@@ -1914,131 +2142,47 @@ fun ShortcutsDiagnosticsScreen(
                     }
 
                     "网络测试" -> {
-                        item(key = "nettest_controls") {
-                            CinematicPanel(padding = 16.dp) {
-                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (isLoadingNetTargets && netTargets.isEmpty()) {
+                            item(key = "nettest_skeleton") {
+                                CinematicPanel(padding = 16.dp) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text("服务端网络连通测速", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                            Text("由 MoviePilot 后端发起真实 HTTP 连通与耗时探测", color = colors.textSecondary, fontSize = 12.sp)
-                                        }
-                                        Surface(
-                                            onClick = {
-                                                if (!isTestingAllNet) {
-                                                    scope.launch {
-                                                        isTestingAllNet = true
-                                                        netPresets.forEach { target ->
-                                                            testingNetUrls[target.url] = true
-                                                            netResults[target.url] = repository.runNetworkTest(target.url, proxy = netUseProxy, name = target.name)
-                                                            testingNetUrls.remove(target.url)
-                                                        }
-                                                        isTestingAllNet = false
-                                                    }
-                                                }
-                                            },
-                                            shape = CircleShape,
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
                                             color = colors.accent,
-                                            contentColor = colors.primaryButtonFg,
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            ) {
-                                                Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Text(if (isTestingAllNet) "测速中…" else "全部测速", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                            }
-                                        }
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text("经由系统代理请求 (proxy)", color = colors.textPrimary, fontSize = 14.sp)
-                                        Switch(
-                                            checked = netUseProxy,
-                                            onCheckedChange = { netUseProxy = it },
-                                            colors = SwitchDefaults.colors(
-                                                checkedTrackColor = colors.accent,
-                                                checkedThumbColor = colors.primaryButtonFg,
-                                            ),
                                         )
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        OutlinedTextField(
-                                            value = customNetUrl,
-                                            onValueChange = { customNetUrl = it },
-                                            label = { Text("自定义测试 URL") },
-                                            placeholder = { Text("https://...") },
-                                            singleLine = true,
-                                            colors = fieldColors,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        NativeAdaptivePill(
-                                            title = if (testingNetUrls[customNetUrl.trim()] == true) "…" else "测试",
-                                            selected = true,
-                                            onClick = {
-                                                val raw = customNetUrl.trim()
-                                                if (raw.isNotBlank()) {
-                                                    val normalized = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
-                                                    scope.launch {
-                                                        testingNetUrls[normalized] = true
-                                                        netResults[normalized] = repository.runNetworkTest(normalized, proxy = netUseProxy, name = "自定义地址")
-                                                        testingNetUrls.remove(normalized)
-                                                    }
-                                                }
-                                            },
-                                        )
+                                        Text("正在加载服务端网络测试目标…", color = colors.textSecondary, fontSize = 13.5.sp)
                                     }
                                 }
                             }
-                        }
-
-                        val customUrlNormalized = customNetUrl.trim().let { raw ->
-                            if (raw.isBlank()) "" else if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
-                        }
-                        if (customUrlNormalized.isNotBlank() && netResults.containsKey(customUrlNormalized)) {
-                            val customRes = netResults[customUrlNormalized]!!
-                            item(key = "nettest_custom_result") {
+                        } else if (netTargets.isEmpty()) {
+                            item(key = "nettest_empty") {
+                                CinematicPanel(padding = 18.dp) {
+                                    Text(
+                                        text = "暂无网络测试目标",
+                                        color = colors.textSecondary,
+                                        fontSize = 14.sp,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        } else {
+                            items(netTargets, key = { it.id }) { target ->
                                 NetTestResultCard(
-                                    title = "自定义地址",
-                                    url = customRes.url,
-                                    result = customRes,
-                                    isTesting = testingNetUrls[customUrlNormalized] == true,
+                                    title = target.name,
+                                    url = target.address,
+                                    result = netResults[target.id],
+                                    isTesting = testingNetTargetId == target.id,
+                                    anyTesting = testingNetTargetId != null || isTestingAllNet,
                                     onRetest = {
-                                        scope.launch {
-                                            testingNetUrls[customUrlNormalized] = true
-                                            netResults[customUrlNormalized] = repository.runNetworkTest(customUrlNormalized, proxy = netUseProxy, name = "自定义地址")
-                                            testingNetUrls.remove(customUrlNormalized)
-                                        }
+                                        scope.launch { runSingleNetTest(target) }
                                     },
                                 )
                             }
-                        }
-
-                        items(netPresets, key = { it.url }) { preset ->
-                            NetTestResultCard(
-                                title = preset.name,
-                                url = preset.url,
-                                result = netResults[preset.url],
-                                isTesting = testingNetUrls[preset.url] == true,
-                                onRetest = {
-                                    scope.launch {
-                                        testingNetUrls[preset.url] = true
-                                        netResults[preset.url] = repository.runNetworkTest(preset.url, proxy = netUseProxy, name = preset.name)
-                                        testingNetUrls.remove(preset.url)
-                                    }
-                                },
-                            )
                         }
                     }
 
@@ -2115,64 +2259,76 @@ private fun NetTestResultCard(
     url: String,
     result: NetTestResultDto?,
     isTesting: Boolean,
+    anyTesting: Boolean,
     onRetest: () -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
-    val statusTint = when {
-        isTesting -> colors.info
-        result == null -> colors.textMuted
-        !result.ok -> colors.danger
-        (result.latencyMs ?: 0L) > 1500L -> colors.warning
-        else -> colors.success
-    }
-    val statusText = when {
-        isTesting -> "测速中…"
-        result == null -> "未测速"
-        result.ok -> result.latencyMs?.let { "${it} ms" } ?: "连通"
-        else -> "不可达"
-    }
-    CinematicPanel(padding = 14.dp) {
+    CinematicPanel(padding = 13.dp) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(statusTint.copy(alpha = 0.16f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (result?.ok == true) Icons.Rounded.CheckCircle else Icons.Rounded.Language,
-                    contentDescription = null,
-                    tint = statusTint,
-                    modifier = Modifier.size(19.dp),
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = title,
+                    color = colors.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
                 )
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(title, color = colors.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                    NativeAdaptiveBadge(statusText, tint = statusTint)
-                    if (result?.proxy == true) {
-                        NativeAdaptiveBadge("代理", tint = colors.info)
-                    }
+                if (url.isNotBlank()) {
+                    Text(
+                        text = url,
+                        color = colors.textSecondary,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
                 }
-                Text(url, color = colors.textMuted, fontSize = 11.5.sp, maxLines = 1)
-                if (result != null && result.message.isNotBlank()) {
+                if (result != null) {
                     Text(
                         text = result.message,
-                        color = if (result.ok) colors.textSecondary else colors.danger,
+                        color = if (result.ok) colors.success else colors.danger,
                         fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
                     )
                 }
             }
-            NativeAdaptivePill(
-                title = if (isTesting) "…" else "测速",
-                selected = false,
-                onClick = { if (!isTesting) onRetest() },
-            )
+            Surface(
+                onClick = { if (!anyTesting) onRetest() },
+                enabled = !anyTesting,
+                shape = CircleShape,
+                color = colors.chipFill,
+                border = BorderStroke(0.6.dp, colors.borderSubtle),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (isTesting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.8.dp,
+                            color = colors.textPrimary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = null,
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    Text(
+                        text = "测速",
+                        color = colors.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
     }
 }

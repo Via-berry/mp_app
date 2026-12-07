@@ -61,6 +61,10 @@
       "value": "No installed plugins"
     },
     {
+      "name": "mp_06caf5dc",
+      "value": "Web"
+    },
+    {
       "name": "mp_07c1bdfb",
       "value": "Refresh Account"
     },
@@ -107,6 +111,10 @@
     {
       "name": "mp_0d776c4b",
       "value": "Copy pairing code"
+    },
+    {
+      "name": "mp_0d7e9ade",
+      "value": "Could not verify this account. Sign in again."
     },
     {
       "name": "mp_0df05ba1",
@@ -231,6 +239,10 @@
     {
       "name": "mp_1_eea4bd1a",
       "value": "First day of each month"
+    },
+    {
+      "name": "mp_1a317b13",
+      "value": "Sign-in password"
     },
     {
       "name": "mp_1ba3846c",
@@ -401,6 +413,10 @@
       "value": "Subtitle Size"
     },
     {
+      "name": "mp_2f3a6a3e",
+      "value": "Could not load passkeys. Try again later."
+    },
+    {
       "name": "mp_2f752c00",
       "value": "Remove"
     },
@@ -425,12 +441,24 @@
       "value": "This installation is unpaired."
     },
     {
+      "name": "mp_32249c71",
+      "value": "Account & Bindings"
+    },
+    {
       "name": "mp_32bc332f",
       "value": "LAN Direct"
     },
     {
       "name": "mp_33246f6a",
       "value": "Done"
+    },
+    {
+      "name": "mp_3371cf20",
+      "value": "Native passkeys are not enabled for this instance."
+    },
+    {
+      "name": "mp_33a51c57",
+      "value": "This removes the record from this instance. You can remove the key separately in your password manager."
     },
     {
       "name": "mp_33b6a458",
@@ -573,6 +601,10 @@
       "value": "Enable to select this server in system widgets."
     },
     {
+      "name": "mp_44da0872",
+      "value": "Native passkeys are not yet enabled on this server for this platform."
+    },
+    {
       "name": "mp_4562024d",
       "value": "Apps"
     },
@@ -701,6 +733,10 @@
       "value": "Subscriptions"
     },
     {
+      "name": "mp_53d248e4",
+      "value": "Delete passkey"
+    },
+    {
       "name": "mp_55a8b99f",
       "value": "The service response could not be read. Check the backend version and address."
     },
@@ -751,6 +787,10 @@
     {
       "name": "mp_5b6bd8b2",
       "value": "Secure storage is unavailable. Unlock your device and try again."
+    },
+    {
+      "name": "mp_5c23b974",
+      "value": "Add passkey"
     },
     {
       "name": "mp_5c8a9476",
@@ -989,8 +1029,16 @@
       "value": "Explore Categories"
     },
     {
+      "name": "mp_7e60ffb1",
+      "value": "Passkey added."
+    },
+    {
       "name": "mp_7ea6ff3e",
       "value": "Unable to load playback information. Check the library item and server connection."
+    },
+    {
+      "name": "mp_7f045b4b",
+      "value": "Invalid authentication options. Check the configured instance address."
     },
     {
       "name": "mp_8150b51b",
@@ -1369,6 +1417,22 @@
       "value": "Data has expired. Open the App to refresh"
     },
     {
+      "name": "mp_app_c23bf8cd",
+      "value": "Existing web passkeys stay available. Add an app passkey to sign in directly to this instance."
+    },
+    {
+      "name": "mp_app_d95c0e1d",
+      "value": "Could not add the passkey. Check instance settings and the app domain association."
+    },
+    {
+      "name": "mp_app_domain_passkey_nativ_96754db6",
+      "value": "Configure APP_DOMAIN in server System Settings -> Basic, or add allowed addresses via PASSKEY_NATIVE_INSTANCE_URLS."
+    },
+    {
+      "name": "mp_app_domain_passkey_nativ_c00fdf2b",
+      "value": "Current server URL does not match the server APP_DOMAIN or PASSKEY_NATIVE_INSTANCE_URLS allowlist."
+    },
+    {
       "name": "mp_app_e726a7ad",
       "value": "The App navigation connection was interrupted. Update the instance frontend, then reopen."
     },
@@ -1557,6 +1621,10 @@
       "value": "Settings saved"
     },
     {
+      "name": "mp_c51c69cc",
+      "value": "No passkeys yet"
+    },
+    {
       "name": "mp_c55d54fe",
       "value": "Scrolling"
     },
@@ -1613,6 +1681,10 @@
       "value": "Retry now"
     },
     {
+      "name": "mp_cb6be3e5",
+      "value": "Passkeys"
+    },
+    {
       "name": "mp_cbd05864",
       "value": "Close player"
     },
@@ -1647,6 +1719,18 @@
     {
       "name": "mp_cf4f090b",
       "value": "Rename"
+    },
+    {
+      "name": "mp_cf79845d",
+      "value": "Could not delete the passkey. Check your sign-in password."
+    },
+    {
+      "name": "mp_cloudflare_a5b966cd",
+      "value": "Cloudflare"
+    },
+    {
+      "name": "mp_d013d4bd",
+      "value": "Registration is unavailable. Check the OS version, app signing and domain association."
     },
     {
       "name": "mp_d04f51a0",
@@ -1813,6 +1897,10 @@
       "value": "Resources & Media Flow"
     },
     {
+      "name": "mp_e16e03cb",
+      "value": "Passkey name"
+    },
+    {
       "name": "mp_e188ebca",
       "value": "Starting value"
     },
@@ -1957,6 +2045,10 @@
       "value": "Stream directly from bound Emby / Jellyfin / Plex servers when reachable, falling back to MoviePilot proxy automatically"
     },
     {
+      "name": "mp_emby_jellyfin_plex_f8e2d4df",
+      "value": "Emby · Jellyfin · Plex Personal Sync"
+    },
+    {
       "name": "mp_f0409080",
       "value": "Search"
     },
@@ -2085,6 +2177,10 @@
       "value": "Chinese Script Conversion"
     },
     {
+      "name": "mp_fd9ce928",
+      "value": "Manage sign-in keys for this account"
+    },
+    {
       "name": "mp_fdad07e6",
       "value": "Download %s, upload %s"
     },
@@ -2123,6 +2219,10 @@
     {
       "name": "mp_ffd10865",
       "value": "Night Mode / Vocal Boost"
+    },
+    {
+      "name": "mp_harmonyos_6_0_d857c546",
+      "value": "This device OS does not support native passkeys (requires HarmonyOS 6.0 or later)."
     },
     {
       "name": "mp_http_https_5ce090ea",
@@ -2187,6 +2287,10 @@
     {
       "name": "mp_moviepilot_1313e380",
       "value": "The network is unavailable. For local servers, check MoviePilot's Local Network permission in Settings."
+    },
+    {
+      "name": "mp_moviepilot_19ecc094",
+      "value": "This server version does not support native passkeys. Upgrade MoviePilot to the latest version."
     },
     {
       "name": "mp_moviepilot_44bc8971",
@@ -2329,6 +2433,14 @@
       "value": "Subscriptions"
     },
     {
+      "name": "mp_widget_55ab70bb",
+      "value": "Plugin card"
+    },
+    {
+      "name": "mp_widget_5fc9c548",
+      "value": "No active audio playback"
+    },
+    {
       "name": "mp_widget_66c5aa72",
       "value": "TV subscriptions"
     },
@@ -2345,8 +2457,20 @@
       "value": "Movie subscriptions"
     },
     {
+      "name": "mp_widget_943d096c",
+      "value": "Show plugin audio artwork, synced lyrics, and playback controls."
+    },
+    {
+      "name": "mp_widget_99854c7c",
+      "value": "Now playing"
+    },
+    {
       "name": "mp_widget_app_667ee75e",
       "value": "Choose a server enabled in the App and its read-only content."
+    },
+    {
+      "name": "mp_widget_c007cc5a",
+      "value": "Show custom data cards, dashboards, or shortcuts from enabled plugins."
     },
     {
       "name": "mp_widget_ce52b3cf",
@@ -2361,8 +2485,16 @@
       "value": "MoviePilot widgets"
     },
     {
+      "name": "mp_widget_moviepilot_51eb4e44",
+      "value": "MoviePilot Now Playing"
+    },
+    {
       "name": "mp_widget_moviepilot_a0cfe3e6",
       "value": "MoviePilot Status"
+    },
+    {
+      "name": "mp_widget_moviepilot_c6f24b55",
+      "value": "MoviePilot Plugin"
     }
   ]
 }

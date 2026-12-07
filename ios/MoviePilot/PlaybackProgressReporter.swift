@@ -7,6 +7,8 @@ import UIKit
 extension Notification.Name {
   /// 播放器成功向后端发送 `stopped` 终态后广播，用于触发详情页和继续观看栏静默刷新。
   static let moviePilotPlaybackDidStop = Notification.Name("MoviePilot.PlaybackDidStop")
+  /// 手动已播放状态获服务端确认后通知所有媒体页面刷新。
+  static let moviePilotWatchStateDidChange = Notification.Name("MoviePilot.WatchStateDidChange")
 }
 
 /// 主线程托管的短时后台任务租约，确保播放器关闭后终态 `stopped` 请求能发出且满足 Swift 6 严格并发校验。
@@ -36,7 +38,8 @@ final class PlaybackProgressReporter {
   static let shared = PlaybackProgressReporter()
 
   private static let clientIDKey = "nativeV2.playback.clientId"
-  private static let pendingStopsKey = "nativeV2.playback.pendingStops"
+  // v1 没有记录归属，不能将旧记录猜测归入当前账号。
+  private static let legacyPendingStopsKey = "nativeV2.playback.pendingStops"
 
   private var serialTailTask: Task<Void, Never>?
 
@@ -88,14 +91,17 @@ final class PlaybackProgressReporter {
     audioStreamIndex: Int? = nil,
     subtitleStreamIndex: Int? = nil
   ) {
-    guard !server.isEmpty, !itemId.isEmpty, !itemId.hasPrefix("file."), !itemId.hasPrefix("file:") else {
+    guard !server.isEmpty, !itemId.isEmpty, !itemId.hasPrefix("file."), !itemId.hasPrefix("file:")
+    else {
       return
     }
+    let storageKey = client.progressStorageKey
     let cid = clientID
     let dev = deviceName
     let ver = appVersion
     let isStop = decision.state == "stopped"
-    let backgroundLease = isStop ? PlaybackBackgroundTaskLease(name: "MoviePilot.PlaybackStop") : nil
+    let backgroundLease =
+      isStop ? PlaybackBackgroundTaskLease(name: "MoviePilot.PlaybackStop") : nil
 
     let previous = serialTailTask
     let task = Task { [weak self] in
@@ -140,7 +146,7 @@ final class PlaybackProgressReporter {
                 playbackTimeMs: decision.playbackTimeMs,
                 seq: decision.seq,
                 updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
-              )
+              ), storageKey: storageKey
             )
           }
           backgroundLease?.end()
@@ -152,14 +158,16 @@ final class PlaybackProgressReporter {
 
   /// 在网络恢复或下次起播时补报此前离线失败的终态 `stopped` 进度记录。
   func flushPendingStops(using client: MediaPlaybackClient) {
-    let pending = loadPendingStops()
-    guard !pending.isEmpty else { return }
+    let storageKey = client.progressStorageKey
     let cid = clientID
     let dev = deviceName
     let ver = appVersion
     let previous = serialTailTask
     let task = Task { [weak self] in
       await previous?.value
+      // 等前一个写入任务完成后重新读取，避免用旧快照覆盖新入队记录。
+      guard let self else { return }
+      let pending = self.loadPendingStops(storageKey: storageKey)
       var remaining: [PendingPlaybackStop] = []
       var flushedAny = false
       for entry in pending {
@@ -190,7 +198,7 @@ final class PlaybackProgressReporter {
         }
       }
       await MainActor.run {
-        self?.savePendingStops(remaining)
+        self.savePendingStops(remaining, storageKey: storageKey)
         if flushedAny {
           NotificationCenter.default.post(name: .moviePilotPlaybackDidStop, object: nil)
         }
@@ -199,28 +207,32 @@ final class PlaybackProgressReporter {
     serialTailTask = task
   }
 
-  private func loadPendingStops() -> [PendingPlaybackStop] {
-    guard let data = UserDefaults.standard.data(forKey: Self.pendingStopsKey),
+  /// 只读取调用方的实例账号队列；旧版无归属记录不参与补报。
+  private func loadPendingStops(storageKey: String) -> [PendingPlaybackStop] {
+    UserDefaults.standard.removeObject(forKey: Self.legacyPendingStopsKey)
+    guard let data = UserDefaults.standard.data(forKey: storageKey),
       let decoded = try? JSONDecoder().decode([PendingPlaybackStop].self, from: data)
     else { return [] }
     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
     return PlaybackProgressPlanner.normalizePendingStops(decoded, nowEpochMs: nowMs)
   }
 
-  private func savePendingStops(_ entries: [PendingPlaybackStop]) {
+  /// 保存指定归属的队列，跨账号任务不会覆盖彼此。
+  private func savePendingStops(_ entries: [PendingPlaybackStop], storageKey: String) {
     let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
     let normalized = PlaybackProgressPlanner.normalizePendingStops(entries, nowEpochMs: nowMs)
     if normalized.isEmpty {
-      UserDefaults.standard.removeObject(forKey: Self.pendingStopsKey)
+      UserDefaults.standard.removeObject(forKey: storageKey)
     } else if let data = try? JSONEncoder().encode(normalized) {
-      UserDefaults.standard.set(data, forKey: Self.pendingStopsKey)
+      UserDefaults.standard.set(data, forKey: storageKey)
     }
   }
 
-  private func recordPendingStop(_ stop: PendingPlaybackStop) {
-    var existing = loadPendingStops()
+  /// 在播放开始时固定的账号桶中追加失败终态。
+  private func recordPendingStop(_ stop: PendingPlaybackStop, storageKey: String) {
+    var existing = loadPendingStops(storageKey: storageKey)
     existing.append(stop)
-    savePendingStops(existing)
+    savePendingStops(existing, storageKey: storageKey)
   }
 }
 
@@ -305,7 +317,9 @@ enum MediaServerAccountBindingClient {
     guard let http = response as? HTTPURLResponse else {
       throw MediaServerAccountBindingError.message("无法连接服务器")
     }
-    if http.statusCode == 401 || (http.statusCode == 403 && APIClient.isTokenInvalidForbiddenBody(data)) {
+    if http.statusCode == 401
+      || (http.statusCode == 403 && APIClient.isTokenInvalidForbiddenBody(data))
+    {
       session.handleExternalUnauthorized()
       throw MediaServerAccountBindingError.unauthorized
     }
@@ -314,7 +328,8 @@ enum MediaServerAccountBindingClient {
         parseErrorMessage(from: data, fallback: "加载媒体服务器账号绑定失败"))
     }
     let decoder = JSONDecoder()
-    if let envelope = try? decoder.decode(Envelope<[MediaServerAccountBindingDTO]>.self, from: data),
+    if let envelope = try? decoder.decode(
+      Envelope<[MediaServerAccountBindingDTO]>.self, from: data),
       envelope.success
     {
       return envelope.data ?? []
@@ -338,7 +353,8 @@ enum MediaServerAccountBindingClient {
     if let token = token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
       payload["token"] = token
     } else {
-      if let username = username?.trimmingCharacters(in: .whitespacesAndNewlines), !username.isEmpty {
+      if let username = username?.trimmingCharacters(in: .whitespacesAndNewlines), !username.isEmpty
+      {
         payload["username"] = username
       }
       if let password, !password.isEmpty {
@@ -355,7 +371,9 @@ enum MediaServerAccountBindingClient {
     guard let http = response as? HTTPURLResponse else {
       throw MediaServerAccountBindingError.message("无法连接服务器")
     }
-    if http.statusCode == 401 || (http.statusCode == 403 && APIClient.isTokenInvalidForbiddenBody(data)) {
+    if http.statusCode == 401
+      || (http.statusCode == 403 && APIClient.isTokenInvalidForbiddenBody(data))
+    {
       session.handleExternalUnauthorized()
       throw MediaServerAccountBindingError.unauthorized
     }
@@ -372,7 +390,8 @@ enum MediaServerAccountBindingClient {
 
   static func unbind(session: NativeSession, server: String) async throws {
     let auth = try session.playbackAuthorization()
-    let url = try buildURL(address: auth.address, segments: ["mediaserver", "account-bindings", server])
+    let url = try buildURL(
+      address: auth.address, segments: ["mediaserver", "account-bindings", server])
     var request = URLRequest(url: url)
     request.httpMethod = "DELETE"
     request.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
@@ -381,7 +400,9 @@ enum MediaServerAccountBindingClient {
     guard let http = response as? HTTPURLResponse else {
       throw MediaServerAccountBindingError.message("无法连接服务器")
     }
-    if http.statusCode == 401 || (http.statusCode == 403 && APIClient.isTokenInvalidForbiddenBody(data)) {
+    if http.statusCode == 401
+      || (http.statusCode == 403 && APIClient.isTokenInvalidForbiddenBody(data))
+    {
       session.handleExternalUnauthorized()
       throw MediaServerAccountBindingError.unauthorized
     }

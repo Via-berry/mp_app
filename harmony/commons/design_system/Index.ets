@@ -73,9 +73,22 @@ export {
 export {
   resolveEntityLogoAsset,
   clearEntityLogoCache,
+  HarmonyRatingBadgeItem,
   HarmonyEntityLogo,
-  HarmonyEntityLogoPill
+  HarmonyEntityLogoPill,
+  HarmonyMultiRatingsRow
 } from './src/main/ets/components/HarmonyEntityLogo';
+
+export {
+  PluginCardAccentRgb,
+  PluginCardAccentColor
+} from './src/main/ets/components/PluginCardAccent';
+
+export {
+  HarmonyStructuredLogEntry,
+  parseHarmonyStructuredLogs,
+  harmonyLogLevelColor
+} from './src/main/ets/components/StructuredLogParser';
 
 export {
   HarmonySkeletonTone,
@@ -99,3 +112,14 @@ export {
   HarmonyAgentChatSkeleton,
   HarmonyPluginSheetSkeleton
 } from './src/main/ets/components/HarmonySkeletons';
+
+export {
+  HarmonyMediaZoomRect,
+  HarmonyZoomTransformState,
+  HarmonyHeroMotion
+} from './src/main/ets/components/MediaDetailMotion';
+
+export {
+  HarmonyMediaZoomStore,
+  HarmonyMediaZoomOverlay
+} from './src/main/ets/components/MediaZoomTransition';

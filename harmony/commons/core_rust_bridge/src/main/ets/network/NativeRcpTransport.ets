@@ -54,6 +54,15 @@ export class NativeRcpTransport {
     this.cookieJar.clear();
   }
 
+  hasCookie(name: string): boolean {
+    return this.cookieJar.has(name);
+  }
+
+  private static isResourceCookieImageEndpoint(url: string): boolean {
+    return url.includes('/api/v1/system/img/') || url.includes('/api/v1/system/cache/image') ||
+      url.includes('/api/v1/mediaserver/chapter-image');
+  }
+
   getCookieHeader(): string {
     const parts: string[] = [];
     this.cookieJar.forEach((value: string, key: string) => {
@@ -249,13 +258,19 @@ export class NativeRcpTransport {
     }
   }
 
-  /** 拉取二进制图片资源（仅在同源时携带 Bearer Token 与 Cookie，防止跨源泄露凭据）。 */
+  /** 拉取二进制图片资源（仅在同源时携带凭据，支持 `MoviePilot` 资源 Cookie 过期自动刷新重试，防止跨源泄露凭据）。 */
   async fetchBinary(url: string, token: string = ''): Promise<ArrayBuffer | null> {
+    return this.fetchBinaryInternal(url, token, true);
+  }
+
+  /** 图片响应限制为 8MB，Cookie 刷新重试仍保持原来的同源边界。 */
+  private async fetchBinaryInternal(url: string, token: string, allowCookieRefresh: boolean): Promise<ArrayBuffer | null> {
     const client = http.createHttp();
     const header: Record<string, string> = {};
-    header['Accept'] = 'image/*, */*';
+    header['Accept'] = 'image/avif, image/webp, image/apng, image/jpeg, image/png, image/*;q=0.8';
     const sameOrigin = this.isSameOriginUrl(url);
-    if (sameOrigin && token.length > 0) {
+    const isResourceCookieImg = sameOrigin && NativeRcpTransport.isResourceCookieImageEndpoint(url);
+    if (sameOrigin && token.length > 0 && !isResourceCookieImg) {
       header['Authorization'] = `Bearer ${token}`;
     }
     if (sameOrigin) {
@@ -269,32 +284,58 @@ export class NativeRcpTransport {
       method: http.RequestMethod.GET,
       header: header,
       expectDataType: http.HttpDataType.ARRAY_BUFFER,
+      maxLimit: 8 * 1024 * 1024,
       connectTimeout: 12000,
       readTimeout: 25000,
-      usingCache: true
+      usingCache: !sameOrigin
     };
     if (this.allowSelfSigned) {
       reqOpts.remoteValidation = 'skip';
     }
+    let needCookieRefresh = false;
     try {
       const resp = await client.request(url, reqOpts);
       if (resp.responseCode === 401 && sameOrigin && token.length > 0) {
-        this.notifyAuthIfExpired(url, token, 401, '');
-      }
-      if (resp.responseCode >= 200 && resp.responseCode < 300 && resp.result instanceof ArrayBuffer && resp.result.byteLength > 0) {
+        if (isResourceCookieImg && allowCookieRefresh && this.baseUrl.length > 0) {
+          needCookieRefresh = true;
+        } else if (!isResourceCookieImg) {
+          this.notifyAuthIfExpired(url, token, 401, '');
+        }
+      } else if (resp.responseCode >= 200 && resp.responseCode < 300 && resp.result instanceof ArrayBuffer &&
+        resp.result.byteLength > 0 && resp.result.byteLength <= 8 * 1024 * 1024) {
         return resp.result as ArrayBuffer;
       }
-      return null;
     } catch {
       return null;
     } finally {
       client.destroy();
     }
+    if (needCookieRefresh) {
+      try {
+        const refreshUrl = RustCoreBridge.buildV3EndpointUrl(this.baseUrl, ['media', 'source'], {});
+        const refreshResp = await this.execute(refreshUrl, 'GET', token);
+        if (refreshResp.status >= 200 && refreshResp.status < 300 && this.cookieJar.has('MoviePilot')) {
+          return await this.fetchBinaryInternal(url, token, false);
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 
-  /** 拉取受体积上限保护的同源二进制载荷（用于外挂字幕 <= 16MB、LRC 歌词 <= 2MB 与封面解码）。 */
-  async fetchBytesBounded(url: string, token: string = '', maxBytes: number = 16777216): Promise<ArrayBuffer | null> {
-    if (!this.isSameOriginUrl(url)) {
+  /**
+   * 流式拉取受体积上限保护的同源二进制载荷（外挂字幕 <= 64MB / 90s、LRC 歌词 <= 2MB 与封面解码）：
+   * - 强制不附带 `Range` / `If-Range` 头并声明 `Accept-Encoding: identity`，避免实时字体子集化上游返回 `200` 触发 `501`；
+   * - 使用 `requestInStream` 分块校验字节数，突破系统 `request()` 默认 5MB 缓冲限制且在超限时即时截断防内存溢出。
+   */
+  async fetchBytesBounded(
+    url: string,
+    token: string = '',
+    maxBytes: number = 67108864,
+    readTimeoutMs: number = 45000
+  ): Promise<ArrayBuffer | null> {
+    if (!this.isSameOriginUrl(url) || maxBytes <= 0) {
       return null;
     }
     const client = http.createHttp();
@@ -309,36 +350,78 @@ export class NativeRcpTransport {
       header['Cookie'] = cookieStr;
     }
     this.applyCloudflareHeaders(header, url);
+
+    let chunks: Uint8Array[] = [];
+    let receivedBytes = 0;
+    let exceededLimit = false;
+
+    client.on('headersReceive', (hdr: Object) => {
+      this.captureSetCookies(url, hdr);
+      const rec = hdr as Record<string, Object>;
+      const rawLen = rec['content-length'] ?? rec['Content-Length'];
+      if (rawLen !== undefined && rawLen !== null) {
+        const parsedLen = parseInt(String(rawLen).trim(), 10);
+        if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+          exceededLimit = true;
+          chunks = [];
+        }
+      }
+    });
+
+    client.on('dataReceive', (buf: ArrayBuffer) => {
+      if (exceededLimit || !buf || buf.byteLength === 0) {
+        return;
+      }
+      if (receivedBytes + buf.byteLength > maxBytes) {
+        exceededLimit = true;
+        chunks = [];
+        return;
+      }
+      const copy = new Uint8Array(buf.byteLength);
+      copy.set(new Uint8Array(buf));
+      chunks.push(copy);
+      receivedBytes += copy.byteLength;
+    });
+
     const reqOpts: http.HttpRequestOptions = {
       method: http.RequestMethod.GET,
       header: header,
-      expectDataType: http.HttpDataType.ARRAY_BUFFER,
       connectTimeout: 15000,
-      readTimeout: 45000,
+      readTimeout: Math.max(10000, Math.floor(readTimeoutMs)),
+      maxLimit: Math.min(100 * 1024 * 1024, Math.max(5 * 1024 * 1024, maxBytes)),
       usingCache: false
     };
     if (this.allowSelfSigned) {
       reqOpts.remoteValidation = 'skip';
     }
     try {
-      const resp = await client.request(url, reqOpts);
-      this.captureSetCookies(url, resp.header, resp.cookies ?? '');
-      if (resp.responseCode === 401 || resp.responseCode === 403) {
-        this.notifyAuthIfExpired(url, token, resp.responseCode, '');
+      const code = await client.requestInStream(url, reqOpts);
+      if (code === 401 || code === 403) {
+        this.notifyAuthIfExpired(url, token, code, '');
       }
-      if (
-        resp.responseCode >= 200 &&
-        resp.responseCode < 300 &&
-        resp.result instanceof ArrayBuffer &&
-        resp.result.byteLength > 0 &&
-        resp.result.byteLength <= maxBytes
-      ) {
-        return resp.result as ArrayBuffer;
+      if (!exceededLimit && code >= 200 && code < 300 && receivedBytes > 0 && receivedBytes <= maxBytes) {
+        if (chunks.length === 1) {
+          return chunks[0].buffer as ArrayBuffer;
+        }
+        const merged = new Uint8Array(receivedBytes);
+        let offset = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          merged.set(chunks[i], offset);
+          offset += chunks[i].byteLength;
+        }
+        chunks = [];
+        return merged.buffer as ArrayBuffer;
       }
       return null;
     } catch {
       return null;
     } finally {
+      try {
+        client.off('headersReceive');
+        client.off('dataReceive');
+      } catch {
+        // ignore listener cleanup
+      }
       client.destroy();
     }
   }
@@ -726,6 +809,109 @@ export class NativeRcpTransport {
       }
       client.destroy();
     }
+  }
+
+  /**
+   * 发起真实 SSE 流式 GET 请求并返回取消函数，用于 `/system/progress/{type}` 进度订阅。
+   */
+  startSseGet(
+    url: string,
+    token: string,
+    extraHeaders: Record<string, string>,
+    onEvent: (ev: SseEventChunk) => void
+  ): () => void {
+    const client = http.createHttp();
+    const header: Record<string, string> = {};
+    header['Accept'] = 'text/event-stream, application/json, */*';
+    const sameOrigin = this.isSameOriginUrl(url);
+    if (sameOrigin && token.length > 0) {
+      header['Authorization'] = `Bearer ${token}`;
+    }
+    if (sameOrigin) {
+      const cookieStr = this.getCookieHeader();
+      if (cookieStr.length > 0) {
+        header['Cookie'] = cookieStr;
+      }
+      this.applyCloudflareHeaders(header, url);
+    }
+    const keys = Object.keys(extraHeaders);
+    for (let i = 0; i < keys.length; i++) {
+      header[keys[i]] = extraHeaders[keys[i]];
+    }
+
+    const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+    let pending = '';
+    let dataLines: string[] = [];
+    let disposed = false;
+
+    const flushEvent = () => {
+      if (dataLines.length === 0) { return; }
+      const joined = dataLines.join('\n').trim();
+      dataLines = [];
+      if (!disposed && joined.length > 0 && joined !== '[DONE]') {
+        onEvent({ event: 'message', data: joined });
+      }
+    };
+
+    const consumeLines = (text: string) => {
+      pending += text;
+      const lines = pending.split('\n');
+      pending = lines.pop() ?? '';
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].replace(/\r$/, '');
+        if (line.length === 0) {
+          flushEvent();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.substring(5).trim());
+        }
+      }
+    };
+
+    client.on('headersReceive', (hdr: Object) => {
+      this.captureSetCookies(url, hdr);
+    });
+    client.on('dataReceive', (buf: ArrayBuffer) => {
+      if (disposed) { return; }
+      const chunkStr = decoder.decodeToString(new Uint8Array(buf), { stream: true });
+      consumeLines(chunkStr);
+    });
+
+    const streamOpts: http.HttpRequestOptions = {
+      method: http.RequestMethod.GET,
+      header: header,
+      connectTimeout: 20000,
+      readTimeout: 300000,
+      usingCache: false
+    };
+    if (this.allowSelfSigned) {
+      streamOpts.remoteValidation = 'skip';
+    }
+
+    client.requestInStream(url, streamOpts).then((code: number) => {
+      if (disposed) { return; }
+      if (pending.length > 0) {
+        consumeLines('\n');
+      }
+      flushEvent();
+      this.notifyAuthIfExpired(url, token, code, '');
+    }).catch(() => {
+      // 取消或网络中断均静默结束
+    });
+
+    return () => {
+      disposed = true;
+      try {
+        client.off('headersReceive');
+        client.off('dataReceive');
+      } catch {
+        // ignore listener cleanup
+      }
+      try {
+        client.destroy();
+      } catch {
+        // ignore client cleanup
+      }
+    };
   }
 
   /** 兼容旧签名：指向真实 V3 `/api/v1/message/agent/stream`。 */

@@ -98,11 +98,19 @@ export const HARMONY_PALETTES: HarmonyPalettePreset[] = [
   }
 ];
 
-/** 模块自定义配置项（用于「发现」10 模块与「我的」8 模块的显隐与顺序编排）。 */
+/** 模块自定义配置项（用于「发现」10 大内置模块 + 插件动态推荐榜单模块，以及「我的」8 模块的显隐与顺序编排）。 */
 export interface CustomModulePref {
   id: string;
   title: string;
   enabled: boolean;
+  apiPath?: string;
+  subtitle?: string;
+}
+
+export interface ExtraDiscoverRecommendMeta {
+  name: string;
+  apiPath: string;
+  type: string;
 }
 
 export const DEFAULT_DISCOVER_MODULES: CustomModulePref[] = [
@@ -137,6 +145,7 @@ export const DEFAULT_DASHBOARD_MODULES: CustomModulePref[] = [
  */
 export class HarmonyAppearanceStore {
   static readonly KEY_IS_DARK = 'mp_is_dark';
+  static readonly KEY_SYSTEM_IS_DARK = 'mp_system_is_dark';
   static readonly KEY_MODE = 'mp_appearance_mode';
   static readonly KEY_PALETTE_ID = 'mp_harmony_palette_id';
   static readonly KEY_BG_PRESET = 'mp_bg_preset';
@@ -165,6 +174,7 @@ export class HarmonyAppearanceStore {
       }
     };
     ensure<boolean>(HarmonyAppearanceStore.KEY_IS_DARK, true);
+    ensure<boolean>(HarmonyAppearanceStore.KEY_SYSTEM_IS_DARK, true);
     ensure<string>(HarmonyAppearanceStore.KEY_MODE, 'dark');
     ensure<string>(HarmonyAppearanceStore.KEY_PALETTE_ID, 'harmony_blue');
     ensure<string>(HarmonyAppearanceStore.KEY_BG_PRESET, GeneratedDesignTokens.DEFAULT_BACKGROUND_PRESET);
@@ -188,6 +198,7 @@ export class HarmonyAppearanceStore {
 
   static initDefaults(): void {
     AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_IS_DARK, true);
+    AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_SYSTEM_IS_DARK, true);
     AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_MODE, 'dark');
     AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_PALETTE_ID, 'harmony_blue');
     AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_BG_PRESET, GeneratedDesignTokens.DEFAULT_BACKGROUND_PRESET);
@@ -216,6 +227,59 @@ export class HarmonyAppearanceStore {
       }
     }
     return HARMONY_PALETTES[0];
+  }
+
+  /** 将任意持久化或外部传入的外观模式规范化为合法枚举值。 */
+  static normalizeMode(rawMode: string | undefined): HarmonyAppearanceMode {
+    if (rawMode === 'light') {
+      return 'light';
+    }
+    if (rawMode === 'system') {
+      return 'system';
+    }
+    return 'dark';
+  }
+
+  /** 根据外观模式与当前系统深浅状态解析实际深浅布尔值。 */
+  static resolveIsDark(mode: string | undefined, systemIsDark: boolean): boolean {
+    const normalized = HarmonyAppearanceStore.normalizeMode(mode);
+    if (normalized === 'light') {
+      return false;
+    }
+    if (normalized === 'system') {
+      return systemIsDark;
+    }
+    return true;
+  }
+
+  /** 切换外观模式并立即同步 `KEY_IS_DARK` 与当前色板的深浅强调色。 */
+  static applyMode(mode: HarmonyAppearanceMode, systemIsDark?: boolean): boolean {
+    const normalized = HarmonyAppearanceStore.normalizeMode(mode);
+    const resolvedSystemDark = systemIsDark !== undefined
+      ? systemIsDark
+      : (AppStorage.get<boolean>(HarmonyAppearanceStore.KEY_SYSTEM_IS_DARK) ?? true);
+    const nextIsDark = HarmonyAppearanceStore.resolveIsDark(normalized, resolvedSystemDark);
+    const paletteId = AppStorage.get<string>(HarmonyAppearanceStore.KEY_PALETTE_ID) ?? 'harmony_blue';
+    AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_MODE, normalized);
+    AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_IS_DARK, nextIsDark);
+    HarmonyAppearanceStore.applyPalette(paletteId, nextIsDark);
+    return nextIsDark;
+  }
+
+  /**
+   * 记录系统最新真实深浅状态；若当前模式为 `system`，同步刷新界面深浅状态与主题强调色。
+   * 仅应在应用未显式覆盖系统颜色模式时由系统配置回调调用。
+   */
+  static syncSystemDark(systemIsDark: boolean): boolean {
+    AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_SYSTEM_IS_DARK, systemIsDark);
+    const mode = HarmonyAppearanceStore.normalizeMode(AppStorage.get<string>(HarmonyAppearanceStore.KEY_MODE));
+    if (mode === 'system') {
+      const paletteId = AppStorage.get<string>(HarmonyAppearanceStore.KEY_PALETTE_ID) ?? 'harmony_blue';
+      AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_IS_DARK, systemIsDark);
+      HarmonyAppearanceStore.applyPalette(paletteId, systemIsDark);
+      return systemIsDark;
+    }
+    return AppStorage.get<boolean>(HarmonyAppearanceStore.KEY_IS_DARK) ?? (mode !== 'light');
   }
 
   static applyPalette(id: string, isDark: boolean): void {
@@ -251,7 +315,19 @@ export class HarmonyAppearanceStore {
     return JSON.stringify(snap);
   }
 
-  /** 从持久化 JSON 恢复外观与模块配置。 */
+  /** 将最新「发现」页模块编排同步写入 AppStorage，并返回可供落盘的完整快照 JSON。 */
+  static saveDiscoverModules(modules: CustomModulePref[]): string {
+    AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_DISCOVER_MODULES, JSON.stringify(modules));
+    return HarmonyAppearanceStore.exportSnapshot();
+  }
+
+  /** 将最新「我的」仪表盘模块编排同步写入 AppStorage，并返回可供落盘的完整快照 JSON。 */
+  static saveDashboardModules(modules: CustomModulePref[]): string {
+    AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_DASHBOARD_MODULES, JSON.stringify(modules));
+    return HarmonyAppearanceStore.exportSnapshot();
+  }
+
+  /** 从持久化 JSON 恢复外观与模块配置；`system` 模式下以当前系统真实深浅状态为准而非陈旧快照。 */
   static importSnapshot(rawJson: string): void {
     if (!rawJson || rawJson.trim().length === 0) {
       return;
@@ -259,8 +335,13 @@ export class HarmonyAppearanceStore {
     try {
       const rec = JSON.parse(rawJson) as Record<string, Object>;
       if (!rec || typeof rec !== 'object') { return; }
-      const mode = typeof rec['mode'] === 'string' ? (rec['mode'] as string) : 'dark';
-      const isDark = typeof rec['isDark'] === 'boolean' ? (rec['isDark'] as boolean) : (mode !== 'light');
+      const mode = HarmonyAppearanceStore.normalizeMode(
+        typeof rec['mode'] === 'string' ? (rec['mode'] as string) : undefined
+      );
+      const systemIsDark = AppStorage.has(HarmonyAppearanceStore.KEY_SYSTEM_IS_DARK)
+        ? (AppStorage.get<boolean>(HarmonyAppearanceStore.KEY_SYSTEM_IS_DARK) ?? true)
+        : (typeof rec['isDark'] === 'boolean' ? (rec['isDark'] as boolean) : true);
+      const isDark = HarmonyAppearanceStore.resolveIsDark(mode, systemIsDark);
       const paletteId = typeof rec['paletteId'] === 'string' ? (rec['paletteId'] as string) : 'harmony_blue';
       AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_MODE, mode);
       AppStorage.setOrCreate(HarmonyAppearanceStore.KEY_IS_DARK, isDark);
@@ -313,6 +394,16 @@ export class HarmonyAppearanceStore {
         if (def && !seen.has(id)) {
           seen.add(id);
           out.push({ id: def.id, title: def.title, enabled: Boolean(rec['enabled']) });
+        } else if (id.startsWith('plugin_recommend:') && !seen.has(id)) {
+          seen.add(id);
+          const apiPath = id.substring('plugin_recommend:'.length);
+          out.push({
+            id: id,
+            title: String(rec['title'] ?? apiPath),
+            enabled: Boolean(rec['enabled']),
+            apiPath: apiPath,
+            subtitle: typeof rec['subtitle'] === 'string' ? (rec['subtitle'] as string) : ''
+          });
         }
       }
       for (let i = 0; i < fallback.length; i++) {
@@ -324,6 +415,64 @@ export class HarmonyAppearanceStore {
     } catch {
       return fallback.map((m: CustomModulePref): CustomModulePref => ({ id: m.id, title: m.title, enabled: m.enabled }));
     }
+  }
+
+  /** 将已保存的发现页模块顺序与服务端插件动态注册的 `RecommendSource` 列表合并，自动剔除已撤销插件源。 */
+  static mergeDiscoverModules(
+    rawJson: string,
+    extraSources: ExtraDiscoverRecommendMeta[],
+    resetDefaults: boolean = false
+  ): CustomModulePref[] {
+    const base = resetDefaults
+      ? DEFAULT_DISCOVER_MODULES.map((m: CustomModulePref): CustomModulePref => ({ id: m.id, title: m.title, enabled: m.enabled }))
+      : HarmonyAppearanceStore.parseModules(rawJson, DEFAULT_DISCOVER_MODULES);
+    const extraById = new Map<string, ExtraDiscoverRecommendMeta>();
+    for (let i = 0; i < extraSources.length; i++) {
+      extraById.set(`plugin_recommend:${extraSources[i].apiPath}`, extraSources[i]);
+    }
+    const seen = new Set<string>();
+    const out: CustomModulePref[] = [];
+    for (let i = 0; i < base.length; i++) {
+      const item = base[i];
+      if (item.id.startsWith('plugin_recommend:')) {
+        const matched = extraById.get(item.id);
+        if (!matched) {
+          continue;
+        }
+        seen.add(item.id);
+        out.push({
+          id: item.id,
+          title: matched.name,
+          enabled: item.enabled,
+          apiPath: matched.apiPath,
+          subtitle: matched.type
+        });
+      } else if (!seen.has(item.id)) {
+        seen.add(item.id);
+        out.push({ id: item.id, title: item.title, enabled: item.enabled });
+      }
+    }
+    for (let i = 0; i < extraSources.length; i++) {
+      const src = extraSources[i];
+      const modId = `plugin_recommend:${src.apiPath}`;
+      if (!seen.has(modId)) {
+        seen.add(modId);
+        const created: CustomModulePref = {
+          id: modId,
+          title: src.name,
+          enabled: true,
+          apiPath: src.apiPath,
+          subtitle: src.type
+        };
+        const anchorIdx = out.findIndex((m: CustomModulePref) => m.id === 'libraries' || m.id === 'categories');
+        if (anchorIdx >= 0) {
+          out.splice(anchorIdx, 0, created);
+        } else {
+          out.push(created);
+        }
+      }
+    }
+    return out;
   }
 
   static getStops(presetId: string, isDark: boolean): string[] {

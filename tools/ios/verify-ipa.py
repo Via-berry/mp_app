@@ -13,10 +13,20 @@ from pathlib import Path, PurePosixPath
 
 WIDGET_GROUP = "group.org.moviepilot.widgets"
 BUNDLE_IDENTIFIER = "com.moviepilot.app"
+# 嵌入扩展白名单：目录名 -> (包名后缀, 完整的 NSExtension 声明)。
+WIDGET_EXTENSION = "MoviePilotWidgets"
+NOTIFICATION_EXTENSION = "MoviePilotNotificationService"
+EXTENSIONS = {
+    WIDGET_EXTENSION: (".widgets", {"NSExtensionPointIdentifier": "com.apple.widgetkit-extension"}),
+    NOTIFICATION_EXTENSION: (".notifications", {
+        "NSExtensionPointIdentifier": "com.apple.usernotifications.service",
+        "NSExtensionPrincipalClass": "MoviePilotNotificationService.NotificationMediaService",
+    }),
+}
 
 
-def verify_metadata_signature(signature: bytes, *, native_push: bool = False) -> None:
-    """主包精确允许生产 APNs 与共享组，扩展仅允许共享组；二者均不能夹带证书。"""
+def verify_metadata_signature(signature: bytes, *, native_push: bool = False, native_passkeys: bool = False) -> None:
+    """主包允许生产推送、头像通知、共享组及显式域名；扩展仅允许共享组，均不能夹带证书。"""
     if len(signature) < 12:
         raise ValueError("代码签名被截断")
     magic, length, count = struct.unpack_from(">3I", signature)
@@ -46,12 +56,17 @@ def verify_metadata_signature(signature: bytes, *, native_push: bool = False) ->
     expected = {"com.apple.security.application-groups": [WIDGET_GROUP]}
     if native_push:
         expected["aps-environment"] = "production"
+        expected["com.apple.developer.usernotifications.communication"] = True
+    if native_passkeys:
+        if not native_push:
+            raise ValueError("域名关联只能属于主 App")
+        expected["com.apple.developer.associated-domains"] = ["webcredentials:movie-pilot.org"]
     if 0 not in slots or entitlements != expected:
-        raise ValueError("发布包的 APNs 或 Widget 共享组声明不匹配")
+        raise ValueError("发布包的 APNs、头像通知或共享组声明不匹配")
 
 
-def verify_device_executable(binary: bytes, *, widget_metadata: bool = False, native_push: bool = False) -> None:
-    """核对 arm64 真机平台，并分别限制主包和扩展的无证书推送、共享组声明。"""
+def verify_device_executable(binary: bytes, *, widget_metadata: bool = False, native_push: bool = False, native_passkeys: bool = False) -> None:
+    """核对 arm64 真机平台，按显式能力验证主包与扩展的无证书权限声明。"""
     if len(binary) < 32:
         raise ValueError("主程序缺少 Mach-O 头")
     magic, cpu, _, file_type, commands, commands_size, _, _ = struct.unpack_from("<8I", binary)
@@ -84,11 +99,11 @@ def verify_device_executable(binary: bytes, *, widget_metadata: bool = False, na
     if widget_metadata:
         if signature is None:
             raise ValueError("组件包缺少用于重签的共享组元数据")
-        verify_metadata_signature(signature, native_push=native_push)
+        verify_metadata_signature(signature, native_push=native_push, native_passkeys=native_passkeys)
 
 
-def verify_ipa(path: Path, version: str, build_number: str) -> dict:
-    """读取实际 ZIP，分别验证主 App 与唯一 Widget 扩展的平台、版本、权限与签名边界。"""
+def verify_ipa(path: Path, version: str, build_number: str, *, native_passkeys: bool = True) -> dict:
+    """默认要求原生通行密钥，分别验证主 App 与嵌入扩展的平台、版本、权限与签名边界。"""
     with zipfile.ZipFile(path) as archive:
         corrupt = archive.testzip()
         if corrupt:
@@ -117,28 +132,33 @@ def verify_ipa(path: Path, version: str, build_number: str) -> dict:
         for key, value in expected.items():
             if info.get(key) != value:
                 raise ValueError(f"{key} 不匹配：{info.get(key)!r}，预期 {value!r}")
+        configured_passkeys = info.get("MoviePilotNativePasskeysEnabled", False)
+        if type(configured_passkeys) is not bool or configured_passkeys != native_passkeys:
+            raise ValueError("原生通行密钥入口必须与显式选择的发布权限一致")
         executable = info["CFBundleExecutable"]
         if not isinstance(executable, str) or "/" in executable or executable in {"", ".", ".."}:
             raise ValueError("App 主程序名称无效")
         app_root = plists[0].rsplit("/", 1)[0]
-        extensions = [name for name in names if name.endswith(".appex/Info.plist")]
+        extensions = sorted(name for name in names if name.endswith(".appex/Info.plist"))
         widgets_enabled = info.get("MoviePilotWidgetsEnabled") is True
-        widget_metadata = bool(extensions)
+        widget_metadata = f"{app_root}/PlugIns/{WIDGET_EXTENSION}.appex/Info.plist" in extensions
         if widgets_enabled and not widget_metadata:
             raise ValueError("已启用小组件却没有嵌入扩展")
-        verify_device_executable(archive.read(f"{app_root}/{executable}"), widget_metadata=True, native_push=True)
+        embedded = [NOTIFICATION_EXTENSION] + ([WIDGET_EXTENSION] if widget_metadata else [])
+        if extensions != sorted(f"{app_root}/PlugIns/{name}.appex/Info.plist" for name in embedded):
+            raise ValueError("发布包必须嵌入通知扩展，此外只能嵌入 MoviePilotWidgets 扩展")
+        verify_device_executable(archive.read(f"{app_root}/{executable}"), widget_metadata=True, native_push=True, native_passkeys=native_passkeys)
         if not archive.read(f"{app_root}/_CodeSignature/CodeResources"):
             raise ValueError("主包的 APNs 元数据缺少资源封装")
-        if widget_metadata:
-            extension_root = f"{app_root}/PlugIns/MoviePilotWidgets.appex"
-            if extensions != [f"{extension_root}/Info.plist"]:
-                raise ValueError("组件包必须且只能嵌入 MoviePilotWidgets 扩展")
-            extension = plistlib.loads(archive.read(extensions[0]))
+        for name in embedded:
+            suffix, declaration = EXTENSIONS[name]
+            extension_root = f"{app_root}/PlugIns/{name}.appex"
+            extension = plistlib.loads(archive.read(f"{extension_root}/Info.plist"))
             for key, expected_value in {
-                "CFBundleIdentifier": BUNDLE_IDENTIFIER + ".widgets",
+                "CFBundleIdentifier": BUNDLE_IDENTIFIER + suffix,
                 "CFBundleShortVersionString": version, "CFBundleVersion": build_number,
                 "DTPlatformName": "iphoneos", "CFBundleSupportedPlatforms": ["iPhoneOS"],
-                "NSExtension": {"NSExtensionPointIdentifier": "com.apple.widgetkit-extension"},
+                "NSExtension": declaration,
             }.items():
                 if extension.get(key) != expected_value:
                     raise ValueError(f"扩展 {key} 不匹配")
@@ -156,9 +176,11 @@ def verify_ipa(path: Path, version: str, build_number: str) -> dict:
         "architecture": "arm64",
         "bundleIdentifier": BUNDLE_IDENTIFIER,
         "apnsEnvironment": "production",
+        "nativePasskeys": native_passkeys,
         "signing": "ad-hoc metadata; requires re-signing",
         "widgets": widgets_enabled,
         "widgetExtension": widget_metadata,
+        "notificationExtension": True,
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
     }
 
@@ -169,8 +191,12 @@ def main() -> None:
     parser.add_argument("ipa", type=Path)
     parser.add_argument("--version", required=True)
     parser.add_argument("--build-number", default="1")
+    passkeys = parser.add_mutually_exclusive_group()
+    passkeys.add_argument("--native-passkeys", dest="native_passkeys", action="store_true", help="验证默认启用的原生通行密钥与域名权限")
+    passkeys.add_argument("--no-native-passkeys", dest="native_passkeys", action="store_false", help="仅验证显式禁用通行密钥的临时测试包")
+    parser.set_defaults(native_passkeys=True)
     args = parser.parse_args()
-    print(json.dumps(verify_ipa(args.ipa, args.version, args.build_number), ensure_ascii=False))
+    print(json.dumps(verify_ipa(args.ipa, args.version, args.build_number, native_passkeys=args.native_passkeys), ensure_ascii=False))
 
 
 if __name__ == "__main__":

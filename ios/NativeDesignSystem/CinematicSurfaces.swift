@@ -116,6 +116,163 @@ struct NativeAdaptiveBadge: View {
   }
 }
 
+/// 免配置多来源媒体评分微标数据（统一承载 IMDb / TMDB / 烂番茄新鲜度 / 豆瓣 / Bangumi / AniList）。
+struct NativeMediaRatingBadge: Identifiable, Hashable, Sendable {
+  /// 受支持的评分来源标识及固定展示优先级顺序。
+  enum Source: String, CaseIterable, Hashable, Sendable {
+    case imdb
+    case tmdb
+    case rottenTomatoes = "rottentomatoes"
+    case douban
+    case bangumi
+    case anilist
+    case community
+  }
+
+  let source: Source
+  let displayText: String
+
+  var id: String { source.rawValue }
+
+  /// 将 10 分制浮点分数格式化为单小数位文本；无有效正分时返回 `nil`。
+  static func formatTenScale(_ value: Double?) -> String? {
+    guard let value, value.isFinite, value > 0 else { return nil }
+    return String(format: "%.1f", min(value, 10.0))
+  }
+
+  /// 将百分制新鲜度格式化为整数百分比文本；无有效正值时返回 `nil`。
+  static func formatPercent(_ value: Double?) -> String? {
+    guard let value, value.isFinite, value > 0 else { return nil }
+    return "\(Int(min(max(value, 1), 100).rounded()))%"
+  }
+
+  /// 将后端 `media_source` 或媒体服务器 `ratings[].source` 归一化为标准评分来源枚举。
+  static func mapSource(_ raw: String?) -> Source? {
+    switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "imdb": .imdb
+    case "themoviedb", "tmdb": .tmdb
+    case "rottentomatoes", "rotten_tomatoes", "rt", "critic": .rottenTomatoes
+    case "douban", "douban_movie": .douban
+    case "bangumi", "bgm": .bangumi
+    case "anilist": .anilist
+    case "community": .community
+    default: nil
+    }
+  }
+}
+
+/// 发现页主视觉与影视/媒体库详情页共用的紧凑多元评分微标横排（品牌小图标 + 等宽粗体分数）。
+@MainActor
+struct NativeMediaRatingsRow: View {
+  let badges: [NativeMediaRatingBadge]
+  var textColor: Color = .primary
+  var compact: Bool = false
+
+  var body: some View {
+    if !badges.isEmpty {
+      HStack(spacing: compact ? 9 : 12) {
+        ForEach(badges) { badge in
+          HStack(spacing: 4.5) {
+            sourceMicroIcon(for: badge.source)
+            Text(badge.displayText)
+              .font((compact ? Font.caption2 : Font.caption).monospacedDigit().weight(.bold))
+              .foregroundStyle(textColor)
+              .lineLimit(1)
+          }
+        }
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(accessibilitySummary)
+    }
+  }
+
+  private var accessibilitySummary: String {
+    badges.map { badge in
+      let name: String =
+        switch badge.source {
+        case .imdb: "IMDb"
+        case .tmdb: "TMDB"
+        case .rottenTomatoes: "烂番茄"
+        case .douban: "豆瓣"
+        case .bangumi: "Bangumi"
+        case .anilist: "AniList"
+        case .community: "评分"
+        }
+      return "\(name) \(badge.displayText)"
+    }.joined(separator: "，")
+  }
+
+  @ViewBuilder
+  private func sourceMicroIcon(for source: NativeMediaRatingBadge.Source) -> some View {
+    let iconSide: CGFloat = compact ? 14 : 15.5
+    switch source {
+    case .imdb:
+      Text("IMDb")
+        .font(.system(size: compact ? 8.5 : 9.5, weight: .black, design: .rounded))
+        .tracking(-0.3)
+        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.08))
+        .padding(.horizontal, compact ? 4 : 4.8)
+        .padding(.vertical, compact ? 1.2 : 1.6)
+        .background(
+          Color(red: 0.96, green: 0.77, blue: 0.09),
+          in: RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+        )
+    case .tmdb:
+      Image("logo-tmdb")
+        .resizable()
+        .scaledToFit()
+        .frame(width: iconSide, height: iconSide)
+        .clipShape(RoundedRectangle(cornerRadius: 3.8, style: .continuous))
+    case .rottenTomatoes:
+      ZStack(alignment: .top) {
+        Circle()
+          .fill(
+            LinearGradient(
+              colors: [
+                Color(red: 1.00, green: 0.28, blue: 0.14),
+                Color(red: 0.88, green: 0.12, blue: 0.05),
+              ],
+              startPoint: .topLeading,
+              endPoint: .bottomTrailing
+            )
+          )
+          .frame(width: iconSide - 1.5, height: iconSide - 1.5)
+          .offset(y: 1)
+        Capsule()
+          .fill(Color(red: 0.18, green: 0.72, blue: 0.30))
+          .frame(width: 6.5, height: 2.6)
+      }
+      .frame(width: iconSide, height: iconSide)
+    case .douban:
+      Image("logo-douban")
+        .resizable()
+        .scaledToFit()
+        .frame(width: iconSide, height: iconSide)
+        .clipShape(RoundedRectangle(cornerRadius: 3.8, style: .continuous))
+    case .bangumi:
+      Image("logo-bangumi")
+        .resizable()
+        .scaledToFit()
+        .frame(width: iconSide, height: iconSide)
+        .clipShape(RoundedRectangle(cornerRadius: 3.8, style: .continuous))
+    case .anilist:
+      Text("AL")
+        .font(.system(size: compact ? 8.5 : 9.5, weight: .black, design: .rounded))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1.5)
+        .background(
+          Color(red: 0.01, green: 0.66, blue: 1.00),
+          in: RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+        )
+    case .community:
+      Image(systemName: "star.fill")
+        .font(.system(size: compact ? 10.5 : 12, weight: .bold))
+        .foregroundStyle(NativeTheme.warning)
+    }
+  }
+}
+
 /// 统一自适应筛选/切换胶囊按钮：选中态高对比实色白字，未选态自适应磨砂底与清晰边框文字。
 @MainActor
 struct NativeAdaptivePill: View {
@@ -311,6 +468,45 @@ struct NativeHeroNavigationBarModifier: ViewModifier {
   }
 }
 
+/// 为海报/封面卡片绑定 iOS 18+ 系统原生缩放转场源锚点（匹配系统相册式卡片放大与收起动效）。
+/// 在 iOS 18 以下或开启“减弱动态效果”时自动退回默认导航转场。
+@MainActor
+private struct NativeMediaZoomSourceModifier<ID: Hashable>: ViewModifier {
+  let id: ID?
+  let namespace: Namespace.ID?
+  let cornerRadius: CGFloat
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if #available(iOS 18.0, *), !reduceMotion, let id, let namespace {
+      content.matchedTransitionSource(id: id, in: namespace) { source in
+        source.clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+      }
+    } else {
+      content
+    }
+  }
+}
+
+/// 为媒体与媒体库详情页启用 iOS 18+ 系统原生缩放转场：
+/// 打开时由海报卡片平滑放大至全屏，快速下滑、边缘右滑或双指合并时交互式缩小回原海报卡片。
+@MainActor
+private struct NativeMediaZoomDestinationModifier<ID: Hashable>: ViewModifier {
+  let sourceID: ID?
+  let namespace: Namespace.ID?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if #available(iOS 18.0, *), !reduceMotion, let sourceID, let namespace {
+      content.navigationTransition(.zoom(sourceID: sourceID, in: namespace))
+    } else {
+      content
+    }
+  }
+}
+
 extension View {
   /// 为普通滚动页配置跨版本自适应顶部导航栏（首屏全透，iOS 26 以下上滚自动浮现毛玻璃）。
   func nativeTopNavigationBar() -> some View {
@@ -322,6 +518,24 @@ extension View {
     modifier(
       NativeHeroNavigationBarModifier(
         scrollProgress: scrollProgress, scrolledTitle: scrolledTitle))
+  }
+
+  /// 将当前海报/封面视图注册为 iOS 18+ 原生缩放转场源卡片。
+  func nativeMediaZoomSource<ID: Hashable>(
+    id: ID?,
+    in namespace: Namespace.ID?,
+    cornerRadius: CGFloat = 13
+  ) -> some View {
+    modifier(
+      NativeMediaZoomSourceModifier(id: id, namespace: namespace, cornerRadius: cornerRadius))
+  }
+
+  /// 为当前详情页绑定对应的 iOS 18+ 原生缩放转场源标识。
+  func nativeMediaZoomDestination<ID: Hashable>(
+    sourceID: ID?,
+    in namespace: Namespace.ID?
+  ) -> some View {
+    modifier(NativeMediaZoomDestinationModifier(sourceID: sourceID, namespace: namespace))
   }
 }
 
@@ -344,16 +558,23 @@ struct CinematicAmbientGradient: View {
   @Environment(\.scenePhase) private var scenePhase
   @ObservedObject private var appearance = NativeAppearanceStore.shared
 
-  /// 仅在前台、启用动态背景、未开启减弱动态与非低电量模式下缓慢流动。
+  /// 仅在前台、启用动态背景、未开启减弱动态、非纯黑模式与非低电量模式下缓慢流动。
   private var isPaused: Bool {
     !appearance.animateBackground || reduceMotion || scenePhase != .active
+      || (colorScheme == .dark && appearance.pureBlackDark)
       || ProcessInfo.processInfo.isLowPowerModeEnabled
   }
 
   var body: some View {
-    TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: isPaused)) { timeline in
-      let phase = isPaused ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
-      gradientView(at: phase)
+    if colorScheme == .dark && appearance.pureBlackDark {
+      Color.black
+    } else if isPaused {
+      // 静态状态不创建动画时钟，避免隐藏的帧调度仍阻止界面进入空闲。
+      gradientView(at: 0)
+    } else {
+      TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { timeline in
+        gradientView(at: timeline.date.timeIntervalSinceReferenceDate)
+      }
     }
   }
 
@@ -426,6 +647,91 @@ struct CinematicBackground: View {
   }
 }
 
+/// 面板视觉层级：`.glass` 用于主角卡片（身份卡、勋章展柜、总览卡），`.subtle` 用于高密度列表项与工具磁贴以减弱重复线框感。
+enum CinematicPanelStyle: Sendable {
+  case glass
+  case subtle
+}
+
+/// 海报主色提取器：从海报/剧照下半部极速采样并调和为深邃丝绒电影底色，使详情页与发现页融底自然呼应画面情绪。
+@MainActor
+enum NativePosterToneExtractor {
+  private static let cache = NSCache<NSString, UIColor>()
+
+  /// 提取图片下半部的深邃电影融底色（高饱和微调 + 深暗明度），保障前景白色标题对比度始终充裕。
+  static func velvetFadeColor(for image: UIImage, cacheKey: String) -> Color {
+    let nsKey = cacheKey as NSString
+    if let cached = cache.object(forKey: nsKey) {
+      return Color(uiColor: cached)
+    }
+    let extracted = computeVelvetColor(from: image)
+    cache.setObject(extracted, forKey: nsKey)
+    return Color(uiColor: extracted)
+  }
+
+  private static func computeVelvetColor(from image: UIImage) -> UIColor {
+    let fallback = UIColor(red: 14 / 255, green: 16 / 255, blue: 24 / 255, alpha: 1)
+    guard let cgImage = image.cgImage else { return fallback }
+    let width = 8
+    let height = 4
+    let cropY = Int(Double(cgImage.height) * 0.52)
+    let cropHeight = max(cgImage.height - cropY, 1)
+    let cropRect = CGRect(x: 0, y: cropY, width: cgImage.width, height: cropHeight)
+    let sampleSource = cgImage.cropping(to: cropRect) ?? cgImage
+
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard
+      let ctx = CGContext(
+        data: &bytes,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+      )
+    else { return fallback }
+    ctx.interpolationQuality = .low
+    ctx.draw(sampleSource, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+    var totalR: CGFloat = 0
+    var totalG: CGFloat = 0
+    var totalB: CGFloat = 0
+    var totalWeight: CGFloat = 0
+    for idx in 0..<(width * height) {
+      let base = idx * 4
+      let r = CGFloat(bytes[base]) / 255.0
+      let g = CGFloat(bytes[base + 1]) / 255.0
+      let b = CGFloat(bytes[base + 2]) / 255.0
+      let maxC = max(r, max(g, b))
+      let minC = min(r, min(g, b))
+      let sat = maxC > 0.001 ? (maxC - minC) / maxC : 0
+      // 偏向采集有色相倾向的中景像素，避免纯黑或过曝高光主导色调。
+      let weight = 0.35 + sat * 1.15
+      totalR += r * weight
+      totalG += g * weight
+      totalB += b * weight
+      totalWeight += weight
+    }
+    guard totalWeight > 0 else { return fallback }
+    let avgColor = UIColor(
+      red: totalR / totalWeight,
+      green: totalG / totalWeight,
+      blue: totalB / totalWeight,
+      alpha: 1
+    )
+    var h: CGFloat = 0
+    var s: CGFloat = 0
+    var b: CGFloat = 0
+    var a: CGFloat = 1
+    guard avgColor.getHue(&h, saturation: &s, brightness: &b, alpha: &a) else { return fallback }
+    let velvetSat = min(max(s * 0.72, 0.14), 0.46)
+    let velvetBright = min(max(b * 0.24, 0.065), 0.115)
+    return UIColor(hue: h, saturation: velvetSat, brightness: velvetBright, alpha: 1)
+  }
+}
+
 /// Cinematic 透明玻璃分组；在深色下透出渐变底色，在浅色下呈现通透磨砂白玻璃层次。
 @MainActor
 struct CinematicPanel<Content: View>: View {
@@ -434,12 +740,22 @@ struct CinematicPanel<Content: View>: View {
   @Environment(\.colorScheme) private var colorScheme
   @ObservedObject private var appearance = NativeAppearanceStore.shared
   private let padding: CGFloat
+  private let cornerRadius: CGFloat
+  private let style: CinematicPanelStyle
   private let showsShadow: Bool
   private let content: Content
 
-  /// 统一边距和圆角，同时允许表单行使用零内边距或禁用阴影避免在 Form 单元格内被裁切。
-  init(padding: CGFloat = 18, showsShadow: Bool = true, @ViewBuilder content: () -> Content) {
+  /// 统一边距、圆角与视觉层级，同时允许表单行使用零内边距或禁用阴影避免在 Form 单元格内被裁切。
+  init(
+    padding: CGFloat = 18,
+    cornerRadius: CGFloat = CinematicStyle.radius,
+    style: CinematicPanelStyle = .glass,
+    showsShadow: Bool = true,
+    @ViewBuilder content: () -> Content
+  ) {
     self.padding = padding
+    self.cornerRadius = cornerRadius
+    self.style = style
     self.showsShadow = showsShadow
     self.content = content()
   }
@@ -447,17 +763,18 @@ struct CinematicPanel<Content: View>: View {
   /// 降低透明度时换为同色系实底，浅色与深色自动匹配边框高光与投影深度。
   var body: some View {
     let isLight = colorScheme == .light
+    let isSubtle = style == .subtle
     let borderColors: [Color] =
       isLight
       ? [
-        .white.opacity(0.85),
-        .black.opacity(contrast == .increased ? 0.20 : 0.08),
-        appearance.accentColor.opacity(0.18),
+        .white.opacity(isSubtle ? 0.65 : 0.85),
+        .black.opacity(contrast == .increased ? 0.20 : (isSubtle ? 0.055 : 0.08)),
+        appearance.accentColor.opacity(isSubtle ? 0.08 : 0.16),
       ]
       : [
-        .white.opacity(contrast == .increased ? 0.40 : 0.175),
-        .white.opacity(contrast == .increased ? 0.24 : 0.070),
-        .white.opacity(contrast == .increased ? 0.32 : 0.125),
+        .white.opacity(contrast == .increased ? 0.40 : (isSubtle ? 0.085 : 0.145)),
+        .white.opacity(contrast == .increased ? 0.24 : (isSubtle ? 0.032 : 0.055)),
+        .white.opacity(contrast == .increased ? 0.32 : (isSubtle ? 0.055 : 0.095)),
       ]
     content
       .padding(padding)
@@ -468,24 +785,27 @@ struct CinematicPanel<Content: View>: View {
           contrast: contrast,
           colorScheme: colorScheme,
           accentColor: appearance.accentColor,
-          showsShadow: showsShadow
+          pureBlackDark: appearance.pureBlackDark,
+          cornerRadius: cornerRadius,
+          style: style,
+          showsShadow: showsShadow && !isSubtle
         )
       )
       .overlay(
         shape.strokeBorder(
           LinearGradient(colors: borderColors, startPoint: .topLeading, endPoint: .bottomTrailing),
-          lineWidth: contrast == .increased ? 1 : 0.75
+          lineWidth: contrast == .increased ? 1 : (isSubtle ? 0.55 : 0.72)
         ).allowsHitTesting(false)
       )
   }
 
-  /// 相关卡片、表单与状态面板采用相同的连续圆角。
+  /// 相关卡片、表单与状态面板采用连续圆角，并允许按同心规则指定外圆角。
   private var shape: RoundedRectangle {
-    RoundedRectangle(cornerRadius: CinematicStyle.radius, style: .continuous)
+    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
   }
 }
 
-/// 正文以轻系统材质和主题强调色染色透出底色；支持深色暗透玻璃与浅色磨砂白玻璃。
+/// 正文以轻系统材质和主题强调色染色透出底色；支持深色暗透玻璃、OLED 纯黑轻层叠与浅色磨砂白玻璃。
 /// 投影只挂在背景里的单个填充形状上，而不是整张卡片内容上，避免滚动时逐帧离屏合成整棵子树。
 @MainActor
 private struct CinematicPanelSurface: ViewModifier {
@@ -493,20 +813,29 @@ private struct CinematicPanelSurface: ViewModifier {
   let contrast: ColorSchemeContrast
   let colorScheme: ColorScheme
   let accentColor: Color
+  let pureBlackDark: Bool
+  let cornerRadius: CGFloat
+  let style: CinematicPanelStyle
   let showsShadow: Bool
 
   @ViewBuilder
   func body(content: Content) -> some View {
-    let shape = RoundedRectangle(cornerRadius: CinematicStyle.radius, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     let isLight = colorScheme == .light
     let increased = contrast == .increased
+    let isSubtle = style == .subtle
     let shadowRadius: CGFloat = showsShadow ? (isLight ? 8 : 10) : 0
     let shadowY: CGFloat = showsShadow ? (isLight ? 3 : 5) : 0
     if reduceTransparency {
       // 实底卡片本身不透明，投影颜色沿用原值。
       content.background {
         shape
-          .fill(isLight ? Color(red: 0.97, green: 0.97, blue: 0.99) : CinematicStyle.solidSurface)
+          .fill(
+            isLight
+              ? Color(red: 0.97, green: 0.97, blue: 0.99)
+              : (pureBlackDark
+                ? Color(red: 0.08, green: 0.09, blue: 0.12) : CinematicStyle.solidSurface)
+          )
           .shadow(
             color: shadowColor(isLight ? 0.055 : 0.08), radius: shadowRadius, y: shadowY)
       }
@@ -515,27 +844,41 @@ private struct CinematicPanelSurface: ViewModifier {
       // 颜色不透明度按改动前后截图实测校准，使投影深浅与原先整卡投影一致。
       content.background {
         ZStack {
-          shape.fill(.ultraThinMaterial).opacity(increased ? 0.92 : 0.76)
-          shape.fill(Color.white.opacity(increased ? 0.78 : 0.56))
+          shape.fill(.ultraThinMaterial).opacity(increased ? 0.92 : (isSubtle ? 0.64 : 0.76))
+          shape.fill(Color.white.opacity(increased ? 0.78 : (isSubtle ? 0.48 : 0.56)))
             .shadow(
               color: shadowColor(increased ? 0.085 : 0.13), radius: shadowRadius, y: shadowY)
-          shape.fill(
-            LinearGradient(
-              colors: [accentColor.opacity(0.05), .clear, accentColor.opacity(0.03)],
-              startPoint: .topLeading, endPoint: .bottomTrailing))
+          if !isSubtle {
+            shape.fill(
+              LinearGradient(
+                colors: [accentColor.opacity(0.05), .clear, accentColor.opacity(0.03)],
+                startPoint: .topLeading, endPoint: .bottomTrailing))
+          }
         }
+      }
+    } else if pureBlackDark {
+      // OLED 纯黑画布下采用深石墨微浮表面，保持层级清晰且零发灰雾感。
+      content.background {
+        shape.fill(
+          Color(red: 0.075, green: 0.082, blue: 0.105)
+            .opacity(increased ? 0.96 : (isSubtle ? 0.78 : 0.90))
+        )
       }
     } else {
       // 深色采用纯净中性白色镜面玻璃提亮，彻底移除重色颜料染色与浓重黑影，使底层渐变清澈透出并呈现轻盈玻璃边界。
       content.background {
         ZStack {
-          shape.fill(Color.white.opacity(increased ? 0.095 : 0.046))
+          shape.fill(Color.white.opacity(increased ? 0.095 : (isSubtle ? 0.036 : 0.048)))
           shape.fill(
             LinearGradient(
               stops: [
-                .init(color: .white.opacity(increased ? 0.038 : 0.020), location: 0),
+                .init(
+                  color: .white.opacity(increased ? 0.038 : (isSubtle ? 0.012 : 0.022)),
+                  location: 0),
                 .init(color: .white.opacity(0.004), location: 0.48),
-                .init(color: .white.opacity(increased ? 0.020 : 0.010), location: 1),
+                .init(
+                  color: .white.opacity(increased ? 0.020 : (isSubtle ? 0.006 : 0.010)),
+                  location: 1),
               ],
               startPoint: .topLeading,
               endPoint: .bottomTrailing
@@ -1126,14 +1469,15 @@ struct NativeMediaDetailSkeletonView: View {
           NativeSkeletonBlock(height: 48, cornerRadius: 24)
         }
 
-        CinematicPanel(padding: 18) {
-          VStack(alignment: .leading, spacing: 10) {
-            NativeSkeletonBlock(width: 76, height: 16, cornerRadius: 5)
-            NativeSkeletonBlock(height: 13, cornerRadius: 5)
-            NativeSkeletonBlock(height: 13, cornerRadius: 5)
-            NativeSkeletonBlock(width: 220, height: 13, cornerRadius: 5)
-          }
+        VStack(alignment: .leading, spacing: 8) {
+          NativeSkeletonBlock(width: 76, height: 16, cornerRadius: 5)
+          NativeSkeletonBlock(height: 13, cornerRadius: 5)
+          NativeSkeletonBlock(height: 13, cornerRadius: 5)
+          NativeSkeletonBlock(width: 220, height: 13, cornerRadius: 5)
         }
+        .padding(.horizontal, 2)
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
 
         if isTelevision {
           VStack(alignment: .leading, spacing: 14) {
@@ -1516,6 +1860,7 @@ struct NativeCardListSkeletonView: View {
               cardItem(at: index)
             }
           }
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
     }
@@ -1586,7 +1931,9 @@ struct NativeCardListSkeletonView: View {
             }
             .padding(.top, 2)
           }
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
       }
 
     case .downloadCard:
@@ -1989,56 +2336,87 @@ struct NativeCardListSkeletonView: View {
   }
 }
 
-/// 订阅主页面首帧占位骨架：包含顶部分区切换胶囊（可选）、追剧总览英雄卡、分类与搜索栏以及多列自适应订阅卡片列表。
+/// 订阅主页面首帧占位骨架：包含顶部分区切换胶囊（可选）、追剧总览英雄卡、自适应双行/单行分类搜索栏以及多列自适应订阅卡片列表，严格对齐真实订阅卡片容器宽度。
 @MainActor
 struct NativeSubscriptionsHubSkeletonView: View {
   var columns: Int = 1
   var includesModePills: Bool = false
+  var includesOverviewHeader: Bool = true
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: 15) {
       if includesModePills {
         HStack(spacing: 8) {
-          NativeSkeletonBlock(width: 96, height: 36, cornerRadius: 18)
-          NativeSkeletonBlock(width: 92, height: 36, cornerRadius: 18)
-          NativeSkeletonBlock(width: 92, height: 36, cornerRadius: 18)
+          NativeSkeletonBlock(width: 84, height: 36, cornerRadius: 18)
+          NativeSkeletonBlock(width: 80, height: 36, cornerRadius: 18)
+          NativeSkeletonBlock(width: 80, height: 36, cornerRadius: 18)
           Spacer(minLength: 0)
         }
       }
 
-      CinematicPanel(padding: 16) {
-        VStack(alignment: .leading, spacing: 13) {
-          HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-              NativeSkeletonBlock(width: 118, height: 30, cornerRadius: 8)
-              NativeSkeletonBlock(width: 168, height: 13, cornerRadius: 5)
+      if includesOverviewHeader {
+        CinematicPanel(padding: 16) {
+          VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+              VStack(alignment: .leading, spacing: 6) {
+                NativeSkeletonBlock(width: 118, height: 30, cornerRadius: 8)
+                NativeSkeletonBlock(width: 168, height: 13, cornerRadius: 5)
+              }
+              Spacer(minLength: 8)
+              VStack(alignment: .trailing, spacing: 5) {
+                NativeSkeletonBlock(width: 48, height: 20, cornerRadius: 6)
+                NativeSkeletonBlock(width: 44, height: 11, cornerRadius: 4)
+              }
             }
-            Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 5) {
-              NativeSkeletonBlock(width: 48, height: 20, cornerRadius: 6)
-              NativeSkeletonBlock(width: 44, height: 11, cornerRadius: 4)
+            NativeSkeletonBlock(height: 6.5, cornerRadius: 3.5)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .nativeSkeletonShimmer()
+
+        if columns > 1 {
+          HStack(spacing: 10) {
+            HStack(spacing: 8) {
+              NativeSkeletonBlock(width: 56, height: 36, cornerRadius: 18)
+              NativeSkeletonBlock(width: 52, height: 36, cornerRadius: 18)
+              NativeSkeletonBlock(width: 62, height: 36, cornerRadius: 18)
+              NativeSkeletonBlock(width: 52, height: 36, cornerRadius: 18)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 8) {
+              NativeSkeletonBlock(height: 36, cornerRadius: 18)
+              NativeSkeletonBlock(width: 36, height: 36, cornerRadius: 18)
+            }
+            .frame(width: 284)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .nativeSkeletonShimmer()
+        } else {
+          VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+              NativeSkeletonBlock(width: 56, height: 36, cornerRadius: 18)
+              NativeSkeletonBlock(width: 52, height: 36, cornerRadius: 18)
+              NativeSkeletonBlock(width: 62, height: 36, cornerRadius: 18)
+              NativeSkeletonBlock(width: 52, height: 36, cornerRadius: 18)
+              Spacer(minLength: 0)
+            }
+            HStack(spacing: 8) {
+              NativeSkeletonBlock(height: 36, cornerRadius: 18)
+              NativeSkeletonBlock(width: 36, height: 36, cornerRadius: 18)
             }
           }
-          NativeSkeletonBlock(height: 7, cornerRadius: 3.5)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .nativeSkeletonShimmer()
         }
       }
-      .nativeSkeletonShimmer()
-
-      HStack(spacing: 8) {
-        NativeSkeletonBlock(width: 62, height: 34, cornerRadius: 17)
-        NativeSkeletonBlock(width: 58, height: 34, cornerRadius: 17)
-        NativeSkeletonBlock(width: 68, height: 34, cornerRadius: 17)
-        NativeSkeletonBlock(width: 58, height: 34, cornerRadius: 17)
-        Spacer(minLength: 6)
-        NativeSkeletonBlock(width: 120, height: 34, cornerRadius: 17)
-      }
-      .nativeSkeletonShimmer()
 
       NativeCardListSkeletonView(
         count: max(columns, 1) * 3,
         style: .subscribeCard,
         columns: max(columns, 1)
       )
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }

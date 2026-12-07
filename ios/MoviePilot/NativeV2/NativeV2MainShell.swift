@@ -31,7 +31,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
   @StateObject private var dynamicActionCenter = NativeDynamicActionCenter()
   @ObservedObject private var routeHub = NativeSystemRouteHub.shared
   @ObservedObject private var appearance = NativeAppearanceStore.shared
+  @ObservedObject private var policyStore: NativeGlobalUserPolicyStore
+  @ObservedObject private var petStore: NativeAgentPetStore
   @ObservedObject private var playbackLauncher = NativeMediaPlaybackLauncher.shared
+  @ObservedObject private var pluginCapsuleManager = PluginCapsuleManager.shared
+  @Environment(\.scenePhase) private var scenePhase
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @Environment(\.nativeVerticalBarEdge) private var verticalBarEdge
   @State private var selectedTab: Page = .discover
@@ -50,12 +54,26 @@ struct NativeV2MainShell<PluginDestination: View>: View {
   @State private var subscriptionsPath: [NativeWorkspaceDestination] = []
   @State private var minePath: [NativeWorkspaceDestination] = []
   @State private var morePath: [NativeWorkspaceDestination] = []
-  @State private var searchPath: [NativeMediaIdentity] = []
+  @State private var searchPath: [NativeSearchMediaRoute] = []
+  @Namespace private var discoverZoomNamespace
+  @Namespace private var searchZoomNamespace
+  private struct DeepLinkPluginTarget: Identifiable {
+    let id = UUID()
+    let pluginID: String
+    let surface: String?
+  }
+
   @State private var showsAgentSheet = false
+  @State private var showsPetPickerSheet = false
   @State private var showsMessagesSheet = false
+  @State private var restoredCapsuleSheetTarget: MinimizedPluginSession?
+  @State private var deepLinkPluginTarget: DeepLinkPluginTarget?
+  @State private var quickSubscribeEditorTarget: NativeQuickSubscribeEditorTarget?
   @State private var userTabAvatar: UIImage?
+  @State private var userTabAvatarInactive: UIImage?
   @AppStorage("nativeV2.showFloatingAssistant") private var showFloatingAssistant = true
   @State private var discoverModules = NativeDiscoverModuleItem.defaults
+  @State private var extraRecommendSources: [RecommendSource] = []
   @State private var showsModuleSheet = false
   @State private var pendingModuleRefetch = false
   @State private var latestServerName: String?
@@ -99,6 +117,8 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     self.onSwitchServer = onSwitchServer
     self.onLogout = onLogout
     self.pluginDestination = pluginDestination
+    _policyStore = ObservedObject(wrappedValue: NativeGlobalUserPolicyStore.shared(for: session))
+    _petStore = ObservedObject(wrappedValue: NativeAgentPetStore.shared(for: session))
     _selectedTab = State(
       initialValue: snapshot.user.allows(.init(category: .discovery)) ? .discover : .mine)
   }
@@ -124,13 +144,44 @@ struct NativeV2MainShell<PluginDestination: View>: View {
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .zIndex(45)
         }
-        if showFloatingAssistant && !usesDuoSideOperationBar && !showsAgentSheet
-          && !showsMessagesSheet
+        if pluginCapsuleManager.currentSession != nil && restoredCapsuleSheetTarget == nil {
+          NativePluginFloatingCapsuleOverlay(manager: pluginCapsuleManager) { sessionToRestore in
+            restoredCapsuleSheetTarget = sessionToRestore
+          }
+          .zIndex(46)
+        }
+        // 全界面 Agent 助手形象宿主（独立穿透 UIWindow 覆盖主 Tab 与全部二级子页面；仅后端启用 Agent 且未隐藏入口时挂载）
+        if petStore.canShowFloatingAssistant && showFloatingAssistant && !usesDuoSideOperationBar
+          && !playbackLauncher.hasActivePlayer
         {
-          NativeAgentFloatingMascot(
-            onOpen: { showsAgentSheet = true },
-            onHide: { showFloatingAssistant = false }
+          NativeAgentPetOverlayHost(
+            session: session,
+            petStore: petStore,
+            isVisible: !showsMessagesSheet && !showsPetPickerSheet && !showsModuleSheet
+              && restoredCapsuleSheetTarget == nil && deepLinkPluginTarget == nil
+              && quickSubscribeEditorTarget == nil,
+            panelOpen: showsAgentSheet,
+            dockVisible: !NativeDeviceLayout.isIPad && !usesDuoSideOperationBar,
+            thinking: NativeAgentChatStore.shared(for: session).isSending,
+            onOpenAgent: { draft in
+              guard petStore.isAgentEnabled else { return }
+              if let draft, !draft.isEmpty {
+                pendingAgentPrompt = draft
+              }
+              showsAgentSheet = true
+            },
+            onCloseAgent: {
+              showsAgentSheet = false
+            },
+            onOpenPetPicker: {
+              guard petStore.canShowFloatingAssistant else { return }
+              showsPetPickerSheet = true
+            },
+            onHideFloating: {
+              showFloatingAssistant = false
+            }
           )
+          .zIndex(48)
         }
         if let banner = routeHub.bannerMessage {
           systemBannerOverlay(banner)
@@ -153,9 +204,101 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     .environmentObject(dynamicActionCenter)
     .onAppear { consumeSystemRouteIfNeeded() }
     .onChange(of: routeHub.pendingTarget) { _ in consumeSystemRouteIfNeeded() }
+    .onChange(of: pluginCapsuleManager.restoreRequestNonce) { _ in
+      if let target = pluginCapsuleManager.currentSession {
+        restoredCapsuleSheetTarget = target
+      }
+    }
+    .task(id: snapshot.scope) {
+      policyStore.bootstrapIfNeeded()
+      petStore.bootstrapIfNeeded()
+    }
+    .onChange(of: scenePhase) { phase in
+      if phase == .active {
+        policyStore.refresh()
+      }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
+      policyStore.refresh()
+    }
+    .onChange(of: policyStore.isResourceSearchEnabled) { enabled in
+      if !enabled {
+        purgeResourceSearchGatedRoutes()
+      }
+    }
+    .onChange(of: petStore.canShowFloatingAssistant) { allowed in
+      if !allowed {
+        showsPetPickerSheet = false
+      }
+    }
+    .onChange(of: petStore.isAgentEnabled) { enabled in
+      if !enabled {
+        showsAgentSheet = false
+        showsPetPickerSheet = false
+      }
+    }
+    .sheet(
+      isPresented: $showsPetPickerSheet,
+      onDismiss: {
+        showsPetPickerSheet = false
+        NativeAgentPetWindowCoordinator.shared.refreshAfterModalDismissal()
+      }
+    ) {
+      NativeAgentPetPickerSheet(
+        session: session,
+        petStore: petStore
+      )
+    }
+    .sheet(item: $restoredCapsuleSheetTarget) { restored in
+      NativeVuePluginSheet(
+        session: session,
+        pluginID: restored.pluginID,
+        pluginName: restored.pluginName,
+        surface: restored.surface,
+        pluginHasPage: restored.pluginHasPage
+      )
+    }
+    .sheet(item: $deepLinkPluginTarget) { target in
+      if target.surface?.lowercased() == "config" {
+        NativeVuePluginSheet(
+          session: session,
+          pluginID: target.pluginID,
+          pluginName: target.pluginID,
+          surface: .config,
+          pluginHasPage: true
+        )
+      } else {
+        NavigationStack {
+          NativePluginDataPageView(
+            session: session,
+            pluginID: target.pluginID,
+            pluginName: target.pluginID
+          )
+        }
+      }
+    }
     .task(id: "\(snapshot.scope)|\(snapshot.user.avatar)") {
-      userTabAvatar = await NativeUserAvatarRenderer.loadTabAvatar(
+      let pair = await NativeUserAvatarRenderer.loadTabAvatarPair(
         session: session, avatar: snapshot.user.avatar)
+      userTabAvatar = pair?.active
+      userTabAvatarInactive = pair?.inactive
+    }
+    .sheet(item: $quickSubscribeEditorTarget) { target in
+      NativeSubscribeEditorSheet(
+        session: session,
+        subscribeID: target.subscribeID,
+        title: target.title,
+        onSaved: {
+          NativePageDataCache.shared.remove("subscriptions|list", session: session)
+          routeHub.postBanner("订阅规则已更新。")
+        },
+        onDeleted: {
+          NativePageDataCache.shared.remove("subscriptions|list", session: session)
+          routeHub.postBanner("已取消订阅「\(target.title)」。")
+        }
+      )
+      .nativeAdaptiveSheetSizing()
+      .environmentObject(policyStore)
     }
     .sheet(isPresented: $showsMessagesSheet) {
       NavigationStack {
@@ -180,7 +323,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     }
     .sheet(
       isPresented: $showsAgentSheet,
-      onDismiss: { pendingAgentPrompt = "" }
+      onDismiss: {
+        showsAgentSheet = false
+        pendingAgentPrompt = ""
+        NativeAgentPetWindowCoordinator.shared.refreshAfterModalDismissal()
+      }
     ) {
       NavigationStack {
         NativeAgentChatPage(session: session, initialPrompt: pendingAgentPrompt)
@@ -201,6 +348,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       .presentationDragIndicator(.visible)
       .nativeAdaptiveSheetSizing()
       .nativeGlassSheet()
+      .environmentObject(policyStore)
     }
     .sheet(
       isPresented: $showsModuleSheet,
@@ -225,6 +373,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       guard canDiscover else { return }
       Task { await loadDiscovery(forceRefresh: true) }
     }
+    .onReceive(NotificationCenter.default.publisher(for: .moviePilotWatchStateDidChange)) { _ in
+      guard canDiscover else { return }
+      Task { await loadDiscovery(forceRefresh: true) }
+    }
     .onChange(of: snapshot.user.permissions) { _ in
       if !canDiscover {
         discovery = NativeDiscoverContent(
@@ -243,6 +395,24 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         }
       }
     }
+    .environmentObject(policyStore)
+  }
+
+  /// 仅在一级根 Tab 停留时展示浮动助手，推入详情、设置、插件或工作流画布后自动隐藏以免遮挡内容与按钮。
+  private var isAtRootNavigationLevel: Bool {
+    switch selectedTab {
+    case .discover: discoverPath.isEmpty
+    case .subscriptions: subscriptionsPath.isEmpty
+    case .mine: minePath.isEmpty
+    case .more: morePath.isEmpty && !showsPlugins
+    case .search: searchPath.isEmpty
+    case .sidebarWorkspace: false
+    }
+  }
+
+  /// 当前「我的」底栏显示头像：未选中态轻度降饱和融入单色图标群，选中态呈现全彩高亮。
+  private var displayedMineTabAvatar: UIImage? {
+    selectedTab == .mine ? userTabAvatar : (userTabAvatarInactive ?? userTabAvatar)
   }
 
   /// 影视发现、探索、媒体搜索与详情沿用现有发现权限，PT 资源搜索属于单独的权限。
@@ -251,8 +421,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
   /// 订阅管理与追剧日历遵循订阅权限门禁。
   private var canSubscribe: Bool { snapshot.user.allows(.init(category: .subscribe)) }
 
-  /// PT 站点资源搜索遵循独立搜索权限门禁。
-  private var canSearchResources: Bool { snapshot.user.allows(.init(category: .search)) }
+  /// PT 站点资源搜索遵循独立搜索权限门禁与后端 `APP_RESOURCE_SEARCH_ENABLE` 开关。
+  private var canSearchResources: Bool {
+    snapshot.user.allows(.init(category: .search)) && policyStore.isResourceSearchEnabled
+  }
 
   /// 下载任务管理遵循管理员或管理权限门禁。
   private var canManageDownloads: Bool {
@@ -366,7 +538,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     )
     return NativeLegacyFloatingTabBar(
       items: items,
-      userTabAvatar: userTabAvatar,
+      userTabAvatar: displayedMineTabAvatar,
       showsTrailingButton: canDiscover || hasTrailingCustomAction,
       trailingTitle: hasTrailingCustomAction ? trailingButtonTitle : t("搜索"),
       trailingSymbol: trailingButtonSymbol,
@@ -410,7 +582,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
             moreOmniHubDestination = nil
             isSettingsOmniHubPresented = false
             settingsOmniHubDestination = nil
-          // MARK: - OmniHub Hook End
+            // MARK: - OmniHub Hook End
           case .search:
             searchPath = []
           case .sidebarWorkspace:
@@ -534,11 +706,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       Button {
         selectDuoRootTab(.mine)
       } label: {
-        if let userTabAvatar {
+        if let avatar = displayedMineTabAvatar {
           Label {
             Text(t("我的"))
           } icon: {
-            Image(uiImage: userTabAvatar)
+            Image(uiImage: avatar)
           }
         } else {
           Label(
@@ -560,13 +732,15 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         selectDuoRootTab(.more)
       }
 
-      duoNavToolbarButton(
-        title: t("助手"),
-        symbol: "text.bubble",
-        isSelected: showsAgentSheet,
-        id: "native-duo-agent"
-      ) {
-        showsAgentSheet = true
+      if petStore.isAgentEnabled {
+        duoNavToolbarButton(
+          title: t("助手"),
+          symbol: "text.bubble",
+          isSelected: showsAgentSheet,
+          id: "native-duo-agent"
+        ) {
+          showsAgentSheet = true
+        }
       }
 
       if canDiscover || hasTrailingCustomAction {
@@ -624,7 +798,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         moreOmniHubDestination = nil
         isSettingsOmniHubPresented = false
         settingsOmniHubDestination = nil
-      // MARK: - OmniHub Hook End
+        // MARK: - OmniHub Hook End
       case .search:
         searchPath = []
       case .sidebarWorkspace:
@@ -673,11 +847,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       Tab(value: Page.mine) {
         mineTab
       } label: {
-        if let userTabAvatar {
+        if let avatar = displayedMineTabAvatar {
           Label {
             Text(t("我的"))
           } icon: {
-            Image(uiImage: userTabAvatar)
+            Image(uiImage: avatar)
           }
         } else {
           Label(t("我的"), systemImage: "person.crop.circle")
@@ -731,13 +905,15 @@ struct NativeV2MainShell<PluginDestination: View>: View {
             .accessibilityIdentifier("native-sidebar-resources")
           }
           if canManageDownloads {
-            Tab(
-              t("下载"), systemImage: "arrow.down.circle.fill",
-              value: Page.sidebarWorkspace(.downloads)
-            ) {
-              sidebarWorkspaceTab(.downloads)
+            if policyStore.isResourceSearchEnabled {
+              Tab(
+                t("下载"), systemImage: "arrow.down.circle.fill",
+                value: Page.sidebarWorkspace(.downloads)
+              ) {
+                sidebarWorkspaceTab(.downloads)
+              }
+              .accessibilityIdentifier("native-sidebar-downloads")
             }
-            .accessibilityIdentifier("native-sidebar-downloads")
 
             Tab(
               t("文件管理"), systemImage: "folder.fill",
@@ -827,11 +1003,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       Tab(value: Page.mine) {
         mineTab
       } label: {
-        if let userTabAvatar {
+        if let avatar = displayedMineTabAvatar {
           Label {
             Text(t("我的"))
           } icon: {
-            Image(uiImage: userTabAvatar)
+            Image(uiImage: avatar)
           }
         } else {
           Label(t("我的"), systemImage: "person.crop.circle")
@@ -880,11 +1056,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       mineTab
         .tag(Page.mine)
         .tabItem {
-          if let userTabAvatar {
+          if let avatar = displayedMineTabAvatar {
             Label {
               Text(t("我的"))
             } icon: {
-              Image(uiImage: userTabAvatar)
+              Image(uiImage: avatar)
             }
             .accessibilityIdentifier("native-v2-tab-我的")
           } else {
@@ -1011,8 +1187,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
             memberShortcutCard(title: "消息中心", symbol: "bell.fill") {
               showsMessagesSheet = true
             }
-            memberShortcutCard(title: t("智能助手"), symbol: "text.bubble") {
-              showsAgentSheet = true
+            if petStore.isAgentEnabled {
+              memberShortcutCard(title: t("智能助手"), symbol: "text.bubble") {
+                showsAgentSheet = true
+              }
             }
           }
         }
@@ -1133,9 +1311,20 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         session: session,
         externalSearchQuery: $pendingSearchQuery,
         externalSearchKind: $pendingSearchKind,
+        zoomNamespace: searchZoomNamespace,
         onSelect: { source, id, type in
           guard let id, let type else { return }
-          searchPath.append(NativeMediaIdentity(source: source, mediaID: id, type: type))
+          searchPath.append(
+            NativeSearchMediaRoute(
+              identity: NativeMediaIdentity(source: source, mediaID: id, type: type),
+              zoomSourceID: nil
+            )
+          )
+        },
+        onSelectMedia: { identity, zoomSourceID in
+          searchPath.append(
+            NativeSearchMediaRoute(identity: identity, zoomSourceID: zoomSourceID)
+          )
         }
       )
       .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
@@ -1145,9 +1334,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           duoSideOperationToolbar
         }
       }
-      .navigationDestination(for: NativeMediaIdentity.self) { identity in
-        NativeMediaDetailPage(session: session, identity: identity)
+      .navigationDestination(for: NativeSearchMediaRoute.self) { route in
+        NativeMediaDetailPage(session: session, identity: route.identity)
           .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
+          .nativeMediaZoomDestination(sourceID: route.zoomSourceID, in: searchZoomNamespace)
       }
     }
     .modifier(
@@ -1163,12 +1353,13 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativeDiscoverPage(
         session: session,
         content: discovery,
-        artwork: { reference, role in
+        artwork: { reference, role, useCookies in
           AnyView(
             NativeMediaArtwork(
               session: session, reference: reference, role: role,
               maximumWidth: role == .backdrop
-                ? 1280 : (role == .continueWatching || role == .provider ? 720 : 420)))
+                ? 1280 : (role == .continueWatching || role == .provider ? 720 : 420),
+              useCookies: useCookies))
         },
         onOpenSearch: { selectedTab = .search },
         onSearchMedia: { media in
@@ -1179,13 +1370,13 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         onSubscribeMedia: { media in
           Task { await quickSubscribeFromDiscover(media) }
         },
-        onOpenMedia: { id in
+        onOpenMedia: { id, zoomSourceID in
           if let msTarget = mediaServerItems[id] {
-            discoverPath.append(.mediaServer(msTarget))
+            discoverPath.append(.mediaServer(msTarget, zoomSourceID: zoomSourceID))
           } else if let seed = musicSeeds[id] {
             discoverPath.append(.music(seed))
           } else if let identity = mediaIdentities[id] {
-            discoverPath.append(.media(identity))
+            discoverPath.append(.media(identity, zoomSourceID: zoomSourceID))
           }
         },
         onOpenRail: { id in
@@ -1222,7 +1413,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         onPlayContinueWatching: { item in
           guard let itemID = item.itemID else {
             if let identity = mediaIdentities[item.media.id] {
-              discoverPath.append(.media(identity))
+              discoverPath.append(.media(identity, zoomSourceID: "discover-cw|\(item.id)"))
             }
             return
           }
@@ -1234,11 +1425,12 @@ struct NativeV2MainShell<PluginDestination: View>: View {
               itemID: itemID,
               server: item.server,
               title: item.media.title,
-              artworkURL: artworkURL
+              artworkURL: artworkURL,
+              resumeAutomatically: true
             )
           }
         },
-        onOpenContinueWatchingDetail: { item in
+        onOpenContinueWatchingDetail: { item, zoomSourceID in
           if let itemID = item.itemID, !itemID.isEmpty {
             discoverPath.append(
               .mediaServer(
@@ -1248,11 +1440,12 @@ struct NativeV2MainShell<PluginDestination: View>: View {
                   fallbackTitle: item.media.title,
                   fallbackItemType: item.media.mediaServerItemType,
                   fallbackPoster: item.media.posterReference
-                )
+                ),
+                zoomSourceID: zoomSourceID
               )
             )
           } else if let identity = mediaIdentities[item.media.id] {
-            discoverPath.append(.media(identity))
+            discoverPath.append(.media(identity, zoomSourceID: zoomSourceID))
           }
         },
         onManageModules: { showsModuleSheet = true },
@@ -1260,6 +1453,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           Task { await loadMoreDiscoverRail(railID) }
         },
         loadingRailIDs: loadingRailIDs,
+        zoomNamespace: discoverZoomNamespace,
         onRefresh: { await loadDiscovery(forceRefresh: true) },
         onRetry: { discoveryAttempt += 1 }
       )
@@ -1274,7 +1468,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       .navigationDestination(for: NativeMediaDestination.self) { destination in
         Group {
           switch destination {
-          case .media(let identity):
+          case .media(let identity, _):
             NativeMediaDetailPage(session: session, identity: identity)
           case .music(let seed):
             NativeMusicAlbumDetailPage(session: session, seed: seed)
@@ -1299,7 +1493,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
               }
           case .explore(let source):
             NativeExplorePage(session: session, initialSource: source)
-          case .mediaServer(let target):
+          case .mediaServer(let target, _):
             switch target {
             case .library(
               let server, let serverType, let libraryID, let libraryName, let libraryType,
@@ -1328,6 +1522,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           }
         }
         .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
+        .nativeMediaZoomDestination(sourceID: destination.zoomSourceID, in: discoverZoomNamespace)
       }
     }
     .modifier(
@@ -1391,6 +1586,9 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         snapshot: snapshot,
         currentLanguage: currentLanguage,
         onNavigate: { next in
+          guard policyStore.isResourceSearchEnabled || !Self.isResourceSearchGated(next) else {
+            return
+          }
           if selectedTab != .more {
             selectedTab = .more
             morePath = [.settingsHub, next]
@@ -1426,7 +1624,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           settingsOmniHubDestination = nil
         }
       }
-    // MARK: - OmniHub Hook End
+      // MARK: - OmniHub Hook End
     case .settings:
       NativeSystemSettingsPage(session: session)
     case .systemModule(let domain):
@@ -1449,6 +1647,8 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativeDownloadersManagePage(session: session)
     case .mediaServersManage:
       NativeMediaServersManagePage(session: session)
+    case .mediaServerBindings:
+      NativeMediaServerAccountBindingsPage(session: session)
     case .playbackSettings:
       NativePlaybackPreferencesPage(session: session)
     }
@@ -1581,7 +1781,54 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativeMediaPlaybackLauncher.shared.dismissFullScreenPlayerIfNeeded(animated: false)
     }
     runAfterModalDismissal(for: target) {
-      applySystemRouteTarget(target)
+      if Self.requiresResourceSearchPolicy(target), !policyStore.hasLoadedOnce {
+        Task { @MainActor in
+          _ = await policyStore.ensureLoaded()
+          applySystemRouteTarget(target)
+        }
+      } else {
+        applySystemRouteTarget(target)
+      }
+    }
+  }
+
+  /// 判断某项工作台路由是否受后端 `APP_RESOURCE_SEARCH_ENABLE` 开关门控。
+  private static func isResourceSearchGated(_ destination: NativeWorkspaceDestination) -> Bool {
+    switch destination {
+    case .resources, .resourcesQuery, .sites, .downloads, .subscribeSearchSettings,
+      .mediaSourceSettings, .downloadersManage, .systemModule(.siteScope):
+      true
+    default:
+      false
+    }
+  }
+
+  /// 判断某项系统深链目标是否需要先完成全局策略同步再评估资源搜索门控。
+  private static func requiresResourceSearchPolicy(_ target: AppDeepLink) -> Bool {
+    switch target {
+    case .resources, .sites, .downloads, .subscribeSearchSettings, .mediaSourceSettings,
+      .downloadersManage:
+      true
+    case .systemModule(let rawDomain):
+      Self.systemModuleDomain(for: rawDomain) == .siteScope
+    default:
+      false
+    }
+  }
+
+  /// 后端关闭 APP 资源搜索后，立即清理各导航栈和侧栏中已打开的受控页面。
+  private func purgeResourceSearchGatedRoutes() {
+    morePath.removeAll { Self.isResourceSearchGated($0) }
+    minePath.removeAll { Self.isResourceSearchGated($0) }
+    subscriptionsPath.removeAll { Self.isResourceSearchGated($0) }
+    discoverPath.removeAll { item in
+      if case .workspace(let dest) = item {
+        return Self.isResourceSearchGated(dest)
+      }
+      return false
+    }
+    if case .sidebarWorkspace(let dest) = selectedTab, Self.isResourceSearchGated(dest) {
+      selectedTab = .mine
     }
   }
 
@@ -1667,6 +1914,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       subscriptionsPath = [.calendar]
 
     case .resources(let keyword, let browseHome):
+      guard policyStore.isResourceSearchEnabled else {
+        routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
+        return
+      }
       guard canSearchResources else {
         routeHub.postBanner(t("当前账号没有搜索站点资源的权限。"))
         return
@@ -1680,6 +1931,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       }
 
     case .downloads:
+      guard policyStore.isResourceSearchEnabled else {
+        routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
+        return
+      }
       guard canManageDownloads else {
         routeHub.postBanner(t("当前账号没有访问下载管理的权限。"))
         return
@@ -1724,6 +1979,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       morePath = [.workflows]
 
     case .sites:
+      guard policyStore.isResourceSearchEnabled else {
+        routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
+        return
+      }
       guard canManageDownloads else {
         routeHub.postBanner(t("当前账号没有访问站点管理的权限。"))
         return
@@ -1748,7 +2007,18 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         morePath = [.pluginMarket]
       }
 
+    case .pluginDetail(let pluginID, let surface):
+      guard snapshot.user.isSuperuser else {
+        routeHub.postBanner(t("仅管理员可访问插件中心。"))
+        return
+      }
+      deepLinkPluginTarget = DeepLinkPluginTarget(pluginID: pluginID, surface: surface)
+
     case .agent(let prompt):
+      guard petStore.isAgentEnabled else {
+        routeHub.postBanner(t("服务端未启用智能助手。"))
+        return
+      }
       pendingAgentPrompt = prompt ?? ""
       showsAgentSheet = true
 
@@ -1793,6 +2063,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         return
       }
       guard let domain = Self.systemModuleDomain(for: rawDomain) else { return }
+      if domain == .siteScope, !policyStore.isResourceSearchEnabled {
+        routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
+        return
+      }
       openSettingsDestination(.systemModule(domain))
 
     case .diagnostics(let rawTool):
@@ -1809,6 +2083,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       openSettingsDestination(.channelAuth)
 
     case .subscribeSearchSettings:
+      guard policyStore.isResourceSearchEnabled else {
+        routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
+        return
+      }
       guard snapshot.user.isSuperuser else {
         routeHub.postBanner(t("仅管理员可访问订阅与搜索设置。"))
         return
@@ -1816,6 +2094,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       openSettingsDestination(.subscribeSearchSettings)
 
     case .mediaSourceSettings:
+      guard policyStore.isResourceSearchEnabled else {
+        routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
+        return
+      }
       guard snapshot.user.isSuperuser else {
         routeHub.postBanner(t("仅管理员可访问媒体源设置。"))
         return
@@ -1823,6 +2105,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       openSettingsDestination(.mediaSourceSettings)
 
     case .downloadersManage:
+      guard policyStore.isResourceSearchEnabled else {
+        routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
+        return
+      }
       guard snapshot.user.isSuperuser else {
         routeHub.postBanner(t("仅管理员可访问下载器管理。"))
         return
@@ -2077,18 +2363,31 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     }
 
     async let modulesTask = try? requestDiscoverModules()
+    async let extraSourcesTask = requestRecommendSources()
     async let moviesTask = try? requestDiscoverMedia("tmdb_movies", page: 1)
     async let tvTask = try? requestDiscoverMedia("tmdb_tvs", page: 1)
     async let trendingTask = try? requestRecommendMedia("tmdb_trending", page: 1)
     async let clientsTask = try? requestMediaServerClients()
-    let (loadedModules, movies, television, trending, clients) = await (
-      modulesTask, moviesTask, tvTask, trendingTask, clientsTask
+    let (loadedModules, loadedExtraSources, movies, television, trending, clients) = await (
+      modulesTask, extraSourcesTask, moviesTask, tvTask, trendingTask, clientsTask
     )
     guard !Task.isCancelled, discoveryGeneration == generation else { return }
 
-    let resolvedModules = NativeDiscoverModuleItem.normalized(loadedModules ?? discoverModules)
+    extraRecommendSources = loadedExtraSources
+    let resolvedModules = NativeDiscoverModuleItem.merged(
+      saved: loadedModules ?? discoverModules,
+      extraSources: loadedExtraSources
+    )
     discoverModules = resolvedModules
     let enabledSet = Set(resolvedModules.filter(\.enabled).map(\.id))
+
+    let enabledPluginSources: [(NativeDiscoverModuleID, RecommendSource)] =
+      loadedExtraSources
+      .compactMap { src in
+        let modID = NativeDiscoverModuleID.pluginRecommend(src.apiPath)
+        return enabledSet.contains(modID) ? (modID, src) : nil
+      }
+    async let pluginRailsTask = fetchEnabledPluginRecommendRails(enabledPluginSources)
 
     async let doubanMusicTask: [NativeDiscoverMusicItem]? =
       enabledSet.contains(.doubanMusic)
@@ -2145,8 +2444,8 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       latestServerName = nil
     }
 
-    let (doubanMusic, doubanShowing, doubanTop) = await (
-      doubanMusicTask, doubanShowingTask, doubanTopTask
+    let (doubanMusic, doubanShowing, doubanTop, loadedPluginRails) = await (
+      doubanMusicTask, doubanShowingTask, doubanTopTask, pluginRailsTask
     )
     guard !Task.isCancelled, discoveryGeneration == generation else { return }
 
@@ -2210,6 +2509,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         NativeDiscoverRail(
           id: "latest", title: "最新入库", items: latestItems, hasMore: latestItems.count >= 20))
     }
+    for entry in loadedPluginRails where !entry.rail.items.isEmpty {
+      rails.append(entry.rail)
+      for (k, v) in entry.identities { identities[k] = v }
+      for (k, v) in entry.musicSeeds { nextMusicSeeds[k] = v }
+    }
     musicSeeds = nextMusicSeeds
     mediaServerItems = nextMediaServerItems
     railNextPage = [:]
@@ -2256,12 +2560,17 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         genreText.isEmpty ? media.identity?.type : genreText,
         dateText,
       ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+      let seedRatings = NativeMediaRatingsStore.seedBadges(
+        source: item.mediaSource ?? media.identity?.source ?? "themoviedb",
+        voteAverage: item.voteAverage
+      )
       return NativeDiscoverFeature(
         id: media.id,
         title: media.title,
         subtitle: subtitle,
         synopsis: item.overview ?? "",
         rating: item.voteAverage.flatMap { $0 > 0 ? String(format: "%.1f", $0) : nil },
+        ratings: seedRatings,
         backdropReference: item.backdropPath ?? item.posterPath,
         logoReference: item.logoPath,
         logoLanguage: item.logoLanguage,
@@ -2276,7 +2585,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     mediaIdentities = identities
     hasLoadedDiscoveryOnce = true
 
-    // 异步补拉主视觉透明标题 Logo 与风格摘要，不阻塞发现首屏呈现。
+    // 异步补拉主视觉透明标题 Logo、风格摘要与免配置多源评分，不阻塞发现首屏呈现。
     Task {
       await NativeMediaLanguageStore.shared.refresh(using: session, force: forceRefresh)
       await enrichFeaturedLogos(
@@ -2284,15 +2593,15 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     }
   }
 
-  /// 为缺少 `logo_path` 的主视觉条目异步补拉 `GET /api/v1/media/{id}` 透明标题 Logo。
+  /// 为主视觉条目异步补拉 `GET /api/v1/media/{id}` 透明标题 Logo 与免配置多元评分（IMDb / TMDB / 豆瓣 / Bangumi）。
   private func enrichFeaturedLogos(
     generation: UUID, items: [NativeDiscoverFeature], identities: [String: NativeMediaIdentity]
   ) async {
     var updated = items
     var changed = false
-    for index in updated.indices.prefix(5) {
+    for index in updated.indices.prefix(6) {
       guard !Task.isCancelled, discoveryGeneration == generation else { return }
-      guard updated[index].logoReference == nil, let identity = identities[updated[index].id] else {
+      guard let identity = identities[updated[index].id] else {
         continue
       }
       do {
@@ -2307,17 +2616,41 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         ).value
         let preferredMediaLanguage = NativeMediaLanguageStore.shared.preferredMediaLanguage(
           for: session)
-        let logoDecision = NativeMediaLogoLanguagePolicy.metadataDecision(
-          logoLanguage: detail.logoLanguage,
-          preferredMediaLanguage: preferredMediaLanguage
-        )
-        let acceptedLogo: String? =
-          if let logo = detail.logoPath, !logo.isEmpty, logoDecision != .confirmedMismatch {
-            logo
-          } else {
-            nil
-          }
         let current = updated[index]
+        let acceptedLogo: String?
+        if let existingLogo = current.logoReference, !existingLogo.isEmpty {
+          acceptedLogo = existingLogo
+        } else {
+          let logoDecision = NativeMediaLogoLanguagePolicy.metadataDecision(
+            logoLanguage: detail.logoLanguage,
+            preferredMediaLanguage: preferredMediaLanguage
+          )
+          if let logo = detail.logoPath, !logo.isEmpty, logoDecision != .confirmedMismatch {
+            acceptedLogo = logo
+          } else {
+            acceptedLogo = nil
+          }
+        }
+        let enrichedRatings = await NativeMediaRatingsStore.shared.resolveRatings(
+          session: session,
+          query: NativeMediaRatingsQuery(
+            source: detail.mediaSource ?? identity.source,
+            mediaID: detail.mediaID ?? identity.mediaID,
+            type: detail.type ?? identity.type,
+            title: detail.title ?? current.title,
+            year: detail.year,
+            tmdbID: detail.tmdbID.map(String.init),
+            imdbID: detail.imdbID,
+            doubanID: detail.doubanID,
+            bangumiID: detail.bangumiID.map(String.init),
+            anilistID: detail.anilistID.map(String.init),
+            seedVote: detail.voteAverage,
+            genres: detail.genreNames,
+            originalLanguage: detail.originalLanguage ?? current.originalLanguage,
+            alreadyLoadedPrimarySource: true
+          )
+        )
+        guard !Task.isCancelled, discoveryGeneration == generation else { return }
         let genreText = detail.genreNames.prefix(3).joined(separator: " ")
         let dateText = detail.releaseDate?.isEmpty == false ? detail.releaseDate : detail.year
         let richSubtitle = [genreText, dateText].compactMap { $0 }.filter { !$0.isEmpty }
@@ -2328,15 +2661,16 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           subtitle: richSubtitle.isEmpty ? current.subtitle : richSubtitle,
           synopsis: current.synopsis.isEmpty ? (detail.overview ?? "") : current.synopsis,
           rating: current.rating,
+          ratings: enrichedRatings.isEmpty ? current.ratings : enrichedRatings,
           backdropReference: current.backdropReference ?? detail.backdropPath,
           logoReference: acceptedLogo,
-          logoLanguage: acceptedLogo != nil ? detail.logoLanguage : nil,
+          logoLanguage: acceptedLogo != nil ? (current.logoLanguage ?? detail.logoLanguage) : nil,
           originalLanguage: detail.originalLanguage ?? current.originalLanguage
         )
         if nextFeature != current {
           updated[index] = nextFeature
           changed = true
-          // 首个或任一主视觉拿到中文 Logo 或补充元数据后立即刷新，不等其余精选条目全部串行返回。
+          // 首个或任一主视觉拿到中文 Logo 或多源评分后立即刷新，不等其余精选条目全部串行返回。
           discovery = NativeDiscoverContent(
             featuredItems: updated,
             rails: discovery.rails,
@@ -2374,6 +2708,133 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     return wrapper.value
   }
 
+  /// 兼容裸数组 `[T]` 与 `{"success": true, "message": String?, "data": [T]}` 的弹性解码器。
+  private struct FlexibleRecommendEnvelope<Element: Decodable>: Decodable {
+    let items: [Element]
+
+    private enum CodingKeys: String, CodingKey {
+      case success, data
+    }
+
+    init(from decoder: Decoder) throws {
+      if let direct = try? [Element](from: decoder) {
+        self.items = direct
+        return
+      }
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      if let ok = try container.decodeIfPresent(Bool.self, forKey: .success), !ok {
+        self.items = []
+        return
+      }
+      self.items = (try? container.decode([Element].self, forKey: .data)) ?? []
+    }
+  }
+
+  private struct LoadedPluginRecommendRail {
+    let rail: NativeDiscoverRail
+    let identities: [String: NativeMediaIdentity]
+    let musicSeeds: [String: NativeMusicCardItem]
+  }
+
+  /// 读取插件通过 `ChainEventType.RecommendSource` 动态注册的发现页推荐榜单（`GET /api/v1/recommend/source`）。
+  private func requestRecommendSources() async -> [RecommendSource] {
+    guard let endpoint = try? RecommendSourceEndpoint.list(),
+      let raw = try? await session.requestPayload(
+        endpoint, requiring: .init(category: .discovery)
+      ).value,
+      let decoded = try? JSONDecoder().decode(
+        FlexibleRecommendEnvelope<RecommendSource>.self, from: raw)
+    else { return [] }
+    var seen: Set<String> = []
+    return decoded.items.filter { src in
+      let cleanName = src.name.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleanName.isEmpty,
+        (try? RecommendSourceEndpoint.media(apiPath: src.apiPath)) != nil
+      else { return false }
+      return seen.insert(src.apiPath).inserted
+    }
+  }
+
+  /// 并发拉取所有已启用的插件动态推荐榜单首页内容，单条失败互不影响。
+  private func fetchEnabledPluginRecommendRails(
+    _ sources: [(NativeDiscoverModuleID, RecommendSource)]
+  ) async -> [LoadedPluginRecommendRail] {
+    guard !sources.isEmpty else { return [] }
+    return await withTaskGroup(of: (Int, LoadedPluginRecommendRail?).self) { group in
+      for (index, pair) in sources.enumerated() {
+        let (modID, source) = pair
+        group.addTask {
+          guard let pageResult = try? await self.requestPluginRecommendPage(source, page: 1),
+            !pageResult.items.isEmpty
+          else {
+            return (index, nil)
+          }
+          let rail = NativeDiscoverRail(
+            id: modID.rawValue,
+            title: source.name,
+            items: pageResult.items,
+            hasMore: pageResult.hasMore,
+            style: pageResult.style
+          )
+          return (
+            index,
+            LoadedPluginRecommendRail(
+              rail: rail,
+              identities: pageResult.identities,
+              musicSeeds: pageResult.musicSeeds
+            )
+          )
+        }
+      }
+      var ordered: [(Int, LoadedPluginRecommendRail)] = []
+      for await (idx, loaded) in group {
+        if let loaded { ordered.append((idx, loaded)) }
+      }
+      return ordered.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+  }
+
+  /// 按插件声明的受控相对 `api_path` 请求单页推荐数据，自动兼容影视海报与音乐专辑两种载荷。
+  private func requestPluginRecommendPage(_ source: RecommendSource, page: Int) async throws -> (
+    items: [NativeDiscoverMedia],
+    hasMore: Bool,
+    style: NativeDiscoverRail.Style,
+    identities: [String: NativeMediaIdentity],
+    musicSeeds: [String: NativeMusicCardItem]
+  ) {
+    let endpoint = try RecommendSourceEndpoint.media(
+      apiPath: source.apiPath, page: page > 1 ? page : nil)
+    let raw = try await session.requestPayload(
+      endpoint, requiring: .init(category: .discovery)
+    ).value
+    let lowerType = source.type.lowercased()
+    let prefersMusic = lowerType.contains("music") || source.type.contains("音乐")
+    if prefersMusic,
+      let musicEnv = try? JSONDecoder().decode(
+        FlexibleRecommendEnvelope<NativeDiscoverMusicItem>.self, from: raw),
+      !musicEnv.items.isEmpty
+    {
+      var identities: [String: NativeMediaIdentity] = [:]
+      var seeds: [String: NativeMusicCardItem] = [:]
+      let projected = projectMusicPage(musicEnv.items, identities: &identities, seeds: &seeds)
+      return (projected, !musicEnv.items.isEmpty, .square, identities, seeds)
+    }
+    let decoded = try JSONDecoder().decode(
+      FlexibleRecommendEnvelope<NativeDiscoverAPIItem>.self, from: raw)
+    let fallbackType: String =
+      if lowerType.contains("tv") || source.type.contains("剧")
+        || lowerType.contains("anime") || source.type.contains("番")
+      {
+        "电视剧"
+      } else {
+        "电影"
+      }
+    var identities: [String: NativeMediaIdentity] = [:]
+    let projected = projectPage(
+      decoded.items, fallbackType: fallbackType, identities: &identities)
+    return (projected, !decoded.items.isEmpty, .poster, identities, [:])
+  }
+
   /// 单次持久化发现模块显隐与排序，并在需要时重新拉取新启用的豆瓣榜单。
   private func saveDiscoverModules(_ updated: [NativeDiscoverModuleItem]) async -> Bool {
     do {
@@ -2383,7 +2844,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       try await session.perform(endpoint)
       let needsRefetch = updated.contains { item in
         item.enabled
-          && (item.id == .doubanShowing || item.id == .doubanTop250)
+          && (item.id == .doubanShowing || item.id == .doubanTop250 || item.id.isPluginRecommend)
           && !discovery.rails.contains(where: { $0.id == item.id.rawValue })
       }
       discoverModules = updated
@@ -2555,9 +3016,21 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       let body = try JSONSerialization.data(withJSONObject: payload)
       let endpoint = try APIEndpoint(
         path: ["subscribe"], method: .post, body: body, trailingSlash: true)
-      try await session.perform(endpoint, requiring: .init(category: .subscribe))
+      let created = try await session.request(
+        endpoint, as: NativeQuickSubscribeCreatedPayload?.self,
+        requiring: .init(category: .subscribe)
+      ).value
       NativePageDataCache.shared.remove("subscriptions|list", session: session)
       routeHub.postBanner("已添加订阅「\(media.title)」。")
+      if let createdID = created?.id, createdID > 0,
+        await NativeSubscribeEditorSheet.shouldPresentAfterSubscribe(
+          session: session, mediaType: identity.type)
+      {
+        let editorTitle =
+          identity.type == "电视剧" ? "\(media.title) S01" : media.title
+        quickSubscribeEditorTarget = NativeQuickSubscribeEditorTarget(
+          subscribeID: createdID, title: editorTitle)
+      }
     } catch {
       routeHub.postBanner("添加订阅「\(media.title)」失败，请稍后重试。")
     }
@@ -2618,6 +3091,15 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       for (k, v) in seeds { musicSeeds[k] = v }
       return (projected, !rows.isEmpty)
     }
+    if let apiPath = NativeDiscoverModuleID(rawValue: railID).pluginAPIPath {
+      let source =
+        extraRecommendSources.first(where: { $0.apiPath == apiPath })
+        ?? RecommendSource(name: apiPath, apiPath: apiPath, type: "")
+      let loaded = try await requestPluginRecommendPage(source, page: page)
+      for (k, v) in loaded.identities { mediaIdentities[k] = v }
+      for (k, v) in loaded.musicSeeds { musicSeeds[k] = v }
+      return (loaded.items, loaded.hasMore)
+    }
     let rows: [NativeDiscoverAPIItem]
     let fallbackType: String
     switch railID {
@@ -2661,6 +3143,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       year: item.year?.value,
       detail: item.subtitle,
       posterReference: item.image,
+      useCookies: item.useCookies ?? false,
       mediaServerItemID: rawItemID,
       mediaServerName: resolvedServer,
       mediaServerItemType: item.type
@@ -2679,13 +3162,17 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     let identifier = rawItemID ?? title
     let resolvedServer = !server.isEmpty ? server : (item.server ?? server)
     return NativeDiscoverMedia(
-      id: "latest|\(identifier)",
+      id: "latest|\(resolvedServer)|\(identifier)",
       title: title,
       year: item.year?.value ?? item.subtitle,
       posterReference: item.image,
+      useCookies: item.useCookies ?? false,
       mediaServerItemID: rawItemID,
       mediaServerName: resolvedServer,
-      mediaServerItemType: item.type
+      mediaServerItemType: item.itemType ?? item.type,
+      watchState: MediaServerWatchState(
+        itemType: item.itemType ?? item.type, played: item.played, unplayedCount: item.unplayedCount
+      )
     )
   }
 
@@ -2700,6 +3187,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       name: name,
       itemCount: item.itemCount,
       artworkReference: item.image ?? item.imageList?.first,
+      useCookies: item.useCookies ?? false,
       server: !server.isEmpty ? server : (item.server ?? server),
       serverType: item.serverType ?? defaultServerType,
       serverID: item.serverID?.value,
@@ -2828,27 +3316,47 @@ enum NativeWorkspaceDestination: Hashable {
   case mediaSourceSettings
   case downloadersManage
   case mediaServersManage
+  case mediaServerBindings
   case playbackSettings
 }
 
 /// 发现导航栈只接收已加载的分区、可验证媒体身份、媒体服务器目标或受控业务页面。
+/// 搜索页媒体详情路由载荷：携带海报卡片缩放转场源标识。
+private struct NativeSearchMediaRoute: Hashable {
+  let identity: NativeMediaIdentity
+  let zoomSourceID: String?
+}
+
 private enum NativeMediaDestination: Identifiable, Hashable {
   case rail(NativeDiscoverRail)
-  case media(NativeMediaIdentity)
+  case media(NativeMediaIdentity, zoomSourceID: String? = nil)
   case music(NativeMusicCardItem)
   case explore(NativeExploreSourceKind)
   case workspace(NativeWorkspaceDestination)
-  case mediaServer(MediaServerNavigationTarget)
+  case mediaServer(MediaServerNavigationTarget, zoomSourceID: String? = nil)
+
+  /// 仅当点击海报/媒体卡片打开详情页时携带对应的缩放源标识。
+  var zoomSourceID: String? {
+    switch self {
+    case .media(_, let zoomSourceID):
+      return zoomSourceID
+    case .mediaServer(let target, let zoomSourceID):
+      if case .detail = target { return zoomSourceID }
+      return nil
+    default:
+      return nil
+    }
+  }
 
   /// 区分分区网格、详情、媒体服务器浏览与工作台页面路由。
   var id: String {
     switch self {
     case .rail(let rail): "rail:" + rail.id
-    case .media(let identity): "media:" + identity.id
+    case .media(let identity, _): "media:" + identity.id
     case .music(let seed): "music:" + seed.id
     case .explore(let source): "explore:" + source.rawValue
     case .workspace(let dest): "workspace:\(dest.hashValue)"
-    case .mediaServer(let target): "mediaserver:\(target.hashValue)"
+    case .mediaServer(let target, _): "mediaserver:\(target.hashValue)"
     }
   }
 }
@@ -2858,6 +3366,136 @@ private struct NativeUserConfigValue<Value: Decodable & Sendable>: Decodable, Se
   let value: Value?
 }
 
+/// 按实例同步并持久化后端 `/api/v1/system/global?token=moviepilot` 中的全局图片缓存开关与自定义图源域名。
+@MainActor
+final class NativeGlobalImageSettingsStore {
+  static let shared = NativeGlobalImageSettingsStore()
+
+  private var loadedGenerations: Set<UUID> = []
+  private var inFlightTasks: [UUID: Task<APIImageSettings, Never>] = [:]
+  private var cachedByInstance: [UUID: APIImageSettings] = [:]
+
+  private init() {}
+
+  private func defaultsKey(for instanceID: UUID) -> String {
+    "mp.native.globalImageSettings.\(instanceID.uuidString)"
+  }
+
+  /// 读取当前实例已知的图片配置（优先内存，其次本地持久化快照）。
+  func currentSettings(for session: NativeSession) -> APIImageSettings {
+    let instanceID = session.scope.instanceID
+    if let cached = cachedByInstance[instanceID] {
+      if session.imageSettings != cached {
+        session.updateImageSettings(cached)
+      }
+      return cached
+    }
+    if let data = UserDefaults.standard.data(forKey: defaultsKey(for: instanceID)),
+      let decoded = try? JSONDecoder().decode(APIImageSettings.self, from: data)
+    {
+      cachedByInstance[instanceID] = decoded
+      session.updateImageSettings(decoded)
+      return decoded
+    }
+    return session.imageSettings
+  }
+
+  private func persist(_ settings: APIImageSettings, for session: NativeSession) {
+    let instanceID = session.scope.instanceID
+    cachedByInstance[instanceID] = settings
+    session.updateImageSettings(settings)
+    if let data = try? JSONEncoder().encode(settings) {
+      UserDefaults.standard.set(data, forKey: defaultsKey(for: instanceID))
+    }
+  }
+
+  /// 确保当前会话代次至少向后端同步一次全局图片配置；并发图片请求自动合并等待同一次查询。
+  @discardableResult
+  func ensureLoaded(using session: NativeSession, force: Bool = false) async -> APIImageSettings {
+    let baseline = currentSettings(for: session)
+    let generation = session.scope.generation
+    if !force && loadedGenerations.contains(generation) {
+      return baseline
+    }
+    if !force, let running = inFlightTasks[generation] {
+      return await running.value
+    }
+    let task = Task<APIImageSettings, Never> { @MainActor in
+      defer { self.inFlightTasks.removeValue(forKey: generation) }
+      guard
+        let endpoint = try? APIEndpoint(
+          path: ["system", "global"],
+          query: [URLQueryItem(name: "token", value: "moviepilot")]
+        )
+      else {
+        return baseline
+      }
+      struct GlobalPayload: Decodable, Sendable {
+        let globalImageCache: Bool?
+        let tmdbImageDomain: String?
+        let bangumiProxyEnable: Bool?
+        let bangumiImageDomain: String?
+
+        private enum CodingKeys: String, CodingKey {
+          case globalImageCache = "GLOBAL_IMAGE_CACHE"
+          case tmdbImageDomain = "TMDB_IMAGE_DOMAIN"
+          case bangumiProxyEnable = "BANGUMI_PROXY_ENABLE"
+          case bangumiImageDomain = "BANGUMI_IMAGE_DOMAIN"
+        }
+      }
+      do {
+        let payload = try await session.request(endpoint, as: GlobalPayload.self).value
+        let updated = APIImageSettings(
+          globalImageCache: payload.globalImageCache ?? baseline.globalImageCache,
+          tmdbImageDomain: payload.tmdbImageDomain ?? baseline.tmdbImageDomain,
+          bangumiProxyEnable: payload.bangumiProxyEnable ?? baseline.bangumiProxyEnable,
+          bangumiImageDomain: payload.bangumiImageDomain ?? baseline.bangumiImageDomain
+        )
+        self.loadedGenerations.insert(generation)
+        self.persist(updated, for: session)
+        return updated
+      } catch {
+        // 旧版后端或管理员实例可回退读取 `/system/env`
+        if session.user.isSuperuser,
+          let envEndpoint = try? APIEndpoint(path: ["system", "env"]),
+          let payload = try? await session.request(envEndpoint, as: GlobalPayload.self).value
+        {
+          let updated = APIImageSettings(
+            globalImageCache: payload.globalImageCache ?? baseline.globalImageCache,
+            tmdbImageDomain: payload.tmdbImageDomain ?? baseline.tmdbImageDomain,
+            bangumiProxyEnable: payload.bangumiProxyEnable ?? baseline.bangumiProxyEnable,
+            bangumiImageDomain: payload.bangumiImageDomain ?? baseline.bangumiImageDomain
+          )
+          self.loadedGenerations.insert(generation)
+          self.persist(updated, for: session)
+          return updated
+        }
+        self.loadedGenerations.insert(generation)
+        return baseline
+      }
+    }
+    inFlightTasks[generation] = task
+    return await task.value
+  }
+
+  /// 在系统设置页保存成功后立即同步最新全局图片缓存开关与图源域名，并后台刷新一次 `/system/global`。
+  func applySystemEnvUpdate(
+    globalImageCache: Bool,
+    tmdbImageDomain: String,
+    bangumiProxyEnable: Bool,
+    for session: NativeSession
+  ) {
+    var next = currentSettings(for: session)
+    next.globalImageCache = globalImageCache
+    next.tmdbImageDomain = APIImageSettings.normalizeTMDBDomain(tmdbImageDomain)
+    next.bangumiProxyEnable = bangumiProxyEnable
+    persist(next, for: session)
+    Task { @MainActor in
+      _ = await self.ensureLoaded(using: session, force: true)
+    }
+  }
+}
+
 /// 搜索结果和发现海报显示后端提供的 HTTPS 图片，优先命中同步内存缓存与本地磁盘缓存，无闪烁回显。
 @MainActor
 struct NativeMediaArtwork: View {
@@ -2865,14 +3503,16 @@ struct NativeMediaArtwork: View {
   let reference: String?
   let role: NativeDiscoverArtworkRole
   let maximumWidth: Int
+  var useCookies: Bool = false
+  var onImageResolved: ((UIImage) -> Void)? = nil
   @Environment(\.colorScheme) private var colorScheme
-  @State private var image: UIImage?
+  @State private var image: NativeImageAsset?
   @State private var loadedKey: String?
 
   /// 首帧同步读取内存缓存，命中时直接呈现海报，避免返回页面或切换标签时闪烁占位图。
   var body: some View {
     let key = cacheKey
-    let resolvedImage: UIImage? =
+    let resolvedImage: NativeImageAsset? =
       if loadedKey == key, let image {
         image
       } else {
@@ -2881,7 +3521,7 @@ struct NativeMediaArtwork: View {
     return GeometryReader { bounds in
       Group {
         if let resolvedImage {
-          Image(uiImage: resolvedImage).resizable().scaledToFill()
+          NativeImageView(asset: resolvedImage)
         } else {
           placeholder
         }
@@ -2894,9 +3534,16 @@ struct NativeMediaArtwork: View {
   }
 
   /// 规范化图片地址并构造持久化缓存键（按服务器实例、用户与尺寸隔离）。
-  private var normalizedURL: URL? {
-    guard let reference, reference.utf8.count <= 16_384,
-      var components = URLComponents(string: reference),
+  private func normalizedURL(using settings: APIImageSettings) -> URL? {
+    guard let raw = reference?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !raw.isEmpty, raw.utf8.count <= 16_384
+    else { return nil }
+    if raw.hasPrefix("/"), !raw.hasPrefix("/api/"), !raw.contains(".."), !raw.contains(" ") {
+      let bucket = maximumWidth <= 500 ? "w500" : (maximumWidth <= 800 ? "w780" : "w1280")
+      let domain = APIImageSettings.normalizeTMDBDomain(settings.tmdbImageDomain)
+      return URL(string: "https://\(domain)/t/p/\(bucket)\(raw)")
+    }
+    guard var components = URLComponents(string: raw),
       let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
       components.host?.isEmpty == false,
       components.user == nil, components.password == nil
@@ -2910,18 +3557,18 @@ struct NativeMediaArtwork: View {
     return components.url
   }
 
-  /// 二级缓存加载：L1 内存命中直出 → L2 本地磁盘后台解码 → 合并同 URL 并发请求拉取并落盘。
+  /// 二级缓存加载：L1 内存命中直出 → L2 本地磁盘后台解码 → 按全局图片缓存策略拉取并落盘。
   private func load(for key: String) async {
     guard (try? session.checkActive()) != nil else { return }
     if let cached = NativeMediaArtworkCache.shared.memoryImage(for: key) {
       image = cached
       loadedKey = key
+      onImageResolved?(cached.firstFrame)
       return
     }
     if loadedKey != key {
       image = nil
     }
-    guard let url = normalizedURL else { return }
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
     let limit = maximumWidth
     if let diskImage = await NativeMediaArtworkCache.shared.diskImage(
@@ -2930,26 +3577,34 @@ struct NativeMediaArtwork: View {
       guard !Task.isCancelled else { return }
       image = diskImage
       loadedKey = key
+      onImageResolved?(diskImage.firstFrame)
       return
     }
+    let settings = await NativeGlobalImageSettingsStore.shared.ensureLoaded(using: session)
+    guard !Task.isCancelled, let url = normalizedURL(using: settings) else { return }
+    let cookiesFlag = useCookies
     let decoded = await NativeMediaArtworkCache.shared.fetchAndCache(
       key: key, scopeDir: scopeDir, limit: limit
     ) {
-      let response = try await session.requestImage(url, maximumWidth: limit)
+      let response = try await session.requestDisplayImage(
+        url, maximumWidth: limit, useCookies: cookiesFlag)
       return response.data
     }
     guard !Task.isCancelled, let decoded else { return }
     image = decoded
     loadedKey = key
+    onImageResolved?(decoded.firstFrame)
   }
 
-  /// 缓存键覆盖服务器实例、用户 ID、尺寸与规范化 URL，跨冷启动复用本地磁盘缓存，登出时按作用域清理。
+  /// 缓存键覆盖实例、用户、尺寸、Cookie 代理需求与图片 URL，鉴权需求改变时重新加载。
   private var cacheKey: String {
-    [
+    let settings = NativeGlobalImageSettingsStore.shared.currentSettings(for: session)
+    return [
       session.scope.instanceID.uuidString,
       String(session.scope.userID),
       String(maximumWidth),
-      normalizedURL?.absoluteString ?? reference ?? "",
+      useCookies ? "cookies" : "public",
+      normalizedURL(using: settings)?.absoluteString ?? reference ?? "",
     ].joined(separator: "|")
   }
 
@@ -2974,12 +3629,13 @@ struct NativeMediaArtwork: View {
 final class NativeMediaArtworkCache {
   static let shared = NativeMediaArtworkCache()
 
-  private let images = NSCache<NSString, UIImage>()
-  private var inFlight: [String: Task<UIImage?, Never>] = [:]
+  private let images = NSCache<NSString, NativeImageAsset>()
+  private var inFlight: [String: Task<NativeImageAsset?, Never>] = [:]
   private var writesSincePrune = 0
   nonisolated private static let maxDiskBytes: Int64 = 250 * 1024 * 1024
   nonisolated private static let targetDiskBytes: Int64 = 180 * 1024 * 1024
 
+  /// 将首帧和压缩动画数据纳入统一的内存上限。
   private init() {
     images.totalCostLimit = 128 * 1024 * 1024
     images.countLimit = 600
@@ -2991,19 +3647,19 @@ final class NativeMediaArtworkCache {
   }
 
   /// 同步读取 L1 内存缓存。
-  func memoryImage(for key: String) -> UIImage? {
+  func memoryImage(for key: String) -> NativeImageAsset? {
     images.object(forKey: key as NSString)
   }
 
   /// 写入 L1 内存缓存。
-  func storeMemory(_ image: UIImage, for key: String) {
-    let cost = (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0)
+  func storeMemory(_ image: NativeImageAsset, for key: String) {
+    let cost = image.cost
     images.setObject(image, forKey: key as NSString, cost: max(cost, 4096))
   }
 
   /// 后台线程读取 L2 磁盘缓存并解码缩略图，命中后同步回填 L1 内存缓存。
-  func diskImage(for key: String, scopeDir: String, limit: Int) async -> UIImage? {
-    let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+  func diskImage(for key: String, scopeDir: String, limit: Int) async -> NativeImageAsset? {
+    let decoded: NativeImageAsset? = await Task.detached(priority: .userInitiated) {
       guard let fileURL = Self.diskFileURL(for: key, scopeDir: scopeDir),
         let data = try? Data(contentsOf: fileURL), !data.isEmpty
       else { return nil }
@@ -3024,16 +3680,16 @@ final class NativeMediaArtworkCache {
     scopeDir: String,
     limit: Int,
     fetcher: @escaping @Sendable () async throws -> Data
-  ) async -> UIImage? {
+  ) async -> NativeImageAsset? {
     if let cached = memoryImage(for: key) { return cached }
     if let existing = inFlight[key] {
       return await existing.value
     }
-    let task = Task<UIImage?, Never> {
+    let task = Task<NativeImageAsset?, Never> {
       do {
         let data = try await fetcher()
-        guard !data.isEmpty else { return nil }
-        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+        guard !Task.isCancelled, !data.isEmpty else { return nil }
+        let decoded: NativeImageAsset? = await Task.detached(priority: .userInitiated) {
           if let fileURL = Self.diskFileURL(for: key, scopeDir: scopeDir) {
             let dir = fileURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -3041,6 +3697,7 @@ final class NativeMediaArtworkCache {
           }
           return Self.decodeThumbnail(data, limit: limit)
         }.value
+        guard !Task.isCancelled else { return nil }
         if let decoded {
           self.storeMemory(decoded, for: key)
           self.schedulePruneIfNeeded(scopeDir: scopeDir)
@@ -3102,12 +3759,14 @@ final class NativeMediaArtworkCache {
     }
   }
 
+  /// 按实例与用户隔离持久化图片目录。
   nonisolated private static func cacheDirectory(scopeDir: String) -> URL? {
     FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
       .appendingPathComponent("MoviePilotImageCache", isDirectory: true)
       .appendingPathComponent(scopeDir, isDirectory: true)
   }
 
+  /// 对包含 URL 的缓存键散列后落盘。
   nonisolated private static func diskFileURL(for key: String, scopeDir: String) -> URL? {
     guard let dir = cacheDirectory(scopeDir: scopeDir) else { return nil }
     let digest = SHA256.hash(data: Data(key.utf8))
@@ -3115,22 +3774,12 @@ final class NativeMediaArtworkCache {
     return dir.appendingPathComponent("\(hex).img")
   }
 
-  nonisolated static func decodeThumbnail(_ data: Data, limit: Int) -> UIImage? {
-    if limit > 0,
-      let source = CGImageSourceCreateWithData(data as CFData, nil),
-      let cgImage = CGImageSourceCreateThumbnailAtIndex(
-        source, 0,
-        [
-          kCGImageSourceCreateThumbnailFromImageAlways: true,
-          kCGImageSourceCreateThumbnailWithTransform: true,
-          kCGImageSourceThumbnailMaxPixelSize: limit,
-        ] as CFDictionary)
-    {
-      return UIImage(cgImage: cgImage)
-    }
-    return UIImage(data: data)
+  /// 保留动画字节及首帧，后续帧由可见组件按需解码。
+  nonisolated static func decodeThumbnail(_ data: Data, limit: Int) -> NativeImageAsset? {
+    NativeImageAsset(data: data, limit: limit)
   }
 
+  /// 根据最后访问时间回收旧缓存，保留近期图片。
   nonisolated private static func pruneDiskCache(scopeDir: String) {
     guard let dir = cacheDirectory(scopeDir: scopeDir),
       let urls = try? FileManager.default.contentsOfDirectory(
@@ -3451,6 +4100,7 @@ private struct NativeDiscoverAPIItem: Decodable, Sendable {
   let mediaSource: String?
   let mediaID: String?
   let tmdbID: Int?
+  let imdbID: String?
   let doubanID: String?
   let bangumiID: Int?
   let anilistID: Int?
@@ -3478,6 +4128,7 @@ private struct NativeDiscoverAPIItem: Decodable, Sendable {
     case mediaSource = "media_source"
     case mediaID = "media_id"
     case tmdbID = "tmdb_id"
+    case imdbID = "imdb_id"
     case doubanID = "douban_id"
     case bangumiID = "bangumi_id"
     case anilistID = "anilist_id"
@@ -3522,12 +4173,20 @@ private struct NativeMediaServerPlayItem: Decodable, Sendable {
   let subtitle: String?
   let year: NativeMediaServerScalar?
   let image: String?
+  /// 不在客户端保存媒体服务器凭据，仅把鉴权需求传给同源图片代理。
+  let useCookies: Bool?
   let percent: Double?
+  let itemType: String?
+  let played: Bool?
+  let unplayedCount: Int?
 
   /// 映射 MediaServerPlayItem 的稳定字段。
   private enum CodingKeys: String, CodingKey {
-    case id, server, type, title, subtitle, year, image, percent
+    case id, server, type, title, subtitle, year, image, percent, played
     case itemID = "item_id"
+    case useCookies = "use_cookies"
+    case itemType = "item_type"
+    case unplayedCount = "unplayed_count"
   }
 }
 
@@ -3541,6 +4200,8 @@ private struct NativeMediaServerLibrary: Decodable, Sendable {
   let itemCount: Int?
   let image: String?
   let imageList: [String]?
+  /// 主封面与封面列表共用后端提供的图片鉴权标记。
+  let useCookies: Bool?
   let link: String?
   let serverType: String?
   let serverID: NativeMediaServerScalar?
@@ -3551,6 +4212,7 @@ private struct NativeMediaServerLibrary: Decodable, Sendable {
     case itemID = "item_id"
     case itemCount = "item_count"
     case imageList = "image_list"
+    case useCookies = "use_cookies"
     case serverType = "server_type"
     case serverID = "server_id"
   }
@@ -4358,4 +5020,16 @@ struct NativeLaunchSplashView: View {
     .ignoresSafeArea()
     .accessibilityIdentifier("native-launch-splash")
   }
+}
+
+/// 发现卡片快捷订阅新增成功返回的订阅主键载荷。
+private struct NativeQuickSubscribeCreatedPayload: Decodable, Sendable {
+  let id: Int?
+}
+
+/// 发现卡片快捷订阅后打开规则编辑器的目标载体。
+private struct NativeQuickSubscribeEditorTarget: Identifiable {
+  let subscribeID: Int
+  let title: String
+  var id: Int { subscribeID }
 }

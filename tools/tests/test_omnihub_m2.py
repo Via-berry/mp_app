@@ -131,6 +131,19 @@ class OmniHubM2ArchitectureTests(unittest.TestCase):
         self.assertIn("- package: OmniHubKit", yml)
         self.assertIn("PRODUCT_BUNDLE_IDENTIFIER: com.moviepilot.app", yml)
 
+    def _has_m2_diff_range(self) -> bool:
+        start, end = M2_DIFF_RANGE.split("..", 1)
+        for rev in (start, end):
+            res = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                return False
+        return True
+
     def _diff_name_only(self, *paths: str) -> list[str]:
         output = subprocess.check_output(
             ["git", "diff", "--name-only", M2_DIFF_RANGE, "--", *paths],
@@ -140,6 +153,8 @@ class OmniHubM2ArchitectureTests(unittest.TestCase):
         return [line.strip() for line in output.splitlines() if line.strip()]
 
     def test_no_upstream_swift_files_modified_in_m2(self) -> None:
+        if not self._has_m2_diff_range():
+            self.skipTest(f"Historical M2 diff range {M2_DIFF_RANGE} not present in repo history")
         moviepilot_changed = self._diff_name_only("ios/MoviePilot")
         unexpected = [
             p for p in moviepilot_changed if not p.startswith("ios/MoviePilot/OmniHub/")
@@ -158,6 +173,10 @@ class OmniHubM2ArchitectureTests(unittest.TestCase):
         )
 
     def test_verify_ipa_unchanged(self) -> None:
+        text = VERIFY_IPA.read_text(encoding="utf-8")
+        self.assertIn("com.moviepilot.app", text)
+        if not self._has_m2_diff_range():
+            self.skipTest(f"Historical M2 diff range {M2_DIFF_RANGE} not present in repo history")
         protected_paths = [
             "tools/ios/verify-ipa.py",
             "ios/Package.swift",
@@ -169,8 +188,6 @@ class OmniHubM2ArchitectureTests(unittest.TestCase):
             [],
             f"Protected paths must be unchanged in {M2_DIFF_RANGE}: {changed}",
         )
-        text = VERIFY_IPA.read_text(encoding="utf-8")
-        self.assertIn("com.moviepilot.app", text)
 
     @unittest.skipUnless(
         sys.platform == "darwin",

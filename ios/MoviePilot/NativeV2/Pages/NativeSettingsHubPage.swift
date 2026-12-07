@@ -32,13 +32,19 @@ struct NativeSettingsHubPage: View {
   @State private var cacheBytes: Int64 = 0
   @State private var showsNotificationSettings = false
   @State private var showsWidgetSettings = false
+  @State private var showsPasskeySettings = false
+  @State private var showsServerUpdate = false
+  @State private var serverUpdateStatus: NativeSystemUpdateStatus?
   @State private var showsClearCacheConfirm = false
   @State private var showsLogoutConfirm = false
   @State private var cacheClearedNotice = false
+  @Environment(\.scenePhase) private var scenePhase
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @AppStorage("nativeV2.showFloatingAssistant") private var showFloatingAssistant = true
   @AppStorage("nativeV2.playback.aspectFill") private var playbackAspectFill = false
   @AppStorage("nativeV2.playback.defaultRate") private var playbackDefaultRate = 1.0
   @ObservedObject private var appearance = NativeAppearanceStore.shared
+  @ObservedObject private var petStore: NativeAgentPetStore
 
   init(
     session: NativeSession,
@@ -66,6 +72,7 @@ struct NativeSettingsHubPage: View {
     // MARK: - OmniHub Hook Begin
     self.onOpenOmniHub = onOpenOmniHub
     // MARK: - OmniHub Hook End
+    _petStore = ObservedObject(wrappedValue: NativeAgentPetStore.shared(for: session))
     if snapshot.user.isSuperuser,
       let cached: NativeSettingsHubOverviewCache = NativePageDataCache.shared.get(
         "settingsHub|overview.v2", session: session)
@@ -101,7 +108,7 @@ struct NativeSettingsHubPage: View {
             adminTopStatusGrid
             coreWorkflowSection
           } else {
-            memberTopAuthCard
+            memberAccountBindingSection
             memberPlaybackSection
           }
 
@@ -120,7 +127,11 @@ struct NativeSettingsHubPage: View {
         .frame(maxWidth: .infinity)
       }
       .scrollIndicators(.hidden)
-      .refreshable { await loadOverview(forceRefresh: true) }
+      .refreshable {
+        _ = await policyStore.fetchLatestPolicy()
+        await loadOverview(forceRefresh: true)
+        await loadServerUpdateStatus()
+      }
       .modifier(NativeSoftTopScrollEdge())
       .accessibilityIdentifier("native-settings-scroll")
     }
@@ -131,8 +142,18 @@ struct NativeSettingsHubPage: View {
       NativeNotificationSettingsSheet(session: session)
         .nativeAdaptiveSheetSizing()
     }
+    .sheet(isPresented: $showsPasskeySettings) {
+      NativePasskeySettingsSheet(session: session).nativeAdaptiveSheetSizing()
+    }
     .sheet(isPresented: $showsWidgetSettings) {
       NativeWidgetSettingsSheet(session: session)
+        .nativeAdaptiveSheetSizing()
+    }
+    .sheet(
+      isPresented: $showsServerUpdate,
+      onDismiss: { Task { await loadServerUpdateStatus() } }
+    ) {
+      NativeServerUpdateSheet(session: session)
         .nativeAdaptiveSheetSizing()
     }
     .alert(t("清理本地缓存"), isPresented: $showsClearCacheConfirm) {
@@ -156,7 +177,15 @@ struct NativeSettingsHubPage: View {
       Text(t("退出后需要重新输入账号密码或凭据登录当前 MoviePilot 服务。"))
     }
     .task(id: snapshot.scope) {
+      petStore.refresh()
       await loadOverview(forceRefresh: false)
+      await loadServerUpdateStatus(resetBeforeLoad: true)
+    }
+    .onChange(of: scenePhase) { phase in
+      if phase == .active {
+        petStore.refresh()
+        Task { await loadServerUpdateStatus() }
+      }
     }
     .onAppear {
       Task {
@@ -248,16 +277,18 @@ struct NativeSettingsHubPage: View {
     }
   }
 
-  /// 第二行 3 列舒朗状态卡：站点管理、用户管理、渠道授权。
+  /// 第二行状态卡：资源搜索开启时为 3 列（站点管理、用户管理、渠道授权），关闭时隐藏站点管理为 2 列。
   private var adminTopStatusGrid: some View {
     HStack(spacing: 12) {
-      compactStatusCard(
-        title: t("站点管理"),
-        statusText: siteCount.map { "\($0) \(t("启用"))" } ?? t("索引与流量"),
-        symbol: "globe",
-        statusTint: NativeTheme.success,
-        id: "native-workspace-sites"
-      ) { onNavigate(.sites) }
+      if policyStore.isResourceSearchEnabled {
+        compactStatusCard(
+          title: t("站点管理"),
+          statusText: siteCount.map { "\($0) \(t("启用"))" } ?? t("索引与流量"),
+          symbol: "globe",
+          statusTint: NativeTheme.success,
+          id: "native-workspace-sites"
+        ) { onNavigate(.sites) }
+      }
 
       compactStatusCard(
         title: t("用户管理"),
@@ -316,30 +347,15 @@ struct NativeSettingsHubPage: View {
     .accessibilityIdentifier(id)
   }
 
-  private var memberTopAuthCard: some View {
-    Button {
-      onNavigate(.channelAuth)
-    } label: {
-      CinematicPanel(padding: 16) {
-        HStack(spacing: 14) {
-          iconBadge("person.badge.key.fill")
-          VStack(alignment: .leading, spacing: 3) {
-            Text(t("渠道授权与绑定"))
-              .font(.body.weight(.semibold))
-              .foregroundStyle(.primary)
-            Text(t("生成 5 分钟渠道关联绑定码"))
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          }
-          Spacer()
-          Image(systemName: "chevron.right")
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(.secondary.opacity(0.55))
-        }
-      }
+  /// 非超级管理员顶部展示渠道授权绑定入口（媒体服务器账号绑定已统一收纳于「播放偏好」中）。
+  private var memberAccountBindingSection: some View {
+    settingsGroup(t("账号与绑定")) {
+      navRow(
+        title: t("渠道授权与绑定"), subtitle: t("生成 5 分钟渠道关联绑定码"),
+        symbol: "person.badge.key",
+        id: "native-workspace-channel-auth"
+      ) { onNavigate(.channelAuth) }
     }
-    .buttonStyle(.plain)
-    .accessibilityIdentifier("native-workspace-channel-auth")
   }
 
   // MARK: - 2. 分组一：基础
@@ -350,22 +366,24 @@ struct NativeSettingsHubPage: View {
       unit.isEmpty ? "\(count)" : "\(count) \(unit)"
     }
     return settingsGroup(t("基础"), footer: t("底层代理、并发与高级系统参数请在 Web 管理台配置。")) {
-      navRow(
-        title: t("订阅与搜索"), subtitle: t("站点范围 · 规则组"), symbol: "magnifyingglass.circle",
-        id: "native-settings-subscribe-search"
-      ) { onNavigate(.subscribeSearchSettings) }
-      settingsRowDivider
-      navRow(
-        title: t("媒体数据源"), subtitle: t("搜索与元数据来源"), symbol: "globe.asia.australia",
-        id: "native-settings-media-sources"
-      ) { onNavigate(.mediaSourceSettings) }
-      settingsRowDivider
-      navRow(
-        title: t("下载器"), subtitle: downloaderCount.map(countFmt) ?? t("新增与管理"),
-        symbol: "arrow.down.circle",
-        id: "native-settings-downloaders"
-      ) { onNavigate(.downloadersManage) }
-      settingsRowDivider
+      if policyStore.isResourceSearchEnabled {
+        navRow(
+          title: t("订阅与搜索"), subtitle: t("站点范围 · 规则组"), symbol: "magnifyingglass.circle",
+          id: "native-settings-subscribe-search"
+        ) { onNavigate(.subscribeSearchSettings) }
+        settingsRowDivider
+        navRow(
+          title: t("媒体数据源"), subtitle: t("搜索与元数据来源"), symbol: "globe.asia.australia",
+          id: "native-settings-media-sources"
+        ) { onNavigate(.mediaSourceSettings) }
+        settingsRowDivider
+        navRow(
+          title: t("下载器"), subtitle: downloaderCount.map(countFmt) ?? t("新增与管理"),
+          symbol: "arrow.down.circle",
+          id: "native-settings-downloaders"
+        ) { onNavigate(.downloadersManage) }
+        settingsRowDivider
+      }
       navRow(
         title: t("媒体服务器"), subtitle: mediaServerCount.map(countFmt) ?? t("新增与管理"),
         symbol: "server.rack",
@@ -412,6 +430,24 @@ struct NativeSettingsHubPage: View {
   }
   // MARK: - OmniHub Hook End
 
+  /// 仅在管理员会话下静默读取服务端更新状态，切换会话时清空旧值；失败或旧服务端 404 时保留入口可点击查看原因。
+  private func loadServerUpdateStatus(resetBeforeLoad: Bool = false) async {
+    guard snapshot.user.isSuperuser else {
+      serverUpdateStatus = nil
+      return
+    }
+    if resetBeforeLoad {
+      serverUpdateStatus = nil
+    }
+    do {
+      serverUpdateStatus = try await NativeSystemUpdateAPI.status(session: session)
+    } catch is CancellationError {
+      return
+    } catch {
+      return
+    }
+  }
+
   // MARK: - 3. 分组二：通知与智能
 
   private var notificationAndAssistantSection: some View {
@@ -427,23 +463,34 @@ struct NativeSettingsHubPage: View {
           id: "native-settings-hub-notifications"
         ) { onNavigate(.systemModule(.notifications)) }
       }
-      settingsRowDivider
-      HStack(spacing: 14) {
-        iconBadge("text.bubble")
-        Text(t("悬浮智能助手"))
-          .font(.body)
-          .foregroundStyle(.primary)
-        Spacer(minLength: 8)
-        Toggle("", isOn: $showFloatingAssistant)
+      if petStore.canShowFloatingAssistant {
+        settingsRowDivider
+        HStack(spacing: 14) {
+          iconBadge("text.bubble")
+          Text(t("悬浮智能助手"))
+            .font(.body)
+            .foregroundStyle(.primary)
+          Spacer(minLength: 8)
+          Toggle(
+            "",
+            isOn: Binding(
+              get: { petStore.canShowFloatingAssistant && showFloatingAssistant },
+              set: { next in
+                guard petStore.canShowFloatingAssistant else { return }
+                showFloatingAssistant = next
+              }
+            )
+          )
           .labelsHidden()
           .tint(appearance.accentColor)
           .frame(minHeight: 44)
           .accessibilityLabel(t("悬浮智能助手"))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 56)
+        .accessibilityIdentifier("native-settings-hub-floating-assistant")
       }
-      .padding(.horizontal, 16)
-      .padding(.vertical, 12)
-      .frame(minHeight: 56)
-      .accessibilityIdentifier("native-settings-hub-floating-assistant")
     }
   }
 
@@ -509,6 +556,24 @@ struct NativeSettingsHubPage: View {
   private var accountAndServerSection: some View {
     let host = session.instance.address.url.host ?? session.instance.address.url.absoluteString
     return settingsGroup(t("服务与账号")) {
+      if snapshot.user.isSuperuser {
+        navRow(
+          title: t("服务器更新"),
+          subtitle: serverUpdateStatus?.entrySummary(
+            resourceSearchEnabled: policyStore.isResourceSearchEnabled
+          ) ?? t("检查服务端版本与更新"),
+          symbol: "arrow.clockwise.circle",
+          id: "native-settings-hub-server-update"
+        ) { showsServerUpdate = true }
+        settingsRowDivider
+      }
+      if NativePasskeyAuthenticator.isAvailable {
+        navRow(
+          title: t("通行密钥"), subtitle: t("管理当前账号的登录密钥"), symbol: "key",
+          id: "native-settings-passkeys"
+        ) { showsPasskeySettings = true }
+        settingsRowDivider
+      }
       navRow(
         title: t("切换服务"), subtitle: host, symbol: "arrow.left.arrow.right.circle",
         id: "native-v2-switch"
@@ -663,7 +728,9 @@ struct NativeSettingsHubPage: View {
         ep, as: NativeSettingsStorageBrief.self, requiring: .init(category: .admin)
       ).value
     }()
+    let allowResourceSearchFetch = policyStore.isResourceSearchEnabled
     async let sitesTask: [NativeSettingsSiteBrief]? = {
+      guard allowResourceSearchFetch else { return nil }
       guard let ep = try? APIEndpoint(path: ["site"], trailingSlash: true) else { return nil }
       return try? await session.request(
         ep, as: [NativeSettingsSiteBrief].self, requiring: .init(category: .admin)
@@ -684,6 +751,7 @@ struct NativeSettingsHubPage: View {
       ).value
     }()
     async let dlTask: [NativeDownloaderConf]? = {
+      guard allowResourceSearchFetch else { return nil }
       guard let ep = try? APIEndpoint(path: ["system", "setting", "Downloaders"]) else {
         return nil
       }
@@ -744,6 +812,7 @@ struct NativeChannelAuthorizationPage: View {
   let session: NativeSession
   let isSuperuser: Bool
 
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @ObservedObject private var appearance = NativeAppearanceStore.shared
   @State private var members: [NativeChannelMember] = []
   @State private var channels: [NativeAuthChannel] = []
@@ -952,8 +1021,11 @@ struct NativeChannelAuthorizationPage: View {
                       .font(.caption.monospaced())
                       .foregroundStyle(.secondary)
                       .lineLimit(1)
-                    if !member.scopes.isEmpty {
-                      Text(member.scopes.map(Self.scopeTitle).joined(separator: " · "))
+                    let visibleScopes =
+                      policyStore.isResourceSearchEnabled
+                      ? member.scopes : member.scopes.filter { $0 != "search" }
+                    if !visibleScopes.isEmpty {
+                      Text(visibleScopes.map(Self.scopeTitle).joined(separator: " · "))
                         .font(.caption2)
                         .foregroundStyle(NativeTheme.brand)
                     }
@@ -1024,6 +1096,7 @@ private struct NativeChannelAuthCreateSheet: View {
   let onSaved: (String) -> Void
 
   @Environment(\.dismiss) private var dismiss
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @ObservedObject private var appearance = NativeAppearanceStore.shared
   @State private var notificationID = ""
   @State private var senderID = ""
@@ -1085,10 +1158,14 @@ private struct NativeChannelAuthCreateSheet: View {
             }
 
             if role != "admin" {
+              let editableScopes =
+                policyStore.isResourceSearchEnabled
+                ? ["search", "subscribe", "download", "schedule"]
+                : ["subscribe", "download", "schedule"]
               CinematicPanel(padding: 0) {
                 VStack(spacing: 0) {
-                  ForEach(["search", "subscribe", "download", "schedule"], id: \.self) { scope in
-                    if scope != "search" { CinematicFormDivider() }
+                  ForEach(Array(editableScopes.enumerated()), id: \.element) { idx, scope in
+                    if idx > 0 { CinematicFormDivider() }
                     Toggle(
                       NativeChannelAuthorizationPage.scopeTitle(scope),
                       isOn: Binding(
@@ -1180,6 +1257,7 @@ private struct NativeChannelAuthEditSheet: View {
   let onSaved: (String) -> Void
 
   @Environment(\.dismiss) private var dismiss
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @ObservedObject private var appearance = NativeAppearanceStore.shared
   @State private var status: String
   @State private var role: String
@@ -1226,18 +1304,53 @@ private struct NativeChannelAuthEditSheet: View {
             }
             CinematicPanel(padding: 0) {
               VStack(spacing: 0) {
-                HStack {
-                  Text("审批状态").font(.subheadline)
-                  Spacer()
-                  Picker("状态", selection: $status) {
-                    Text("批准/启用").tag("approved")
-                    Text("停用").tag("disabled")
-                    Text("拒绝").tag("rejected")
+                Menu {
+                  Button {
+                    status = "approved"
+                  } label: {
+                    if status == "approved" {
+                      Label("批准/启用", systemImage: "checkmark")
+                    } else {
+                      Text("批准/启用")
+                    }
                   }
-                  .pickerStyle(.menu)
-                  .tint(appearance.accentColor)
+                  Button {
+                    status = "disabled"
+                  } label: {
+                    if status == "disabled" {
+                      Label("停用", systemImage: "checkmark")
+                    } else {
+                      Text("停用")
+                    }
+                  }
+                  Button {
+                    status = "rejected"
+                  } label: {
+                    if status == "rejected" {
+                      Label("拒绝", systemImage: "checkmark")
+                    } else {
+                      Text("拒绝")
+                    }
+                  }
+                } label: {
+                  HStack(spacing: 10) {
+                    Text("审批状态").font(.body).foregroundStyle(.primary)
+                    Spacer()
+                    Text(
+                      status == "approved"
+                        ? "批准/启用" : (status == "disabled" ? "停用" : "拒绝")
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.up.chevron.down")
+                      .font(.caption.weight(.medium))
+                      .foregroundStyle(.secondary.opacity(0.65))
+                  }
+                  .padding(.horizontal, 16).padding(.vertical, 13)
+                  .frame(minHeight: 52)
+                  .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 15).padding(.vertical, 10)
+                .buttonStyle(.plain)
                 CinematicFormDivider()
                 HStack {
                   Text("角色").font(.subheadline)
@@ -1253,10 +1366,14 @@ private struct NativeChannelAuthEditSheet: View {
               }
             }
             if role != "admin" {
+              let editableScopes =
+                policyStore.isResourceSearchEnabled
+                ? ["search", "subscribe", "download", "schedule"]
+                : ["subscribe", "download", "schedule"]
               CinematicPanel(padding: 0) {
                 VStack(spacing: 0) {
-                  ForEach(["search", "subscribe", "download", "schedule"], id: \.self) { scope in
-                    if scope != "search" { CinematicFormDivider() }
+                  ForEach(Array(editableScopes.enumerated()), id: \.element) { idx, scope in
+                    if idx > 0 { CinematicFormDivider() }
                     Toggle(
                       NativeChannelAuthorizationPage.scopeTitle(scope),
                       isOn: Binding(
@@ -1301,7 +1418,11 @@ private struct NativeChannelAuthEditSheet: View {
         Button("确认授权", role: .destructive) { Task { await submit() } }
         Button("取消", role: .cancel) {}
       } message: {
-        Text("授予管理员角色后，该渠道成员将拥有搜索、订阅、下载与定时任务的全部权限。")
+        Text(
+          policyStore.isResourceSearchEnabled
+            ? "授予管理员角色后，该渠道成员将拥有搜索、订阅、下载与定时任务的全部权限。"
+            : "授予管理员角色后，该渠道成员将拥有订阅、下载与定时任务的全部权限。"
+        )
       }
     }
     .nativeGlassSheet()
@@ -1354,6 +1475,7 @@ struct NativeSubscribeSearchSettingsPage: View {
   @State private var bestVersionRuleGroups: Set<String> = []
   @State private var searchRuleGroups: Set<String> = []
   @State private var subscribeMode = "auto"
+  @State private var editingDefaultRuleType: String?
   @State private var isLoading = true
   @State private var hasLoaded = false
   @State private var isSaving = false
@@ -1451,24 +1573,91 @@ struct NativeSubscribeSearchSettingsPage: View {
               }
             }
 
+            // 默认订阅规则（电影 / 电视剧 / 音乐）
+            VStack(alignment: .leading, spacing: 10) {
+              Text("默认订阅规则").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+              CinematicPanel(padding: 0) {
+                VStack(spacing: 0) {
+                  Button {
+                    editingDefaultRuleType = "电影"
+                  } label: {
+                    pickerRow("电影默认订阅规则", value: "画质与过滤预设")
+                  }
+                  .buttonStyle(.plain)
+                  .accessibilityIdentifier("native-settings-default-rule-movie")
+                  CinematicFormDivider()
+                  Button {
+                    editingDefaultRuleType = "电视剧"
+                  } label: {
+                    pickerRow("电视剧默认订阅规则", value: "画质与洗版预设")
+                  }
+                  .buttonStyle(.plain)
+                  .accessibilityIdentifier("native-settings-default-rule-tv")
+                  CinematicFormDivider()
+                  Button {
+                    editingDefaultRuleType = "音乐"
+                  } label: {
+                    pickerRow("音乐默认订阅规则", value: "音质与码率预设")
+                  }
+                  .buttonStyle(.plain)
+                  .accessibilityIdentifier("native-settings-default-rule-music")
+                }
+              }
+            }
+
             // 订阅模式
             VStack(alignment: .leading, spacing: 10) {
               Text("订阅刷新模式").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                 .padding(.horizontal, 8)
               CinematicPanel(padding: 0) {
-                HStack {
-                  Text("订阅模式").font(.body)
-                  Spacer()
-                  Picker("订阅模式", selection: $subscribeMode) {
-                    Text("自动").tag("auto")
-                    Text("站点抓取").tag("spider")
-                    Text("RSS 订阅").tag("rss")
+                Menu {
+                  Button {
+                    subscribeMode = "auto"
+                  } label: {
+                    if subscribeMode == "auto" {
+                      Label("自动", systemImage: "checkmark")
+                    } else {
+                      Text("自动")
+                    }
                   }
-                  .pickerStyle(.menu)
-                  .tint(appearance.accentColor)
+                  Button {
+                    subscribeMode = "spider"
+                  } label: {
+                    if subscribeMode == "spider" {
+                      Label("站点抓取", systemImage: "checkmark")
+                    } else {
+                      Text("站点抓取")
+                    }
+                  }
+                  Button {
+                    subscribeMode = "rss"
+                  } label: {
+                    if subscribeMode == "rss" {
+                      Label("RSS 订阅", systemImage: "checkmark")
+                    } else {
+                      Text("RSS 订阅")
+                    }
+                  }
+                } label: {
+                  HStack(spacing: 10) {
+                    Text("订阅模式").font(.body).foregroundStyle(.primary)
+                    Spacer()
+                    Text(
+                      subscribeMode == "spider"
+                        ? "站点抓取" : (subscribeMode == "rss" ? "RSS 订阅" : "自动")
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.up.chevron.down")
+                      .font(.caption.weight(.medium))
+                      .foregroundStyle(.secondary.opacity(0.65))
+                  }
+                  .padding(.horizontal, 16).padding(.vertical, 14)
+                  .frame(minHeight: 56)
+                  .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .frame(minHeight: 54)
+                .buttonStyle(.plain)
               }
             }
           }
@@ -1498,6 +1687,19 @@ struct NativeSubscribeSearchSettingsPage: View {
         }
         .tint(.primary)
         .disabled(isSaving || isLoading)
+      }
+    }
+    .sheet(
+      isPresented: Binding(
+        get: { editingDefaultRuleType != nil },
+        set: { if !$0 { editingDefaultRuleType = nil } }
+      )
+    ) {
+      if let ruleType = editingDefaultRuleType {
+        NativeSubscribeEditorSheet(session: session, defaultMediaType: ruleType) {
+          feedback = (false, "\(ruleType)默认订阅规则已保存。")
+        }
+        .nativeAdaptiveSheetSizing()
       }
     }
     .task { await loadAll(force: false) }
@@ -2779,12 +2981,47 @@ struct NativePlaybackPreferencesPage: View {
   @AppStorage("nativeV2.playback.externalPlayerTemplate") private var externalPlayerTemplate = ""
   @ObservedObject private var appearance = NativeAppearanceStore.shared
 
-  @State private var accountBindings: [MediaServerAccountBindingDTO] = []
-  @State private var isLoadingBindings = true
-  @State private var bindingsError: String?
-  @State private var bindingSheetTarget: MediaServerAccountBindingDTO?
-  @State private var unbindConfirmTarget: MediaServerAccountBindingDTO?
-  @State private var isUnbinding = false
+  private var videoEngineLabel: String {
+    switch videoEngine {
+    case "native": return "系统原生内核"
+    case "enhanced": return "全能增强内核"
+    case "legacy": return "兼容内核（VLCKit）"
+    default: return "自动选择（推荐）"
+    }
+  }
+
+  private var decodeModeLabel: String {
+    decodeMode == "sw_force" ? "强制软件解码" : "硬件解码优先"
+  }
+
+  private var bufferProfileLabel: String {
+    bufferProfile == "large" ? "大缓冲（4K / STRM）" : "标准缓冲"
+  }
+
+  private var subtitleScaleLabel: String {
+    switch subtitleScale {
+    case ..<0.92: return "小 (0.85x)"
+    case 1.08..<1.22: return "大 (1.15x)"
+    case 1.22...: return "特大 (1.3x)"
+    default: return "标准 (1.0x)"
+    }
+  }
+
+  private var defaultRateLabel: String {
+    String(format: "%.2gx", defaultRate) == "1x" ? "1.0x" : String(format: "%.2gx", defaultRate)
+  }
+
+  private func menuOptionLabel(_ value: String) -> some View {
+    HStack(spacing: 5) {
+      Text(value)
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+      Image(systemName: "chevron.up.chevron.down")
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(.secondary.opacity(0.55))
+    }
+  }
 
   var body: some View {
     ZStack {
@@ -2797,97 +3034,151 @@ struct NativePlaybackPreferencesPage: View {
             CinematicPanel(padding: 0) {
               VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
-                  HStack(alignment: .center, spacing: 8) {
+                  HStack(alignment: .center, spacing: 12) {
                     Text("播放内核")
                       .font(.body)
+                      .foregroundStyle(.primary)
                       .lineLimit(1)
-                      .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 8)
-                    Picker("播放内核", selection: $videoEngine) {
-                      Text("自动选择（推荐）").tag("auto")
-                      Text("系统原生内核").tag("native")
-                      Text("全能增强内核").tag("enhanced")
-                      Text("兼容内核（VLCKit）").tag("legacy")
+                    Menu {
+                      ForEach(
+                        [
+                          ("auto", "自动选择（推荐）"),
+                          ("native", "系统原生内核"),
+                          ("enhanced", "全能增强内核"),
+                          ("legacy", "兼容内核（VLCKit）"),
+                        ], id: \.0
+                      ) { key, title in
+                        Button {
+                          videoEngine = key
+                        } label: {
+                          if videoEngine == key {
+                            Label(title, systemImage: "checkmark")
+                          } else {
+                            Text(title)
+                          }
+                        }
+                      }
+                    } label: {
+                      menuOptionLabel(videoEngineLabel)
                     }
-                    .pickerStyle(.menu)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .tint(appearance.accentColor)
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("native-playback-video-engine")
                   }
                   Text("常规影片与音乐走系统原生内核省电秒开；MKV、多声道原盘或特效字幕自动切至全能内核")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
                 CinematicFormDivider()
                 VStack(alignment: .leading, spacing: 6) {
-                  HStack {
-                    Text("解码模式").font(.body)
-                    Spacer()
-                    Picker("解码模式", selection: $decodeMode) {
-                      Text("硬件解码优先").tag("hw_auto")
-                      Text("强制软件解码").tag("sw_force")
+                  HStack(spacing: 12) {
+                    Text("解码模式").font(.body).foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    Menu {
+                      ForEach(
+                        [("hw_auto", "硬件解码优先"), ("sw_force", "强制软件解码")], id: \.0
+                      ) { key, title in
+                        Button {
+                          decodeMode = key
+                        } label: {
+                          if decodeMode == key {
+                            Label(title, systemImage: "checkmark")
+                          } else {
+                            Text(title)
+                          }
+                        }
+                      }
+                    } label: {
+                      menuOptionLabel(decodeModeLabel)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .buttonStyle(.plain)
                     .accessibilityIdentifier("native-playback-decode-mode")
                   }
                   if videoEngine == "native" && decodeMode == "sw_force" {
                     Text("仅全能增强内核支持视频强制软解，系统原生内核仅支持硬解或音频软解")
                       .font(.caption)
                       .foregroundStyle(.orange)
+                      .multilineTextAlignment(.leading)
                   }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
                 CinematicFormDivider()
-                HStack {
-                  Text("网络缓冲").font(.body)
-                  Spacer()
-                  Picker("网络缓冲", selection: $bufferProfile) {
-                    Text("标准缓冲").tag("standard")
-                    Text("大缓冲（4K / STRM）").tag("large")
+                HStack(spacing: 12) {
+                  Text("网络缓冲").font(.body).foregroundStyle(.primary)
+                  Spacer(minLength: 8)
+                  Menu {
+                    ForEach(
+                      [("standard", "标准缓冲"), ("large", "大缓冲（4K / STRM）")], id: \.0
+                    ) { key, title in
+                      Button {
+                        bufferProfile = key
+                      } label: {
+                        if bufferProfile == key {
+                          Label(title, systemImage: "checkmark")
+                        } else {
+                          Text(title)
+                        }
+                      }
+                    }
+                  } label: {
+                    menuOptionLabel(bufferProfileLabel)
                   }
-                  .pickerStyle(.menu)
-                  .tint(appearance.accentColor)
+                  .buttonStyle(.plain)
                   .accessibilityIdentifier("native-playback-buffer-profile")
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
                 CinematicFormDivider()
                 Toggle("夜间模式 / 人声增强", isOn: $audioNightMode)
-                  .font(.body).tint(appearance.accentColor)
+                  .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
                   .padding(.horizontal, 16).padding(.vertical, 12)
                   .frame(minHeight: 54)
                   .accessibilityIdentifier("native-playback-audio-night-mode")
                 CinematicFormDivider()
                 Toggle("忽略 ASS 字幕特效样式", isOn: $ignoreAssStyle)
-                  .font(.body).tint(appearance.accentColor)
+                  .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
                   .padding(.horizontal, 16).padding(.vertical, 12)
                   .frame(minHeight: 54)
                   .accessibilityIdentifier("native-playback-ignore-ass-style")
                 CinematicFormDivider()
-                HStack {
-                  Text("字幕字号").font(.body)
-                  Spacer()
-                  Picker("字幕字号", selection: $subtitleScale) {
-                    Text("小 (0.85x)").tag(0.85)
-                    Text("标准 (1.0x)").tag(1.0)
-                    Text("大 (1.15x)").tag(1.15)
-                    Text("特大 (1.3x)").tag(1.3)
+                HStack(spacing: 12) {
+                  Text("字幕字号").font(.body).foregroundStyle(.primary)
+                  Spacer(minLength: 8)
+                  Menu {
+                    ForEach(
+                      [
+                        (0.85, "小 (0.85x)"),
+                        (1.0, "标准 (1.0x)"),
+                        (1.15, "大 (1.15x)"),
+                        (1.3, "特大 (1.3x)"),
+                      ], id: \.0
+                    ) { scale, title in
+                      Button {
+                        subtitleScale = scale
+                      } label: {
+                        if abs(subtitleScale - scale) < 0.03 {
+                          Label(title, systemImage: "checkmark")
+                        } else {
+                          Text(title)
+                        }
+                      }
+                    }
+                  } label: {
+                    menuOptionLabel(subtitleScaleLabel)
                   }
-                  .pickerStyle(.menu)
-                  .tint(appearance.accentColor)
+                  .buttonStyle(.plain)
                   .accessibilityIdentifier("native-playback-subtitle-scale")
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
                 CinematicFormDivider()
                 VStack(alignment: .leading, spacing: 6) {
-                  Text("外部播放器 URL 模板").font(.body)
+                  Text("外部播放器 URL 模板").font(.body).foregroundStyle(.primary)
                   TextField("scheme://play?url={url}&title={title}", text: $externalPlayerTemplate)
                     .font(.footnote.monospaced())
                     .textInputAutocapitalization(.never)
@@ -2905,58 +3196,83 @@ struct NativePlaybackPreferencesPage: View {
               .padding(.horizontal, 8)
             CinematicPanel(padding: 0) {
               VStack(spacing: 0) {
-                HStack {
-                  Text("默认画面模式").font(.body)
-                  Spacer()
-                  Picker("画面模式", selection: $aspectFill) {
-                    Text("自适应").tag(false)
-                    Text("铺满屏幕").tag(true)
+                HStack(spacing: 12) {
+                  Text("默认画面模式").font(.body).foregroundStyle(.primary)
+                  Spacer(minLength: 8)
+                  Menu {
+                    Button {
+                      aspectFill = false
+                    } label: {
+                      if !aspectFill { Label("自适应", systemImage: "checkmark") } else { Text("自适应") }
+                    }
+                    Button {
+                      aspectFill = true
+                    } label: {
+                      if aspectFill {
+                        Label("铺满屏幕", systemImage: "checkmark")
+                      } else {
+                        Text("铺满屏幕")
+                      }
+                    }
+                  } label: {
+                    menuOptionLabel(aspectFill ? "铺满屏幕" : "自适应")
                   }
-                  .pickerStyle(.segmented)
-                  .frame(width: 176)
+                  .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
                 CinematicFormDivider()
-                HStack {
-                  Text("默认播放倍速").font(.body)
-                  Spacer()
-                  Picker("倍速", selection: $defaultRate) {
-                    Text("1.0x").tag(1.0)
-                    Text("1.25x").tag(1.25)
-                    Text("1.5x").tag(1.5)
-                    Text("2.0x").tag(2.0)
+                HStack(spacing: 12) {
+                  Text("默认播放倍速").font(.body).foregroundStyle(.primary)
+                  Spacer(minLength: 8)
+                  Menu {
+                    ForEach(
+                      [(1.0, "1.0x"), (1.25, "1.25x"), (1.5, "1.5x"), (2.0, "2.0x")], id: \.0
+                    ) {
+                      rate, title in
+                      Button {
+                        defaultRate = rate
+                      } label: {
+                        if abs(defaultRate - rate) < 0.01 {
+                          Label(title, systemImage: "checkmark")
+                        } else {
+                          Text(title)
+                        }
+                      }
+                    }
+                  } label: {
+                    menuOptionLabel(defaultRateLabel)
                   }
-                  .pickerStyle(.menu)
-                  .tint(appearance.accentColor)
+                  .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
                 CinematicFormDivider()
                 Toggle("STRM 直链播放", isOn: $strmDirectPlay)
-                  .font(.body).tint(appearance.accentColor)
+                  .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
                   .padding(.horizontal, 16).padding(.vertical, 12)
                   .frame(minHeight: 54)
                   .accessibilityIdentifier("native-playback-strm-direct")
                 CinematicFormDivider()
                 VStack(alignment: .leading, spacing: 4) {
                   Toggle("媒体服务器直连优先", isOn: $directPlay)
-                    .font(.body).tint(appearance.accentColor)
+                    .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
                     .accessibilityIdentifier("native-playback-server-direct")
                   Text("已绑定个人账号的 Emby / Jellyfin / Plex 在直连可达时优先直连播放，不可达或失败时自动回退后台中转")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
                 CinematicFormDivider()
                 Toggle("优先选择中文字幕", isOn: $preferChineseSub)
-                  .font(.body).tint(appearance.accentColor)
+                  .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
                   .padding(.horizontal, 16).padding(.vertical, 12)
                   .frame(minHeight: 54)
                 CinematicFormDivider()
                 Toggle("移动网络播放前提醒", isOn: $cellularWarn)
-                  .font(.body).tint(appearance.accentColor)
+                  .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
                   .padding(.horizontal, 16).padding(.vertical, 12)
                   .frame(minHeight: 54)
               }
@@ -2968,7 +3284,7 @@ struct NativePlaybackPreferencesPage: View {
               .padding(.horizontal, 8)
             CinematicPanel(padding: 0) {
               Toggle("返回时收起为悬浮迷你播放条", isOn: $keepMusicMiniBar)
-                .font(.body).tint(appearance.accentColor)
+                .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
             }
@@ -2982,103 +3298,39 @@ struct NativePlaybackPreferencesPage: View {
                 NavigationLink {
                   NativeDanmakuAdminConfigPage(session: session)
                 } label: {
-                  HStack(spacing: 12) {
-                    Image(systemName: "text.bubble.fill")
-                      .font(.system(size: 16, weight: .semibold))
-                      .foregroundStyle(appearance.accentColor)
-                      .frame(width: 28, height: 28)
-                      .background(
-                        appearance.accentColor.opacity(0.14),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                      )
+                  HStack(spacing: 14) {
+                    Image(systemName: "text.bubble")
+                      .font(.system(size: 18, weight: .medium))
+                      .foregroundStyle(.primary)
+                      .frame(width: 24, height: 24)
                     VStack(alignment: .leading, spacing: 3) {
                       Text(L10n.text("弹幕服务配置"))
                         .font(.body)
                         .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
                       Text("管理员配置自定义弹弹play 兼容 API、鉴权与服务端弹幕缓存")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "chevron.right")
-                      .font(.caption.weight(.semibold))
-                      .foregroundStyle(.tertiary)
+                      .font(.footnote.weight(.semibold))
+                      .foregroundStyle(.secondary.opacity(0.55))
                   }
                   .padding(.horizontal, 16)
-                  .padding(.vertical, 13)
+                  .padding(.vertical, 14)
+                  .frame(minHeight: 56)
+                  .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityIdentifier("native-playback-danmaku-config")
               }
             }
           }
 
-          VStack(alignment: .leading, spacing: 10) {
-            HStack {
-              Text("媒体服务器进度同步")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-              Spacer()
-              if !isLoadingBindings {
-                Button {
-                  Task { await loadBindings() }
-                } label: {
-                  Image(systemName: "arrow.clockwise")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("刷新媒体服务器绑定状态")
-              }
-            }
-            .padding(.horizontal, 8)
-
-            CinematicPanel(padding: 0) {
-              if isLoadingBindings && accountBindings.isEmpty {
-                HStack(spacing: 10) {
-                  ProgressView().controlSize(.small)
-                  Text("正在加载媒体服务器同步状态…")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 16)
-              } else if let bindingsError, accountBindings.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                  Text(bindingsError)
-                    .font(.subheadline)
-                    .foregroundStyle(NativeTheme.danger)
-                  Button("重试") {
-                    Task { await loadBindings() }
-                  }
-                  .font(.subheadline.weight(.semibold))
-                  .tint(appearance.accentColor)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-              } else if accountBindings.isEmpty {
-                Text("暂无已启用的媒体服务器")
-                  .font(.subheadline)
-                  .foregroundStyle(.secondary)
-                  .frame(maxWidth: .infinity, alignment: .leading)
-                  .padding(16)
-              } else {
-                VStack(spacing: 0) {
-                  ForEach(Array(accountBindings.enumerated()), id: \.element.id) { index, item in
-                    if index > 0 {
-                      CinematicFormDivider()
-                    }
-                    bindingRow(item)
-                  }
-                }
-              }
-            }
-
-            Text("绑定 Emby、Jellyfin 或 Plex 个人账号后，播放进度将实时显示在媒体服务器「正在播放」仪表盘中；密码仅用于一次性换取令牌，绝不保存在本地。")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 8)
-          }
+          NativeMediaServerAccountBindingsSection(session: session, showSectionHeader: true)
         }
         .frame(maxWidth: 740, alignment: .leading)
         .padding(.horizontal, CinematicStyle.margin).padding(.vertical, 16)
@@ -3090,7 +3342,157 @@ struct NativePlaybackPreferencesPage: View {
     .navigationTitle("播放偏好")
     .navigationBarTitleDisplayMode(.inline)
     .nativeTopNavigationBar()
-    .task {
+  }
+}
+
+/// 独立的个人媒体服务器账号绑定页（面向所有已登录用户，包括非超级管理员与超级管理员）。
+@MainActor
+struct NativeMediaServerAccountBindingsPage: View {
+  let session: NativeSession
+
+  @State private var reloadTrigger = 0
+
+  var body: some View {
+    ZStack {
+      CinematicBackground()
+      ScrollView {
+        VStack(alignment: .leading, spacing: 16) {
+          NativeMediaServerAccountBindingsSection(
+            session: session,
+            showSectionHeader: false,
+            externalReloadToken: reloadTrigger
+          )
+        }
+        .frame(maxWidth: 740, alignment: .leading)
+        .padding(.horizontal, CinematicStyle.margin)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
+      }
+      .scrollIndicators(.hidden)
+      .refreshable {
+        reloadTrigger &+= 1
+      }
+      .modifier(NativeSoftTopScrollEdge())
+      .accessibilityIdentifier("native-mediaserver-bindings-scroll")
+    }
+    .navigationTitle("绑定媒体服务器账号")
+    .navigationBarTitleDisplayMode(.inline)
+    .nativeTopNavigationBar()
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) {
+        Button {
+          reloadTrigger &+= 1
+        } label: {
+          Image(systemName: "arrow.clockwise")
+        }
+        .tint(.primary)
+        .accessibilityLabel("刷新媒体服务器绑定状态")
+        .accessibilityIdentifier("native-mediaserver-bindings-refresh")
+      }
+    }
+  }
+}
+
+/// 个人媒体服务器账号绑定列表与绑定/解绑交互区块（供独立「绑定媒体服务器账号」页与「播放偏好」页共同复用）。
+@MainActor
+private struct NativeMediaServerAccountBindingsSection: View {
+  let session: NativeSession
+  let showSectionHeader: Bool
+  var externalReloadToken: Int = 0
+
+  @ObservedObject private var appearance = NativeAppearanceStore.shared
+  @State private var accountBindings: [MediaServerAccountBindingDTO] = []
+  @State private var isLoadingBindings = true
+  @State private var bindingsError: String?
+  @State private var feedbackText: String?
+  @State private var bindingSheetTarget: MediaServerAccountBindingDTO?
+  @State private var unbindConfirmTarget: MediaServerAccountBindingDTO?
+  @State private var isUnbinding = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      if showSectionHeader {
+        HStack {
+          Text("媒体服务器进度同步")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.secondary)
+          Spacer()
+          if !isLoadingBindings {
+            Button {
+              Task { await loadBindings() }
+            } label: {
+              Image(systemName: "arrow.clockwise")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("刷新媒体服务器绑定状态")
+          }
+        }
+        .padding(.horizontal, 8)
+      }
+
+      if let feedbackText, !feedbackText.isEmpty {
+        CinematicPanel(padding: 11) {
+          HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+              .foregroundStyle(NativeTheme.success)
+            Text(feedbackText)
+              .font(.caption.weight(.medium))
+            Spacer()
+          }
+        }
+        .accessibilityIdentifier("native-mediaserver-bindings-feedback")
+      }
+
+      CinematicPanel(padding: 0) {
+        if isLoadingBindings && accountBindings.isEmpty {
+          HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text("正在加载媒体服务器同步状态…")
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 16)
+          .padding(.vertical, 16)
+        } else if let bindingsError, accountBindings.isEmpty {
+          VStack(alignment: .leading, spacing: 10) {
+            Text(bindingsError)
+              .font(.subheadline)
+              .foregroundStyle(NativeTheme.danger)
+            Button("重试") {
+              Task { await loadBindings() }
+            }
+            .font(.subheadline.weight(.semibold))
+            .tint(appearance.accentColor)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(16)
+        } else if accountBindings.isEmpty {
+          Text("暂无已启用的媒体服务器")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+        } else {
+          VStack(spacing: 0) {
+            ForEach(Array(accountBindings.enumerated()), id: \.element.id) { index, item in
+              if index > 0 {
+                CinematicFormDivider()
+              }
+              bindingRow(item)
+            }
+          }
+        }
+      }
+
+      Text("绑定 Emby、Jellyfin 或 Plex 个人账号后，播放进度将实时显示在媒体服务器「正在播放」仪表盘中；密码仅用于一次性换取令牌，绝不保存在本地。")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+    }
+    .task(id: externalReloadToken) {
       await loadBindings()
     }
     .sheet(item: $bindingSheetTarget) { target in
@@ -3100,6 +3502,7 @@ struct NativePlaybackPreferencesPage: View {
         } else {
           Task { await loadBindings() }
         }
+        feedbackText = "已绑定 \(updated.server)，实时会话同步已启用。"
       }
     }
     .confirmationDialog(
@@ -3128,6 +3531,12 @@ struct NativePlaybackPreferencesPage: View {
   private func bindingRow(_ item: MediaServerAccountBindingDTO) -> some View {
     let badge = syncBadge(for: item)
     HStack(alignment: .center, spacing: 12) {
+      NativeBrandIcon(
+        kind: .mediaServer,
+        type: item.serverType.isEmpty ? item.server : item.serverType,
+        size: 38,
+        cornerRadius: 10
+      )
       VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 8) {
           Text(item.server)
@@ -3156,6 +3565,7 @@ struct NativePlaybackPreferencesPage: View {
             .foregroundStyle(NativeTheme.danger)
             .buttonStyle(.plain)
             .disabled(isUnbinding)
+            .accessibilityIdentifier("native-mediaserver-unbind-\(item.server)")
           }
           Button(item.bound || item.status == "invalid" ? "重绑" : "绑定") {
             bindingSheetTarget = item
@@ -3166,6 +3576,7 @@ struct NativePlaybackPreferencesPage: View {
           .padding(.vertical, 6)
           .background(appearance.accentColor.opacity(0.14), in: Capsule())
           .buttonStyle(.plain)
+          .accessibilityIdentifier("native-mediaserver-bind-\(item.server)")
         }
       }
     }
@@ -3224,6 +3635,7 @@ struct NativePlaybackPreferencesPage: View {
     defer { isUnbinding = false }
     do {
       try await MediaServerAccountBindingClient.unbind(session: session, server: target.server)
+      feedbackText = "已解除 \(target.server) 的个人账号绑定。"
       await loadBindings()
     } catch {
       bindingsError = error.localizedDescription
@@ -3268,7 +3680,8 @@ private struct NativeMediaServerAccountBindSheet: View {
     if isPlex && usePlexToken {
       return !plexToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    return !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+    let hasUsername = !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return isPlex ? (hasUsername && !password.isEmpty) : hasUsername
   }
 
   var body: some View {
@@ -3295,6 +3708,7 @@ private struct NativeMediaServerAccountBindSheet: View {
                       .multilineTextAlignment(.trailing)
                       .textInputAutocapitalization(.never)
                       .autocorrectionDisabled()
+                      .accessibilityIdentifier("native-mediaserver-bind-token")
                   }
                   .padding(.horizontal, 15).padding(.vertical, 12)
                 } else {
@@ -3305,6 +3719,7 @@ private struct NativeMediaServerAccountBindSheet: View {
                       .multilineTextAlignment(.trailing)
                       .textInputAutocapitalization(.never)
                       .autocorrectionDisabled()
+                      .accessibilityIdentifier("native-mediaserver-bind-username")
                   }
                   .padding(.horizontal, 15).padding(.vertical, 12)
                   CinematicFormDivider()
@@ -3313,6 +3728,7 @@ private struct NativeMediaServerAccountBindSheet: View {
                     SecureField("媒体服务器登录密码", text: $password)
                       .font(.subheadline)
                       .multilineTextAlignment(.trailing)
+                      .accessibilityIdentifier("native-mediaserver-bind-password")
                   }
                   .padding(.horizontal, 15).padding(.vertical, 12)
                 }
@@ -3360,6 +3776,7 @@ private struct NativeMediaServerAccountBindSheet: View {
           }
           .tint(appearance.accentColor)
           .disabled(!canSubmit)
+          .accessibilityIdentifier("native-mediaserver-bind-submit")
         }
       }
     }

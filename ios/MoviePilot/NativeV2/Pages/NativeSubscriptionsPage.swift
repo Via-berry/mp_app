@@ -4,7 +4,7 @@ import MoviePilotCore
 import MoviePilotSession
 import SwiftUI
 
-/// 原生「订阅」旗舰主页面：顶部呈现追剧全景英雄卡、分类与状态排序过滤、离散胶片刻度进度及三键快捷操控，左上角提供追剧日历与订阅广场入口，右上角提供订阅历史入口。
+/// 原生「订阅」旗舰主页面：顶部呈现追剧全景英雄卡、分类筛选胶囊、离散胶片刻度进度及上映/播出时间条（操作统一收纳于长按菜单），下拉展开搜索框及右侧筛选排序按钮，左上角提供追剧日历与订阅广场入口，右上角提供订阅历史入口。
 @MainActor
 struct NativeSubscriptionsPage: View {
   /// 订阅列表的分类筛选维度。
@@ -57,8 +57,10 @@ struct NativeSubscriptionsPage: View {
   let onOpenGlobalSearch: (() -> Void)?
 
   @ObservedObject private var appearance = NativeAppearanceStore.shared
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   @State private var containerWidth: CGFloat = 0
   @State private var items: [NativeSubscribeItem] = []
@@ -66,14 +68,23 @@ struct NativeSubscriptionsPage: View {
   @State private var stateFilter: StateFilter = .all
   @State private var sortMode: SortMode = .defaultOrder
   @State private var searchText = ""
+  @State private var pullSearchState = SubscribePullSearchState()
+  @State private var isScrollIdle = true
+  @FocusState private var isSearchFocused: Bool
   @State private var isLoading = true
   @State private var loadFailed = false
   @State private var attempt = 0
   @State private var mutatingID: Int?
   @State private var activeSheet: ActiveSheet?
+  /// 文件详情弹窗内点击摘要卡后待跳转的订阅，等弹窗收起后再推入影片详情页。
+  @State private var pendingFilesDetailItem: NativeSubscribeItem?
   @State private var detailDestination: NativeMediaIdentity?
+  @State private var detailZoomSourceID: String?
   @State private var pendingDelete: NativeSubscribeItem?
   @State private var feedback: NativeSubscribeFeedback?
+  /// 下拉刷新时递增，驱动卡片上映/播出时间条丢弃缓存重新拉取。
+  @State private var airRefreshToken = 0
+  @Namespace private var detailZoomNamespace
 
   /// 初始化订阅主页面，支持作为主标签挂载或按指定初始分类推入，并响应外部深链切换请求。
   init(
@@ -159,30 +170,53 @@ struct NativeSubscriptionsPage: View {
     .onChange(of: requestedFilter) { _ in
       consumeExternalRequestsIfNeeded()
     }
+    .onChange(of: items.isEmpty) { _ in
+      syncPullSearchAvailability()
+    }
+    .onChange(of: isSearchFocused) { _ in
+      syncPullSearchAvailability()
+    }
+    .onChange(of: searchText) { _ in
+      syncPullSearchAvailability()
+    }
     .task(id: attempt) {
       await load(forceRefresh: attempt > 0)
     }
     .navigationDestination(
       isPresented: Binding(
         get: { detailDestination != nil },
-        set: { if !$0 { detailDestination = nil } }
+        set: {
+          if !$0 {
+            detailDestination = nil
+            detailZoomSourceID = nil
+          }
+        }
       )
     ) {
       if let identity = detailDestination {
         NativeMediaDetailPage(session: session, identity: identity)
+          .nativeMediaZoomDestination(sourceID: detailZoomSourceID, in: detailZoomNamespace)
       }
     }
-    .sheet(item: $activeSheet) { sheet in
+    .sheet(item: $activeSheet, onDismiss: openPendingFilesDetail) { sheet in
       switch sheet {
       case .files(let item):
         NativeSubscribeFilesSheet(
-          session: session, subscribeID: item.id, fallbackTitle: item.displayTitle
+          session: session,
+          subscribeID: item.id,
+          fallbackTitle: item.displayTitle,
+          seedPoster: item.poster,
+          seedMediaSource: item.mediaSource,
+          onOpenMediaDetail: item.detailIdentity == nil
+            ? nil
+            : {
+              pendingFilesDetailItem = item
+              activeSheet = nil
+            }
         )
         .nativeAdaptiveSheetSizing()
       case .editor(let item):
-        NativeSubscribeEditorSheet(
-          session: session, subscribeID: item.id, title: item.displayTitle
-        ) {
+        NativeSubscribeEditorSheet(session: session, subscribeID: item.id, title: item.displayTitle) {
           feedback = NativeSubscribeFeedback(isError: false, message: "订阅规则已更新。")
           NativePageDataCache.shared.remove("subscriptions|list", session: session)
           attempt += 1
@@ -207,6 +241,15 @@ struct NativeSubscriptionsPage: View {
     }
   }
 
+  /// 文件详情弹窗收起后，推入其摘要卡请求的影片详情页（与卡片菜单「媒体详情」同一路径）。
+  private func openPendingFilesDetail() {
+    guard let item = pendingFilesDetailItem else { return }
+    pendingFilesDetailItem = nil
+    guard let identity = item.detailIdentity else { return }
+    detailZoomSourceID = "sub-card|\(item.id)"
+    detailDestination = identity
+  }
+
   /// 消费来自深链或小组件的分类筛选请求。
   private func consumeExternalRequestsIfNeeded() {
     if let targetFilter = requestedFilter {
@@ -226,11 +269,30 @@ struct NativeSubscriptionsPage: View {
 
   // MARK: - 「我的订阅」主视图与全景总览卡
 
+  /// 是否有可筛选的订阅条目。
+  private var canRevealPullSearch: Bool { !items.isEmpty }
+
+  /// 搜索框处于输入焦点或存在非空筛选关键词时始终保持展开。
+  private var isSearchActive: Bool {
+    isSearchFocused || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  /// 当前是否展示顶部下拉搜索框及右侧筛选按钮。
+  private var showsPullSearchBar: Bool {
+    canRevealPullSearch && (pullSearchState.isRevealed || isSearchActive)
+  }
+
+  /// 展示自适应订阅网格，并在手动下拉时同步重载订阅数据和卡片排期。
   private func mineSubscriptionsScroll(resolvedWidth: CGFloat, margin: CGFloat) -> some View {
     let columnCount = NativeDeviceLayout.cardGridCount(
       for: resolvedWidth, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
+    let contentMaxWidth: CGFloat = resolvedWidth >= 740 ? 1180 : 860
     return ScrollView {
       VStack(alignment: .leading, spacing: 15) {
+        if showsPullSearchBar {
+          searchAndSortRow
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
         if let feedback {
           feedbackBanner(feedback)
         }
@@ -243,7 +305,7 @@ struct NativeSubscriptionsPage: View {
           welcomingEmptyCard
         } else {
           subscriptionHeroCard
-          filterAndSearchControls(resolvedWidth: resolvedWidth)
+          filterBar
           if filteredItems.isEmpty {
             filteredEmptyCard
           } else {
@@ -257,16 +319,80 @@ struct NativeSubscriptionsPage: View {
           }
         }
       }
-      .frame(maxWidth: resolvedWidth >= 740 ? 1180 : 860, alignment: .leading)
+      .frame(maxWidth: contentMaxWidth, alignment: .leading)
       .padding(.horizontal, margin)
       .padding(.top, 8)
       .padding(.bottom, 34)
       .frame(maxWidth: .infinity)
+      .modifier(NativeSubscriptionsLegacyScrollProbe())
     }
+    .coordinateSpace(name: "native-subscriptions-scroll-space")
     .scrollIndicators(.hidden)
-    .refreshable { await load(forceRefresh: true) }
+    .scrollDismissesKeyboard(.interactively)
+    .modifier(NativeSubscriptionsVerticalBounce())
+    .refreshable {
+      NativeSubscribeAirScheduleLoader.shared.invalidateAll()
+      airRefreshToken += 1
+      await load(forceRefresh: true)
+    }
+    .modifier(
+      NativeSubscriptionsScrollObservation(
+        onPullOffsetChanged: handlePullOffsetChanged,
+        onScrollPhaseIdleChanged: handleScrollPhaseIdleChanged
+      )
+    )
     .modifier(NativeSoftTopScrollEdge())
     .accessibilityIdentifier("native-subscriptions-scroll")
+  }
+
+  /// 响应主列表滚动偏移，在顶部向下拉时展开搜索框与筛选按钮，浏览上滑时顺滑收起。
+  private func handlePullOffsetChanged(_ pullOffset: CGFloat) {
+    let isIdleParam: Bool?
+    if #available(iOS 18, *) {
+      isIdleParam = isScrollIdle
+    } else {
+      isIdleParam = nil
+    }
+    var next = pullSearchState
+    let changed = next.update(
+      pullOffset: Double(pullOffset),
+      isIdle: isIdleParam,
+      canReveal: canRevealPullSearch,
+      isSearchActive: isSearchActive
+    )
+    guard next != pullSearchState else { return }
+    if changed {
+      withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        pullSearchState = next
+      }
+    } else {
+      pullSearchState = next
+    }
+  }
+
+  /// 响应系统滚动阶段变化，静止后解除刚展开时的回弹保护期。
+  private func handleScrollPhaseIdleChanged(_ idle: Bool) {
+    isScrollIdle = idle
+    if idle {
+      pullSearchState.markScrollIdle()
+    }
+  }
+
+  /// 在列表变空或输入焦点变化时同步下拉搜索栏显隐状态。
+  private func syncPullSearchAvailability() {
+    var next = pullSearchState
+    let changed = next.syncAvailability(
+      canReveal: canRevealPullSearch,
+      isSearchActive: isSearchActive
+    )
+    guard next != pullSearchState else { return }
+    if changed {
+      withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        pullSearchState = next
+      }
+    } else {
+      pullSearchState = next
+    }
   }
 
   /// 真实订阅统计指标汇总。
@@ -328,9 +454,12 @@ struct NativeSubscriptionsPage: View {
               .font(.caption.monospacedDigit().weight(.medium))
               .foregroundStyle(.secondary)
             } else {
-              Text("自动追踪站点更新并匹配最佳资源")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+              Text(
+                policyStore.isResourceSearchEnabled
+                  ? "自动追踪站点更新并匹配最佳资源" : "自动追踪追剧与媒体订阅状态"
+              )
+              .font(.caption)
+              .foregroundStyle(.secondary)
             }
           }
 
@@ -381,25 +510,7 @@ struct NativeSubscriptionsPage: View {
     .accessibilityIdentifier("native-subscriptions-overview")
   }
 
-  /// 分类筛选胶囊栏 + 紧凑片名快速过滤框与状态排序菜单（宽屏单行并排，窄屏上下排布防挤压）。
-  @ViewBuilder
-  private func filterAndSearchControls(resolvedWidth: CGFloat) -> some View {
-    if resolvedWidth >= 640 && !dynamicTypeSize.isAccessibilitySize {
-      HStack(spacing: 10) {
-        filterBar
-        Spacer(minLength: 4)
-        searchAndSortRow
-          .frame(width: 284)
-      }
-    } else {
-      VStack(alignment: .leading, spacing: 10) {
-        filterBar
-        searchAndSortRow
-      }
-    }
-  }
-
-  /// 内联搜索框 + 右侧状态与排序下拉胶囊按钮。
+  /// 下拉后显示的顶部搜索框 + 右侧状态与排序下拉圆形按钮（对齐插件页默认隐藏、下拉呼出交互）。
   private var searchAndSortRow: some View {
     HStack(spacing: 8) {
       inlineSearchField
@@ -432,41 +543,69 @@ struct NativeSubscriptionsPage: View {
         }
       } label: {
         let hasActiveSortOrState = stateFilter != .all || sortMode != .defaultOrder
-        Image(systemName: "line.3.horizontal.decrease")
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(hasActiveSortOrState ? appearance.accentColor : .primary.opacity(0.82))
-          .frame(width: 36, height: 36)
-          .background {
-            Circle()
-              .fill(
-                hasActiveSortOrState
-                  ? appearance.accentColor.opacity(colorScheme == .light ? 0.14 : 0.20)
-                  : NativeTheme.fieldFill
-              )
-              .overlay {
-                Circle()
-                  .strokeBorder(
-                    hasActiveSortOrState
-                      ? appearance.accentColor.opacity(0.36)
-                      : NativeTheme.fieldBorder,
-                    lineWidth: 0.7
-                  )
-              }
-          }
+        filterMenuButtonFace(hasActiveSortOrState: hasActiveSortOrState)
       }
       .accessibilityLabel("筛选与排序")
       .accessibilityIdentifier("native-subscriptions-filter-menu")
     }
   }
 
-  /// 紧凑内联片名筛选框（替代系统 UISearchController，避免推挤顶部分区栏）。
+  /// 右侧筛选按钮表面：iOS 26 使用液态玻璃圆形交互材质，旧系统回退高透毛玻璃描边圆。
+  @ViewBuilder
+  private func filterMenuButtonFace(hasActiveSortOrState: Bool) -> some View {
+    let icon = Image(systemName: "line.3.horizontal.decrease")
+      .font(.subheadline.weight(.semibold))
+      .foregroundStyle(hasActiveSortOrState ? appearance.accentColor : .primary.opacity(0.86))
+      .frame(width: 38, height: 38)
+    if #available(iOS 26, *), !reduceTransparency {
+      icon
+        .background {
+          if hasActiveSortOrState {
+            Circle()
+              .fill(appearance.accentColor.opacity(colorScheme == .light ? 0.14 : 0.22))
+          }
+        }
+        .glassEffect(.regular.interactive(), in: .circle)
+        .overlay {
+          if hasActiveSortOrState {
+            Circle().strokeBorder(appearance.accentColor.opacity(0.40), lineWidth: 0.8)
+          }
+        }
+    } else {
+      icon
+        .background {
+          Circle()
+            .fill(.ultraThinMaterial)
+            .overlay {
+              Circle()
+                .fill(
+                  hasActiveSortOrState
+                    ? appearance.accentColor.opacity(colorScheme == .light ? 0.14 : 0.20)
+                    : NativeTheme.fieldFill
+                )
+            }
+            .overlay {
+              Circle()
+                .strokeBorder(
+                  hasActiveSortOrState
+                    ? appearance.accentColor.opacity(0.36)
+                    : NativeTheme.fieldBorder,
+                  lineWidth: 0.7
+                )
+            }
+        }
+    }
+  }
+
+  /// 下拉展开的紧凑片名搜索胶囊（支持实时过滤、焦点保持与一键清空）。
   private var inlineSearchField: some View {
-    HStack(spacing: 8) {
+    let fieldContent = HStack(spacing: 8) {
       Image(systemName: "magnifyingglass")
         .font(.caption.weight(.semibold))
         .foregroundStyle(.secondary)
       TextField("筛选已订阅片名…", text: $searchText)
         .font(.subheadline)
+        .focused($isSearchFocused)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .submitLabel(.search)
@@ -486,13 +625,25 @@ struct NativeSubscriptionsPage: View {
       }
     }
     .padding(.horizontal, 12)
-    .frame(height: 36)
-    .background {
-      Capsule()
-        .fill(NativeTheme.fieldFill)
-        .overlay {
-          Capsule().strokeBorder(NativeTheme.fieldBorder, lineWidth: 0.7)
-        }
+    .frame(height: 38)
+
+    return Group {
+      if #available(iOS 26, *), !reduceTransparency {
+        fieldContent
+          .glassEffect(.regular.interactive(), in: .capsule)
+      } else {
+        fieldContent
+          .background {
+            Capsule()
+              .fill(.ultraThinMaterial)
+              .overlay {
+                Capsule().fill(NativeTheme.fieldFill)
+              }
+              .overlay {
+                Capsule().strokeBorder(NativeTheme.fieldBorder, lineWidth: 0.7)
+              }
+          }
+      }
     }
   }
 
@@ -587,21 +738,17 @@ struct NativeSubscriptionsPage: View {
 
   // MARK: - 单条订阅卡片
 
-  /// 单条订阅高质感透色玻璃卡片：`76×114pt` 2:3 海报（含角标评分）、季号胶囊、语义状态角标、离散胶片刻度与三键内联动作栏。
+  /// 单条订阅高质感轻量玻璃卡片：`76×114pt` 2:3 海报（含角标评分）、季号胶囊、语义状态角标、离散胶片刻度与上映/播出时间条；全部操作通过长按菜单进入。
   private func subscribeCard(_ item: NativeSubscribeItem) -> some View {
     let poster = NativeMediaDetailPage.resolveArtwork(
       item.poster, source: item.mediaSource ?? "themoviedb")
     let isMutating = mutatingID == item.id
-    return CinematicPanel(padding: 13) {
+    return CinematicPanel(padding: 13, cornerRadius: 20, style: .subtle) {
       HStack(alignment: .top, spacing: 13) {
-        Button {
-          activeSheet = .files(item)
-        } label: {
-          posterView(poster, vote: item.vote)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("查看 \(item.displayTitle) 文件详情")
-        .accessibilityIdentifier("native-subscribe-poster-\(item.id)")
+        posterView(poster, vote: item.vote)
+          .nativeMediaZoomSource(
+            id: item.detailIdentity != nil ? "sub-card|\(item.id)" : nil,
+            in: detailZoomNamespace, cornerRadius: 12)
 
         VStack(alignment: .leading, spacing: 7) {
           HStack(alignment: .top, spacing: 8) {
@@ -618,6 +765,11 @@ struct NativeSubscriptionsPage: View {
             }
 
             Spacer(minLength: 4)
+            if isMutating {
+              // 长按菜单触发的暂停/恢复/搜索仍在进行时，在状态角标旁给出轻量进度反馈。
+              ProgressView()
+                .controlSize(.mini)
+            }
             stateBadge(item)
           }
 
@@ -643,119 +795,81 @@ struct NativeSubscriptionsPage: View {
           if let projection = item.progressProjection {
             subscribeTickStrip(projection, item: item)
               .padding(.top, 1)
+          } else if item.airScheduleRequest != nil {
+            // 电影或无刻度条卡片将时间条轻锚定在海报底部，避免右侧下半区留白偏空。
+            Spacer(minLength: 4)
           }
 
-          HStack(spacing: 8) {
-            cardActionButton(
-              title: item.isPaused ? "恢复" : "暂停",
-              symbol: item.isPaused ? "play.fill" : "pause.fill",
-              isLoading: isMutating,
-              disabled: mutatingID != nil,
-              accessibilityLabel: item.isPaused ? "恢复订阅" : "暂停订阅",
-              accessibilityID: "native-subscribe-toggle-\(item.id)"
-            ) {
-              Task { await toggleStatus(item) }
-            }
-
-            cardActionButton(
-              title: "规则",
-              symbol: "slider.horizontal.3",
-              accessibilityLabel: "编辑订阅规则",
-              accessibilityID: "native-subscribe-edit-\(item.id)"
-            ) {
-              activeSheet = .editor(item)
-            }
-
-            cardActionButton(
-              title: "文件",
-              symbol: "doc.text.magnifyingglass",
-              accessibilityLabel: "查看订阅文件详情",
-              accessibilityID: "native-subscribe-files-\(item.id)"
-            ) {
-              activeSheet = .files(item)
-            }
-
-            Spacer(minLength: 0)
+          if let request = item.airScheduleRequest {
+            NativeSubscribeAirTimeLine(
+              session: session,
+              request: request,
+              refreshToken: airRefreshToken,
+              tint: item.isPaused ? NativeTheme.badgeMutedText : appearance.accentColor
+            )
+            .padding(.top, 2)
+            .accessibilityIdentifier("native-subscribe-airtime-\(item.id)")
           }
-          .padding(.top, 2)
         }
+        .frame(minHeight: 114, alignment: .top)
       }
     }
     .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    .onTapGesture {
+      activeSheet = .files(item)
+    }
     .contextMenu {
-      Button {
-        activeSheet = .files(item)
-      } label: {
-        Label("文件详情", systemImage: "doc.text.magnifyingglass")
-      }
-      if let identity = item.detailIdentity {
-        Button {
-          detailDestination = identity
-        } label: {
-          Label("媒体详情", systemImage: "film")
-        }
-      }
-      Button {
-        activeSheet = .editor(item)
-      } label: {
-        Label("编辑订阅规则", systemImage: "slider.horizontal.3")
-      }
-      Button {
-        Task { await toggleStatus(item) }
-      } label: {
-        Label(
-          item.isPaused ? "恢复订阅" : "暂停订阅",
-          systemImage: item.isPaused ? "play.fill" : "pause.fill"
-        )
-      }
-      Button(role: .destructive) {
-        pendingDelete = item
-      } label: {
-        Label("取消订阅", systemImage: "trash")
-      }
+      cardMenuActions(for: item)
     }
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("native-subscribe-card-\(item.id)")
   }
 
-  /// 订阅卡片底部统一 34pt 胶囊操作按钮。
-  private func cardActionButton(
-    title: String,
-    symbol: String,
-    isLoading: Bool = false,
-    disabled: Bool = false,
-    accessibilityLabel: String,
-    accessibilityID: String,
-    action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      HStack(spacing: 4) {
-        if isLoading {
-          ProgressView().controlSize(.mini).tint(.primary)
-        } else {
-          Image(systemName: symbol)
-            .font(.caption2.weight(.semibold))
-        }
-        Text(title)
-          .font(.caption.weight(.semibold))
-          .lineLimit(1)
+  /// 订阅卡片长按菜单操作项（对齐 Web `SubscribeCard.vue`）。
+  @ViewBuilder
+  private func cardMenuActions(for item: NativeSubscribeItem) -> some View {
+    if policyStore.isResourceSearchEnabled {
+      Button {
+        Task { await searchSubscribe(item) }
+      } label: {
+        Label("立即搜索", systemImage: "magnifyingglass")
       }
-      .foregroundStyle(.primary.opacity(0.92))
-      .padding(.horizontal, 10)
-      .frame(minHeight: 34)
-      .background {
-        Capsule()
-          .fill(NativeTheme.chipFill)
-          .overlay {
-            Capsule().strokeBorder(NativeTheme.chipBorder, lineWidth: 0.65)
-          }
-      }
-      .contentShape(Capsule())
+      .disabled(mutatingID != nil)
     }
-    .buttonStyle(.plain)
-    .disabled(disabled)
-    .accessibilityLabel(accessibilityLabel)
-    .accessibilityIdentifier(accessibilityID)
+
+    Button {
+      activeSheet = .files(item)
+    } label: {
+      Label("文件详情", systemImage: "doc.text.magnifyingglass")
+    }
+    if let identity = item.detailIdentity {
+      Button {
+        detailZoomSourceID = "sub-card|\(item.id)"
+        detailDestination = identity
+      } label: {
+        Label("媒体详情", systemImage: "film")
+      }
+    }
+    Button {
+      activeSheet = .editor(item)
+    } label: {
+      Label("编辑订阅规则", systemImage: "slider.horizontal.3")
+    }
+    Button {
+      Task { await toggleStatus(item) }
+    } label: {
+      Label(
+        item.isPaused ? "恢复订阅" : "暂停订阅",
+        systemImage: item.isPaused ? "play.fill" : "pause.fill"
+      )
+    }
+    .disabled(mutatingID != nil)
+
+    Button(role: .destructive) {
+      pendingDelete = item
+    } label: {
+      Label("取消订阅", systemImage: "trash")
+    }
   }
 
   /// 离散剧集/曲目胶片刻度格：以独立分格替代下载式连续进度条，支持逐集缺口与洗版三态呈现。
@@ -1081,6 +1195,46 @@ struct NativeSubscriptionsPage: View {
     }
   }
 
+  /// 触发单条订阅立即搜索（对齐 Web `POST /api/v1/subscribe/search/{id}`），防连点并按排队/进行中状态提示。
+  private func searchSubscribe(_ item: NativeSubscribeItem) async {
+    guard mutatingID == nil else { return }
+    mutatingID = item.id
+    defer { mutatingID = nil }
+    do {
+      let endpoint = try APIEndpoint(
+        path: ["subscribe", "search", String(item.id)],
+        method: .post,
+        responseContract: .payload
+      )
+      let raw = try await session.requestPayload(
+        endpoint, requiring: .init(category: .subscribe)
+      ).value
+      try Task.checkCancellation()
+      let envelope = try? JSONDecoder().decode(NativeSubscribeSearchEnvelope.self, from: raw)
+      if envelope?.success == false {
+        let errMsg = envelope?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        feedback = NativeSubscribeFeedback(
+          isError: true,
+          message: (errMsg?.isEmpty == false ? errMsg! : "触发订阅搜索失败，请稍后重试。")
+        )
+        return
+      }
+      let alreadyRunning =
+        envelope?.data?.queuedCount == 0 && (envelope?.data?.ongoingCount ?? 0) > 0
+      feedback = NativeSubscribeFeedback(
+        isError: false,
+        message: alreadyRunning
+          ? "\(item.name) 已经在搜索中，请稍候"
+          : "\(item.name) 已安排搜索，很快开始"
+      )
+      await load(forceRefresh: true)
+    } catch is CancellationError {
+      return
+    } catch {
+      feedback = NativeSubscribeFeedback(isError: true, message: "触发订阅搜索失败，请稍后重试。")
+    }
+  }
+
   /// 单次切换订阅暂停/恢复状态（`PUT /api/v1/subscribe/status/{id}?state=S|R`）。
   private func toggleStatus(_ item: NativeSubscribeItem) async {
     mutatingID = item.id
@@ -1132,6 +1286,24 @@ private struct NativeSubscribeFeedback {
   let message: String
 }
 
+/// 单条订阅搜索接口 `POST /api/v1/subscribe/search/{id}` 响应包装。
+private struct NativeSubscribeSearchEnvelope: Decodable, Sendable {
+  let success: Bool?
+  let message: String?
+  let data: NativeSubscribeSearchSubmission?
+}
+
+/// 用户主动发起单订阅搜索后的安排结果（对齐 Web `SubscriptionSearchSubmission`）。
+private struct NativeSubscribeSearchSubmission: Decodable, Sendable {
+  let queuedCount: Int?
+  let ongoingCount: Int?
+
+  enum CodingKeys: String, CodingKey {
+    case queuedCount = "queued_count"
+    case ongoingCount = "ongoing_count"
+  }
+}
+
 /// `GET /api/v1/subscribe/` 单条订阅投影。
 private struct NativeSubscribeItem: Decodable, Sendable, Identifiable {
   let id: Int
@@ -1156,6 +1328,7 @@ private struct NativeSubscribeItem: Decodable, Sendable, Identifiable {
   let episodePriority: [String: Int]?
   let totalTracks: Int?
   let completedTracks: Int?
+  let episodeGroup: String?
 
   /// 标题附带季号（供搜索过滤与编辑弹窗标题使用）。
   var displayTitle: String {
@@ -1208,6 +1381,37 @@ private struct NativeSubscribeItem: Decodable, Sendable, Identifiable {
     )
   }
 
+  /// 卡片「上线时间条」请求：电影取上映日期，电视剧取第一集缺集的播出日期；
+  /// 音乐、缺少媒体身份或剧集已无缺集时返回 `nil`（不显示该行）。
+  var airScheduleRequest: NativeSubscribeAirScheduleRequest? {
+    guard let type, ["电影", "电视剧"].contains(type),
+      let source = mediaSource, !source.isEmpty,
+      let mediaID, !mediaID.isEmpty
+    else { return nil }
+    if type == "电影" {
+      return NativeSubscribeAirScheduleRequest(
+        source: source, mediaID: mediaID, type: type, season: nil, episodeGroup: nil,
+        targetEpisode: nil)
+    }
+    guard let season,
+      let episode = SubscribeAirSchedule.targetEpisode(
+        totalEpisode: totalEpisode,
+        startEpisode: startEpisode,
+        lackEpisode: lackEpisode,
+        completedEpisode: completedEpisode,
+        note: note,
+        bestVersion: bestVersion,
+        bestVersionFull: bestVersionFull,
+        currentPriority: currentPriority,
+        episodePriority: episodePriority
+      )
+    else { return nil }
+    return NativeSubscribeAirScheduleRequest(
+      source: source, mediaID: mediaID, type: type, season: season,
+      episodeGroup: episodeGroup?.isEmpty == false ? episodeGroup : nil,
+      targetEpisode: episode)
+  }
+
   /// 容错解码后端扩展字段（如历史字符串型 `note` 或不同版本缺失字段）。
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -1226,13 +1430,22 @@ private struct NativeSubscribeItem: Decodable, Sendable, Identifiable {
     startEpisode = try? container.decodeIfPresent(Int.self, forKey: .startEpisode)
     lackEpisode = try? container.decodeIfPresent(Int.self, forKey: .lackEpisode)
     completedEpisode = try? container.decodeIfPresent(Int.self, forKey: .completedEpisode)
-    note = try? container.decodeIfPresent([Int].self, forKey: .note)
+    if let values = try? container.decodeIfPresent([Int].self, forKey: .note) {
+      note = values
+    } else if let raw = try? container.decodeIfPresent(String.self, forKey: .note),
+      let data = raw.data(using: .utf8)
+    {
+      note = try? JSONDecoder().decode([Int].self, from: data)
+    } else {
+      note = nil
+    }
     bestVersion = try? container.decodeIfPresent(Int.self, forKey: .bestVersion)
     bestVersionFull = try? container.decodeIfPresent(Int.self, forKey: .bestVersionFull)
     currentPriority = try? container.decodeIfPresent(Int.self, forKey: .currentPriority)
     episodePriority = try? container.decodeIfPresent([String: Int].self, forKey: .episodePriority)
     totalTracks = try? container.decodeIfPresent(Int.self, forKey: .totalTracks)
     completedTracks = try? container.decodeIfPresent(Int.self, forKey: .completedTracks)
+    episodeGroup = try? container.decodeIfPresent(String.self, forKey: .episodeGroup)
   }
 
   /// 对应 `_SchemaSubscribe` 字段。
@@ -1259,6 +1472,346 @@ private struct NativeSubscribeItem: Decodable, Sendable, Identifiable {
     case episodePriority = "episode_priority"
     case totalTracks = "total_tracks"
     case completedTracks = "completed_tracks"
+    case episodeGroup = "episode_group"
+  }
+}
+
+// MARK: - 订阅卡片「上线时间条」
+
+/// 卡片上线时间查询参数：同一媒体身份（来源/ID/类型/季/剧集组）共享一份排期缓存。
+struct NativeSubscribeAirScheduleRequest: Hashable, Sendable {
+  let source: String
+  let mediaID: String
+  let type: String
+  let season: Int?
+  let episodeGroup: String?
+  /// 剧集目标集号；电影为 `nil`。
+  let targetEpisode: Int?
+
+  /// 排期缓存键（不含目标集号，目标集变化时直接复用已拉取的整季排期）。
+  var scheduleKey: String {
+    "\(source)|\(mediaID)|\(type)|\(season.map(String.init) ?? "-")|\(episodeGroup ?? "-")"
+  }
+
+  /// 电影查询上映日期，电视剧查询整季分集日期。
+  var isMovie: Bool { type == "电影" }
+}
+
+/// 单个媒体身份的上线排期：电影只有上映日期，电视剧为整季「集号 → 播出日期」。
+struct NativeSubscribeAirScheduleSnapshot: Sendable {
+  let releaseDate: String?
+  let episodeAirDates: [Int: String]
+}
+
+/// 订阅卡片上线排期加载器：会话作用域内存缓存、同键请求合并、最多 3 路并发，
+/// 避免长列表首屏同时触发大量媒体详情查询。
+@MainActor
+final class NativeSubscribeAirScheduleLoader {
+  static let shared = NativeSubscribeAirScheduleLoader()
+
+  private let store = SubscribeAirScheduleCache<NativeSubscribeAirScheduleSnapshot>()
+  private var owner: String?
+
+  /// 所有订阅卡片复用同一实例，避免每张卡独立创建并发闸门。
+  private init() {}
+
+  /// 下拉刷新时清空排期缓存，下次出现的卡片重新拉取。
+  func invalidateAll() {
+    store.invalidate()
+  }
+
+  /// 读取已缓存的排期（不发起请求），用于卡片首帧直出。
+  func cached(_ request: NativeSubscribeAirScheduleRequest, session: NativeSession)
+    -> NativeSubscribeAirScheduleSnapshot?
+  {
+    ensureOwner(session)
+    return store.cached(request.scheduleKey)
+  }
+
+  /// 读取或拉取排期；失败返回 `nil`，由界面静默隐藏该行。
+  func load(_ request: NativeSubscribeAirScheduleRequest, session: NativeSession) async
+    -> NativeSubscribeAirScheduleSnapshot?
+  {
+    ensureOwner(session)
+    return await store.load(request.scheduleKey) {
+      await Self.fetch(request, session: session)
+    }
+  }
+
+  /// 切换实例或账号时丢弃旧会话的排期缓存。
+  private func ensureOwner(_ session: NativeSession) {
+    let current =
+      "\(session.scope.instanceID.uuidString)|\(session.scope.userID)|\(session.scope.generation)"
+    if owner != current {
+      invalidateAll()
+      owner = current
+    }
+  }
+
+  /// 电影：`GET media/{id}` 取 `release_date`；
+  /// 电视剧：TMDB 来源直接 `GET tmdb/{id}/{season}`，其它来源先经媒体详情换取 `tmdb_id`。
+  private static func fetch(
+    _ request: NativeSubscribeAirScheduleRequest, session: NativeSession
+  ) async -> NativeSubscribeAirScheduleSnapshot? {
+    if request.isMovie {
+      guard let media = await fetchMedia(request, session: session) else { return nil }
+      return NativeSubscribeAirScheduleSnapshot(
+        releaseDate: media.releaseDate, episodeAirDates: [:])
+    }
+    guard let season = request.season else { return nil }
+    let tmdbID: String
+    let normalizedSource = request.source
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    if normalizedSource == "themoviedb" || normalizedSource == "tmdb" {
+      tmdbID = request.mediaID.split(separator: ":").last.map(String.init) ?? request.mediaID
+    } else {
+      guard let media = await fetchMedia(request, session: session), let id = media.tmdbID
+      else { return nil }
+      tmdbID = String(id)
+    }
+    var query: [URLQueryItem] = []
+    if let group = request.episodeGroup {
+      query.append(URLQueryItem(name: "episode_group", value: group))
+    }
+    guard
+      let endpoint = try? APIEndpoint(
+        path: ["tmdb", tmdbID, String(season)], query: query, timeout: 20),
+      let episodes = try? await session.request(
+        endpoint, as: [NativeSubscribeAirEpisodeDTO].self,
+        requiring: .init(category: .subscribe)
+      ).value
+    else { return nil }
+    var dates: [Int: String] = [:]
+    for episode in episodes {
+      guard let number = episode.episodeNumber else { continue }
+      if let air = episode.airDate, !air.isEmpty { dates[number] = air }
+    }
+    return NativeSubscribeAirScheduleSnapshot(
+      releaseDate: nil, episodeAirDates: dates)
+  }
+
+  /// 通过当前会话的原生鉴权请求读取媒体详情，不另建网络或权限通道。
+  private static func fetchMedia(
+    _ request: NativeSubscribeAirScheduleRequest, session: NativeSession
+  ) async -> NativeSubscribeAirMediaDTO? {
+    guard
+      let endpoint = try? APIEndpoint(
+        path: ["media", request.mediaID],
+        query: [
+          URLQueryItem(name: "media_source", value: request.source),
+          URLQueryItem(name: "type_name", value: request.type),
+        ],
+        timeout: 20)
+    else { return nil }
+    return try? await session.request(
+      endpoint, as: NativeSubscribeAirMediaDTO.self, requiring: .init(category: .subscribe)
+    ).value
+  }
+}
+
+/// 媒体详情中上线时间相关字段。
+private struct NativeSubscribeAirMediaDTO: Decodable, Sendable {
+  let releaseDate: String?
+  let tmdbID: Int?
+
+  /// 上映日期与来源转换使用后端媒体字段名。
+  private enum CodingKeys: String, CodingKey {
+    case releaseDate = "release_date"
+    case tmdbID = "tmdb_id"
+  }
+
+  /// 兼容元数据提供方返回字符串或数字型 TMDB 身份。
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    releaseDate = try? c.decodeIfPresent(String.self, forKey: .releaseDate)
+    if let number = try? c.decodeIfPresent(Int.self, forKey: .tmdbID) {
+      tmdbID = number
+    } else {
+      tmdbID = (try? c.decodeIfPresent(String.self, forKey: .tmdbID)).flatMap(Int.init)
+    }
+  }
+}
+
+/// TMDB 季分集中上线时间相关字段。
+private struct NativeSubscribeAirEpisodeDTO: Decodable, Sendable {
+  let episodeNumber: Int?
+  let airDate: String?
+
+  /// 后端单集字段映射。
+  private enum CodingKeys: String, CodingKey {
+    case episodeNumber = "episode_number"
+    case airDate = "air_date"
+  }
+
+  /// 日期可为空，保留目标集以展示待定状态。
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    episodeNumber = try? c.decodeIfPresent(Int.self, forKey: .episodeNumber)
+    airDate = try? c.decodeIfPresent(String.self, forKey: .airDate)
+  }
+}
+
+/// 订阅卡片「上线时间条」：即将上线为强调色胶囊 + 内嵌倒计时标签，今天上线更醒目，
+/// 已过弱化为极淡无边框中性标签，无日期时为虚线待定胶囊；加载中显示小骨架，失败静默隐藏。
+struct NativeSubscribeAirTimeLine: View {
+  let session: NativeSession
+  let request: NativeSubscribeAirScheduleRequest
+  let refreshToken: Int
+  /// 强调色；暂停订阅时由调用方传入中性弱化色。
+  let tint: Color
+
+  @Environment(\.colorScheme) private var colorScheme
+  @State private var snapshot: NativeSubscribeAirScheduleSnapshot?
+  @State private var failed = false
+  @State private var loadedKey: String?
+
+  var body: some View {
+    Group {
+      if let snapshot, loadedKey == request.scheduleKey {
+        content(projection(from: snapshot))
+      } else if !failed {
+        Capsule()
+          .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+          .frame(width: 128, height: 24)
+          .accessibilityHidden(true)
+      }
+    }
+    .task(id: "\(request.scheduleKey)|\(refreshToken)") {
+      let loader = NativeSubscribeAirScheduleLoader.shared
+      if let hit = loader.cached(request, session: session) {
+        snapshot = hit
+        loadedKey = request.scheduleKey
+        failed = false
+        return
+      }
+      snapshot = nil
+      failed = false
+      let result = await loader.load(request, session: session)
+      guard !Task.isCancelled else { return }
+      snapshot = result
+      loadedKey = result == nil ? nil : request.scheduleKey
+      failed = result == nil
+    }
+  }
+
+  /// 从整季缓存选择当前首个缺集；进度变化无需重复请求排期。
+  private func projection(from snapshot: NativeSubscribeAirScheduleSnapshot)
+    -> SubscribeAirProjection
+  {
+    let date =
+      request.targetEpisode.map { snapshot.episodeAirDates[$0] } ?? snapshot.releaseDate
+    return SubscribeAirSchedule.project(episode: request.targetEpisode, dateString: date)
+  }
+
+  /// 合并朗读整条排期，长标题单行截断且保护右侧倒计时不被压缩换行。
+  @ViewBuilder
+  private func content(_ projection: SubscribeAirProjection) -> some View {
+    let phase = projection.phase
+    let hasUpcomingPill = phase == .upcoming && projection.relativeText != nil
+    HStack(spacing: 5) {
+      Image(systemName: symbol(for: phase))
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(iconColor(for: phase))
+      Text(projection.title)
+        .font(.caption.weight(titleWeight(for: phase)).monospacedDigit())
+        .foregroundStyle(titleColor(for: phase))
+        .lineLimit(1)
+        .truncationMode(.tail)
+      if let relative = projection.relativeText {
+        relativeBadge(relative, phase: phase)
+      }
+    }
+    .padding(.leading, 8)
+    .padding(.trailing, hasUpcomingPill ? 4 : 9)
+    .padding(.vertical, 3)
+    .frame(minHeight: 24)
+    .background { background(for: phase) }
+    .fixedSize(horizontal: false, vertical: true)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(projection.accessibilityText)
+  }
+
+  /// 阶段对应的原生符号：已过采用时间回溯图标，避免与「已入库」勾选语义混淆。
+  private func symbol(for phase: SubscribeAirPhase) -> String {
+    switch phase {
+    case .upcoming: "calendar.badge.clock"
+    case .today: "sparkles"
+    case .passed: "clock.arrow.circlepath"
+    case .pending: "calendar.badge.exclamationmark"
+    }
+  }
+
+  /// 暂停状态由调用方注入中性色，仅未上线与今天使用强调色。
+  private func iconColor(for phase: SubscribeAirPhase) -> Color {
+    switch phase {
+    case .upcoming, .today: tint
+    case .passed, .pending: .secondary
+    }
+  }
+
+  /// 已过与待定弱化，今天采用强调色。
+  private func titleColor(for phase: SubscribeAirPhase) -> Color {
+    switch phase {
+    case .upcoming: .primary.opacity(0.88)
+    case .today: tint
+    case .passed, .pending: .secondary
+    }
+  }
+
+  /// 今天上线提高文字字重。
+  private func titleWeight(for phase: SubscribeAirPhase) -> Font.Weight {
+    switch phase {
+    case .upcoming: .medium
+    case .today: .semibold
+    case .passed, .pending: .regular
+    }
+  }
+
+  /// 即将上线的倒计时使用高对比柔和底色标签（兼顾暂停态与浅强调色），已过的相对日期轻量分隔。
+  @ViewBuilder
+  private func relativeBadge(_ text: String, phase: SubscribeAirPhase) -> some View {
+    if phase == .upcoming {
+      Text(text)
+        .font(.caption2.weight(.semibold).monospacedDigit())
+        .foregroundStyle(tint)
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background {
+          Capsule().fill(tint.opacity(colorScheme == .dark ? 0.24 : 0.16))
+        }
+    } else {
+      Text("· \(text)")
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(Color.secondary.opacity(0.82))
+        .lineLimit(1)
+        .fixedSize()
+    }
+  }
+
+  /// 即将上线与今天使用强调描边胶囊，待定采用虚线描边，已过使用极淡无边框中性底色与正文区分。
+  @ViewBuilder
+  private func background(for phase: SubscribeAirPhase) -> some View {
+    switch phase {
+    case .upcoming:
+      Capsule()
+        .fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.10))
+        .overlay { Capsule().strokeBorder(tint.opacity(0.30), lineWidth: 0.6) }
+    case .today:
+      Capsule()
+        .fill(tint.opacity(colorScheme == .dark ? 0.24 : 0.18))
+        .overlay { Capsule().strokeBorder(tint.opacity(0.50), lineWidth: 0.8) }
+    case .pending:
+      Capsule()
+        .strokeBorder(
+          Color.secondary.opacity(0.4),
+          style: StrokeStyle(lineWidth: 0.8, dash: [3, 2.5]))
+    case .passed:
+      Capsule()
+        .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.04))
+    }
   }
 }
 
@@ -1297,7 +1850,9 @@ struct NativeSubscribeHistoryPage: View {
   @State private var deletingID: Int?
   @State private var pendingDelete: NativeSubscribeHistoryItem?
   @State private var detailDestination: NativeMediaIdentity?
+  @State private var detailZoomSourceID: String?
   @State private var feedback: NativeSubscribeFeedback?
+  @Namespace private var detailZoomNamespace
 
   private let pageSize = 30
 
@@ -1325,8 +1880,11 @@ struct NativeSubscribeHistoryPage: View {
             historyFeedbackBanner(feedback)
           }
           if isLoading && items.isEmpty {
-            NativeSubscriptionsHubSkeletonView(columns: columnCount)
-              .transition(.opacity)
+            NativeSubscriptionsHubSkeletonView(
+              columns: columnCount,
+              includesOverviewHeader: false
+            )
+            .transition(.opacity)
           } else if loadFailed && items.isEmpty {
             failureCard
           } else if items.isEmpty {
@@ -1376,11 +1934,17 @@ struct NativeSubscribeHistoryPage: View {
     .navigationDestination(
       isPresented: Binding(
         get: { detailDestination != nil },
-        set: { if !$0 { detailDestination = nil } }
+        set: {
+          if !$0 {
+            detailDestination = nil
+            detailZoomSourceID = nil
+          }
+        }
       )
     ) {
       if let identity = detailDestination {
         NativeMediaDetailPage(session: session, identity: identity)
+          .nativeMediaZoomDestination(sourceID: detailZoomSourceID, in: detailZoomNamespace)
       }
     }
     .alert(
@@ -1450,6 +2014,9 @@ struct NativeSubscribeHistoryPage: View {
     return CinematicPanel(padding: 13) {
       HStack(alignment: .top, spacing: 13) {
         historyArtwork(poster, isMusic: item.isMusic, vote: item.vote)
+          .nativeMediaZoomSource(
+            id: item.detailIdentity != nil ? "sub-history|\(item.id)" : nil,
+            in: detailZoomNamespace, cornerRadius: 11)
 
         VStack(alignment: .leading, spacing: 6) {
           HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1519,30 +2086,11 @@ struct NativeSubscribeHistoryPage: View {
 
             Spacer(minLength: 4)
 
-            Button(role: .destructive) {
-              pendingDelete = item
-            } label: {
-              Group {
-                if isDeleting {
-                  ProgressView().controlSize(.mini).tint(NativeTheme.danger)
-                } else {
-                  Image(systemName: "trash")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NativeTheme.danger)
-                }
-              }
-              .frame(width: 34, height: 34)
-              .background {
-                Circle()
-                  .fill(NativeTheme.danger.opacity(colorScheme == .light ? 0.11 : 0.16))
-              }
-              .frame(minWidth: 44, minHeight: 44)
-              .contentShape(Rectangle())
+            if isDeleting {
+              ProgressView()
+                .controlSize(.small)
+                .tint(NativeTheme.danger)
             }
-            .buttonStyle(.plain)
-            .disabled(isBusy)
-            .accessibilityLabel("\(L10n.text("删除订阅历史")) \(item.displayTitle)")
-            .accessibilityIdentifier("native-subscribe-history-delete-\(item.id)")
           }
           .padding(.top, 2)
         }
@@ -1550,9 +2098,25 @@ struct NativeSubscribeHistoryPage: View {
       .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
       .onTapGesture {
         if let identity = item.detailIdentity {
+          detailZoomSourceID = "sub-history|\(item.id)"
           detailDestination = identity
         }
       }
+    }
+    .contextMenu {
+      Button {
+        Task { await reSubscribe(item) }
+      } label: {
+        Label(L10n.text("重新订阅"), systemImage: "arrow.clockwise")
+      }
+      .disabled(isBusy)
+
+      Button(role: .destructive) {
+        pendingDelete = item
+      } label: {
+        Label(L10n.text("删除订阅历史"), systemImage: "trash")
+      }
+      .disabled(isBusy)
     }
     .accessibilityIdentifier("native-subscribe-history-card-\(item.id)")
   }
@@ -2028,5 +2592,73 @@ private struct NativeSubscribeHistoryItem: Decodable, Sendable, Identifiable {
       (try? c.decodeIfPresent(Int.self, forKey: .searchImdbID))
       ?? ((try? c.decodeIfPresent(Bool.self, forKey: .searchImdbID)).map { $0 ? 1 : 0 })
     searchInterval = try? c.decodeIfPresent(Int.self, forKey: .searchInterval)
+  }
+}
+
+// MARK: - 订阅列表滚动位置观察（驱动下拉展开搜索框与筛选按钮）
+
+/// iOS 16–17 下回退使用的订阅列表顶部滚动偏移偏好键。
+private struct NativeSubscriptionsScrollOffsetKey: PreferenceKey {
+  static let defaultValue: CGFloat = 0
+
+  /// 订阅主页面只有一条主滚动轴，取最新上报偏移即可。
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// 监听订阅主列表顶部拉动偏移与滚动阶段：iOS 18+ 使用系统 `onScrollGeometryChange` / `onScrollPhaseChange`，旧系统回退命名坐标空间偏好。
+private struct NativeSubscriptionsScrollObservation: ViewModifier {
+  let onPullOffsetChanged: (CGFloat) -> Void
+  let onScrollPhaseIdleChanged: (Bool) -> Void
+
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if #available(iOS 18, *) {
+      content
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+          let raw = -(geometry.contentOffset.y + geometry.contentInsets.top)
+          let clamped = max(min(raw, 180), -200)
+          return (clamped * 2).rounded() / 2
+        } action: { _, value in
+          onPullOffsetChanged(value)
+        }
+        .onScrollPhaseChange { _, newPhase in
+          onScrollPhaseIdleChanged(newPhase == .idle)
+        }
+    } else {
+      content.onPreferenceChange(NativeSubscriptionsScrollOffsetKey.self) { raw in
+        let clamped = max(min(raw, 180), -200)
+        onPullOffsetChanged((clamped * 2).rounded() / 2)
+      }
+    }
+  }
+}
+
+/// 仅在 iOS 18 以下附加偏好探测，避免新系统下出现布局反馈环。
+private struct NativeSubscriptionsLegacyScrollProbe: ViewModifier {
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if #available(iOS 18, *) {
+      content
+    } else {
+      content.background {
+        GeometryReader { geometry in
+          Color.clear.preference(
+            key: NativeSubscriptionsScrollOffsetKey.self,
+            value: geometry.frame(in: .named("native-subscriptions-scroll-space")).minY)
+        }
+      }
+    }
+  }
+}
+
+/// 即使订阅条数较少未占满一屏，也允许纵向轻拉以呼出搜索框及右侧筛选按钮。
+private struct NativeSubscriptionsVerticalBounce: ViewModifier {
+  @ViewBuilder
+  func body(content: Content) -> some View {
+    if #available(iOS 16.4, *) {
+      content.scrollBounceBehavior(.always, axes: .vertical)
+    } else {
+      content
+    }
   }
 }

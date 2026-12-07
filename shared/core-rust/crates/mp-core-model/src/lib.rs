@@ -8,6 +8,7 @@ pub mod deep_link;
 pub mod markdown;
 pub mod medals;
 pub mod omnihub_agent_action;
+pub mod passkey;
 pub mod playback_engine;
 pub mod playback_route;
 pub mod playback_sync;
@@ -43,6 +44,11 @@ pub use omnihub_agent_action::{
     OmniHubAgentOperationKind, OmniHubAgentOperationTarget, OmniHubAgentRisk,
     extract_action_markers, extract_first_action_marker, format_action_marker, is_valid_action_id,
     parse_action_marker, strip_action_markers, validate_action_id,
+};
+pub use passkey::{
+    PasskeyCallbackOutcome, PasskeyErrorCode, PreparedPasskeyRequest, decode_state_hex_32,
+    is_passkey_secure_origin, parse_passkey_provider_enabled, prepare_passkey_request,
+    supports_passkey_frontend_marker, verify_passkey_callback,
 };
 pub use playback_engine::{
     BufferProfile, DecodeMode, EngineResolutionInput, EngineResolutionPlan, PlatformKind,

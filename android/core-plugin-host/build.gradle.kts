@@ -6,8 +6,8 @@ plugins {
 
 android {
     namespace = "com.moviepilot.pluginhost"
-    compileSdk = 35
-    buildToolsVersion = "35.0.0"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
     defaultConfig { minSdk = 29 }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -22,4 +22,6 @@ dependencies {
     api(project(":core-rust-bridge"))
     implementation(libs.androidx.webkit)
     implementation(libs.okhttp)
+    testImplementation(libs.junit)
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

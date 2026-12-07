@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import Foundation
 import ImageIO
+import MoviePilotAPI
 import MoviePilotCore
 import MoviePilotSession
 import UIKit
@@ -45,6 +46,7 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
 
   private var activePlayer: MediaPlaybackViewController?
   private var minimizedPlayer: MediaPlaybackViewController?
+  var hasActivePlayer: Bool { activePlayer != nil }
   private var pendingExternalPlayback: PendingExternalPlayback?
   private var externalLaunchTask: Task<Void, Never>?
 
@@ -72,19 +74,38 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
     return filePath.hasPrefix(prefix)
   }
 
-  /// 将封面原始地址转换为当前实例受信任的图片代理地址，供原生播放器加载封面与锁屏海报。
+  /// 将封面原始地址转换为当前实例受信任的图片代理或缓存地址，供原生播放器加载封面与锁屏海报。
   static func proxiedArtworkURL(session: NativeSession, raw: String?) -> URL? {
     guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
       let source = URL(string: trimmed),
       let scheme = source.scheme?.lowercased(), ["http", "https"].contains(scheme),
       source.host != nil
     else { return nil }
+    let settings = NativeGlobalImageSettingsStore.shared.currentSettings(for: session)
+    let rewritten = APIImageSettings.rewriteImageSourceURL(
+      source, settings: settings, maximumWidth: 720)
+    let isBangumiProxied =
+      settings.bangumiProxyEnable && APIImageSettings.isBangumiImageURL(source)
+    if settings.globalImageCache && !isBangumiProxied
+      && !APIImageSettings.isMediaServerImageURL(rewritten)
+    {
+      var components = URLComponents(
+        url: session.instance.address.url.appending(path: "api/v1/system/cache/image"),
+        resolvingAgainstBaseURL: false)
+      components?.queryItems = [URLQueryItem(name: "url", value: rewritten.absoluteString)]
+      return components?.url
+    }
+    let useProxy =
+      !APIImageSettings.isDoubanImageURL(rewritten)
+      && !APIImageSettings.isInternalOrSameHost(
+        rewritten, serverHost: session.instance.address.url.host)
     var components = URLComponents(
-      url: session.instance.address.url.appending(path: "api/v1/system/img/0"),
+      url: session.instance.address.url.appending(
+        path: useProxy ? "api/v1/system/img/1" : "api/v1/system/img/0"),
       resolvingAgainstBaseURL: false)
     components?.queryItems = [
-      URLQueryItem(name: "imgurl", value: trimmed),
-      URLQueryItem(name: "cache", value: "true"),
+      URLQueryItem(name: "imgurl", value: rewritten.absoluteString),
+      URLQueryItem(name: "cache", value: settings.globalImageCache ? "true" : "false"),
     ]
     return components?.url
   }
@@ -98,23 +119,114 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
     artworkURL: URL? = nil,
     queue: [MediaPlaybackQueueItem] = [],
     queueIndex: Int = 0,
-    trackSelection: MediaPlaybackTrackSelection? = nil
+    trackSelection: MediaPlaybackTrackSelection? = nil,
+    resumeAutomatically: Bool = false
   ) async -> String? {
     do {
       let auth = try session.playbackAuthorization()
-      let client = MediaPlaybackClient(address: auth.address, accessToken: auth.accessToken)
-      let manifest = try await client.loadManifest(
+      let client = MediaPlaybackClient(
+        address: auth.address, accessToken: auth.accessToken, accountID: session.user.id)
+      let shouldResolveSiblingQueue = queue.isEmpty
+      async let manifestTask = client.loadManifest(
         itemId: itemID, server: server, mediaSourceId: trackSelection?.mediaSourceID)
+      async let detailTask: MediaServerItemDetailDTO? =
+        shouldResolveSiblingQueue
+        ? Self.fetchMediaServerDetail(session: session, itemID: itemID, server: server)
+        : nil
+      let manifest = try await manifestTask
+      let detail = await detailTask
+
+      var resolvedQueue = queue
+      var resolvedQueueIndex = queueIndex
+      if resolvedQueue.isEmpty, manifest.mediaType != "audio", let detail {
+        if let resolved = await Self.resolveSiblingEpisodeQueue(
+          session: session,
+          detail: detail,
+          fallbackItemID: itemID,
+          fallbackServer: manifest.server ?? server
+        ) {
+          resolvedQueue = resolved.queue
+          resolvedQueueIndex = resolved.index
+        }
+      }
       return present(
         manifest: manifest, client: client, instanceID: session.instance.id,
         itemID: itemID, title: title.isEmpty ? manifest.title : title, artworkURL: artworkURL,
-        queue: queue, queueIndex: queueIndex, initialTrackSelection: trackSelection)
+        queue: resolvedQueue, queueIndex: resolvedQueueIndex,
+        initialTrackSelection: trackSelection,
+        resumeAutomatically: resumeAutomatically)
     } catch MediaPlaybackError.unauthorized {
       session.handleExternalUnauthorized()
       return "登录已过期，请重新登录。"
     } catch {
       return "无法读取媒体服务器播放流，请确认影片仍在媒体库中并检查后台连接。"
     }
+  }
+
+  /// 拉取单条媒体服务器详情以判断是否为连续剧单集，失败时静默返回 nil 不影响正常起播。
+  private static func fetchMediaServerDetail(
+    session: NativeSession,
+    itemID: String,
+    server: String?
+  ) async -> MediaServerItemDetailDTO? {
+    let trimmedID = itemID.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedID.isEmpty else { return nil }
+    var query = [URLQueryItem(name: "itemid", value: trimmedID)]
+    if let server = server?.trimmingCharacters(in: .whitespacesAndNewlines), !server.isEmpty {
+      query.append(URLQueryItem(name: "server", value: server))
+    }
+    guard let endpoint = try? APIEndpoint(path: ["mediaserver", "detail"], query: query) else {
+      return nil
+    }
+    return try? await session.request(
+      endpoint, as: MediaServerItemDetailDTO.self, requiring: .init(category: .discovery)
+    ).value
+  }
+
+  /// 为单集条目补全同季分集队列（如从「继续观看」直接起播），使播完自动连播与切集与媒体库入口一致。
+  private static func resolveSiblingEpisodeQueue(
+    session: NativeSession,
+    detail: MediaServerItemDetailDTO,
+    fallbackItemID: String,
+    fallbackServer: String?
+  ) async -> (queue: [MediaPlaybackQueueItem], index: Int)? {
+    guard
+      let seasonQuery = MediaServerEpisodeQueueResolver.seasonQuery(
+        for: detail, fallbackServer: fallbackServer)
+    else {
+      return nil
+    }
+    var query = [URLQueryItem(name: "itemid", value: seasonQuery.seriesID)]
+    if let srv = seasonQuery.server, !srv.isEmpty {
+      query.append(URLQueryItem(name: "server", value: srv))
+    }
+    if let seasonID = seasonQuery.seasonID, !seasonID.isEmpty {
+      query.append(URLQueryItem(name: "season_id", value: seasonID))
+    } else if let seasonNumber = seasonQuery.seasonNumber {
+      query.append(URLQueryItem(name: "season", value: String(seasonNumber)))
+    }
+    guard
+      let endpoint = try? APIEndpoint(path: ["mediaserver", "season-episodes"], query: query),
+      let episodes = try? await session.request(
+        endpoint, as: [MediaServerBrowseItemDTO].self, requiring: .init(category: .discovery)
+      ).value,
+      let matchedIndex = MediaServerEpisodeQueueResolver.matchedIndex(
+        in: episodes, itemIDs: [detail.itemId, fallbackItemID])
+    else {
+      return nil
+    }
+    let queue = episodes.map { ep in
+      MediaPlaybackQueueItem(
+        itemId: ep.itemId,
+        title: ep.title,
+        server: ep.server ?? seasonQuery.server,
+        artworkURL: proxiedArtworkURL(
+          session: session, raw: ep.thumb ?? ep.poster ?? detail.poster
+        )?.absoluteString,
+        subtitle: ep.episodeCode
+      )
+    }
+    return (queue, matchedIndex)
   }
 
   /// 播放音乐单曲，直连 `POST /api/v1/mediaserver/stream-info/music`，可选携带专辑队列支持切歌。
@@ -129,7 +241,8 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
   ) async -> String? {
     do {
       let auth = try session.playbackAuthorization()
-      let client = MediaPlaybackClient(address: auth.address, accessToken: auth.accessToken)
+      let client = MediaPlaybackClient(
+        address: auth.address, accessToken: auth.accessToken, accountID: session.user.id)
       let manifest = try await client.loadMusicManifest(
         title: title, artist: artist, album: album)
       return present(
@@ -154,7 +267,8 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
   ) async -> String? {
     do {
       let auth = try session.playbackAuthorization()
-      let client = MediaPlaybackClient(address: auth.address, accessToken: auth.accessToken)
+      let client = MediaPlaybackClient(
+        address: auth.address, accessToken: auth.accessToken, accountID: session.user.id)
       let isAudio = Self.isAudioExtension((fileName as NSString).pathExtension)
       let manifest = try await client.loadStorageFileManifest(
         storage: storage, path: path, fileName: fileName, isAudio: isAudio)
@@ -490,6 +604,7 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
     queue: [MediaPlaybackQueueItem],
     queueIndex: Int,
     initialTrackSelection: MediaPlaybackTrackSelection? = nil,
+    resumeAutomatically: Bool = false,
     deleteContentFileOnClose: Bool = false,
     securityScopeLease: SecurityScopedResourceLease? = nil
   ) -> String? {
@@ -508,6 +623,7 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
       queue: queue,
       queueIndex: queueIndex,
       initialTrackSelection: initialTrackSelection,
+      resumeAutomatically: resumeAutomatically,
       deleteContentFileOnClose: deleteContentFileOnClose,
       securityScopeLease: securityScopeLease,
       onMinimize: { [weak self] vc in

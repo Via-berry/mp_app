@@ -13,6 +13,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -23,6 +25,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.layout.layout
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
@@ -77,12 +82,17 @@ import com.moviepilot.designsystem.FloatingNavigationRail
 import com.moviepilot.designsystem.LocalAppearanceStore
 import com.moviepilot.designsystem.LocalBottomOverlayInset
 import com.moviepilot.designsystem.LocalHazeState
+import com.moviepilot.designsystem.LocalMediaZoomController
 import com.moviepilot.designsystem.LocalMoviePilotColors
 import com.moviepilot.designsystem.LocalSnackbarHostState
 import com.moviepilot.designsystem.MainTab
+import com.moviepilot.designsystem.MediaZoomDismissContainer
+import com.moviepilot.designsystem.MediaZoomTransitionController
 import com.moviepilot.designsystem.MoviePilotBottomNavigationBar
 import com.moviepilot.designsystem.PlaybackPreferencesStore
 import com.moviepilot.designsystem.SystemNotificationPreferencesStore
+import com.moviepilot.designsystem.rememberIsTelevision
+import com.moviepilot.designsystem.remotePageFocus
 import com.moviepilot.feature.agent.AgentChatScreen
 import com.moviepilot.feature.auth.LoginScreen
 import com.moviepilot.feature.auth.ServerConnectionScreen
@@ -112,12 +122,14 @@ import com.moviepilot.feature.settings.AppearanceSettingsScreen
 import com.moviepilot.feature.settings.ChannelAuthorizationScreen
 import com.moviepilot.feature.settings.DirectoriesStorageSettingsScreen
 import com.moviepilot.feature.settings.DownloadersSettingsScreen
+import com.moviepilot.feature.settings.MediaServerAccountBindingsScreen
 import com.moviepilot.feature.settings.MediaServersSettingsScreen
 import com.moviepilot.feature.settings.MediaSourcesSettingsScreen
 import com.moviepilot.feature.settings.NotificationsSettingsScreen
 import com.moviepilot.feature.settings.PlaybackPreferencesScreen
 import com.moviepilot.feature.settings.PluginDetailScreen
 import com.moviepilot.feature.settings.PluginsCenterScreen
+import com.moviepilot.feature.settings.ServerUpdateScreen
 import com.moviepilot.feature.settings.SettingsHubScreen
 import com.moviepilot.feature.settings.SubscribeSearchSettingsScreen
 import com.moviepilot.feature.settings.UsersManagementScreen
@@ -131,13 +143,23 @@ import com.moviepilot.media.FloatingMiniMusicBar
 import com.moviepilot.media.LocalPlaybackHistoryStore
 import com.moviepilot.media.EmbeddedAudioMetadataFetcher
 import com.moviepilot.media.MediaPlaybackRequest
+import com.moviepilot.media.ExternalPlaybackService
+import com.moviepilot.media.ExternalPlayerLauncher
+import com.moviepilot.media.ExternalPlayerPicker
 import com.moviepilot.media.NativeMediaPlayerOverlay
 import com.moviepilot.media.PlaybackServiceBridge
 import com.moviepilot.media.QueueTrackSpec
 import com.moviepilot.media.SubtitleTrackItem
 import com.moviepilot.media.buildConfiguredExoPlayer
 import com.moviepilot.pluginhost.clearIsolatedPluginWebViewSession
+import com.moviepilot.pluginhost.VuePluginSurface
+import com.moviepilot.pluginhost.VuePluginSessionPayload
+import com.moviepilot.pluginhost.runtime.AndroidAgentPetManager
+import com.moviepilot.pluginhost.runtime.AndroidAgentPetOverlayHost
+import com.moviepilot.pluginhost.runtime.AndroidAgentPetPickerSheet
+import com.moviepilot.pluginhost.runtime.AndroidPluginCapsuleManager
 import com.moviepilot.pluginhost.runtime.AndroidPluginWebViewPool
+import com.moviepilot.pluginhost.runtime.PluginFloatingCapsuleOverlay
 import com.moviepilot.rustbridge.MediaCardItem
 import com.moviepilot.rustbridge.MediaPersonDto
 import com.moviepilot.rustbridge.MediaSeasonDto
@@ -150,9 +172,9 @@ import com.moviepilot.rustbridge.RustCoreBridge
 import com.moviepilot.rustbridge.SessionState
 import com.moviepilot.rustbridge.WorkflowItemDto
 import com.moviepilot.rustcore.PermissionsFfi
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -208,10 +230,12 @@ sealed interface AppRoute {
     data object MediaSourcesSettings : AppRoute
     data object DownloadersSettings : AppRoute
     data object MediaServersSettings : AppRoute
+    data object MediaServerAccountBindings : AppRoute
     data object DirectoriesSettings : AppRoute
     data object NotificationsSettings : AppRoute
     data object ChannelAuthorization : AppRoute
     data object PlaybackSettings : AppRoute
+    data object ServerUpdate : AppRoute
     data class Plugins(val installedOnly: Boolean = true) : AppRoute
     data class PluginDetail(val plugin: PluginItemDto, val openConfigFirst: Boolean = false) : AppRoute
     data class Diagnostics(val tab: String = "词表") : AppRoute
@@ -224,13 +248,32 @@ private data class BackStackEntry(
     val route: AppRoute,
 )
 
+/** 判断目标路由是否受后端 `APP_RESOURCE_SEARCH_ENABLE` 开关管控。 */
+internal fun isResourceSearchGatedRoute(route: AppRoute): Boolean = when (route) {
+    is AppRoute.Resources,
+    AppRoute.Sites,
+    AppRoute.Downloads,
+    AppRoute.SubscribeSearchSettings,
+    AppRoute.MediaSourcesSettings,
+    AppRoute.DownloadersSettings,
+    -> true
+    else -> false
+}
+
 /**
- * 校验目标路由是否满足当前用户的 `PermissionsFfi` RBAC 权限；返回 `null` 代表放行，非空字符串代表拦截原因。
+ * 校验目标路由是否满足后端 `APP_RESOURCE_SEARCH_ENABLE` 策略及当前用户的 `PermissionsFfi` RBAC 权限；
+ * 返回 `null` 代表放行，非空字符串代表拦截原因。
  */
-private fun checkRoutePermission(route: AppRoute, perms: PermissionsFfi): String? {
+internal fun checkRoutePermission(
+    route: AppRoute,
+    perms: PermissionsFfi,
+    resourceSearchEnabled: Boolean = true,
+): String? {
+    if (!resourceSearchEnabled && isResourceSearchGatedRoute(route)) {
+        return "当前服务器已关闭 APP 资源搜索功能"
+    }
     if (perms.admin) return null
     return when (route) {
-        AppRoute.Sites,
         AppRoute.Users,
         AppRoute.SubscribeSearchSettings,
         AppRoute.MediaSourcesSettings,
@@ -238,13 +281,14 @@ private fun checkRoutePermission(route: AppRoute, perms: PermissionsFfi): String
         AppRoute.MediaServersSettings,
         AppRoute.DirectoriesSettings,
         AppRoute.NotificationsSettings,
-        AppRoute.Workflows,
-        is AppRoute.WorkflowCanvas,
         is AppRoute.Plugins,
         is AppRoute.PluginDetail,
         is AppRoute.Diagnostics,
         -> "当前账号无管理员权限"
 
+        AppRoute.Sites,
+        AppRoute.Workflows,
+        is AppRoute.WorkflowCanvas,
         AppRoute.Downloads,
         is AppRoute.Files,
         is AppRoute.History,
@@ -304,8 +348,8 @@ fun MoviePilotRootShell(
     val scope = rememberCoroutineScope()
     val session by repository.session.collectAsState()
     val savedServers by repository.savedServers.collectAsState()
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
-    val shellHazeState = remember { HazeState() }
     val saveableStateHolder = rememberSaveableStateHolder()
     val localHistoryStore = remember(context) { LocalPlaybackHistoryStore(context) }
     val medalJson = remember { Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true } }
@@ -314,6 +358,12 @@ fun MoviePilotRootShell(
     var isSwitchingServer by rememberSaveable { mutableStateOf(false) }
     var selectedTabId by rememberSaveable { mutableStateOf(MainTab.Discover.id) }
     val selectedTab = MainTab.entries.firstOrNull { it.id == selectedTabId } ?: MainTab.Discover
+    val visitedTabs = remember { mutableStateListOf(MainTab.Discover) }
+    LaunchedEffect(selectedTab) {
+        if (selectedTab !in visitedTabs) {
+            visitedTabs.add(selectedTab)
+        }
+    }
 
     var nextEntrySeq by rememberSaveable { mutableIntStateOf(1) }
     val tabStacks = remember {
@@ -325,7 +375,9 @@ fun MoviePilotRootShell(
         )
     }
 
-    val isWideCanvas = AdaptiveDeviceLayout.isWideCanvas()
+    val isTelevision = rememberIsTelevision()
+    val isWideCanvas = AdaptiveDeviceLayout.isWideCanvas() || isTelevision
+    val mediaZoomController = remember { MediaZoomTransitionController() }
     var activePlayerRequest by remember { mutableStateOf<MediaPlaybackRequest?>(null) }
     var bgAudioRequest by remember { mutableStateOf<MediaPlaybackRequest?>(null) }
     var bgAudioPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
@@ -333,8 +385,10 @@ fun MoviePilotRootShell(
     var audioShuffleEnabled by rememberSaveable { mutableStateOf(false) }
     var audioRepeatMode by rememberSaveable { mutableIntStateOf(Player.REPEAT_MODE_OFF) }
     var pendingCellularRequest by remember { mutableStateOf<MediaPlaybackRequest?>(null) }
+    var pendingExternalRequest by remember { mutableStateOf<MediaPlaybackRequest?>(null) }
     var cellularConfirmedInSession by rememberSaveable { mutableStateOf(false) }
     var activeMedalShowcase by remember { mutableStateOf<Pair<CommunityProfile, String>?>(null) }
+    var showAgentPetPicker by remember { mutableStateOf(false) }
 
     var isInPipMode by remember(activity) {
         mutableStateOf(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) activity?.isInPictureInPictureMode == true else false)
@@ -397,6 +451,7 @@ fun MoviePilotRootShell(
     fun clearTabStack(tab: MainTab) {
         tabStacks[tab].orEmpty().forEach { entry ->
             saveableStateHolder.removeState(entry.stateKey)
+            mediaZoomController.releaseRoute(entry.stateKey)
         }
         tabStacks[tab] = emptyList()
     }
@@ -406,6 +461,9 @@ fun MoviePilotRootShell(
             clearTabStack(tab)
             saveableStateHolder.removeState("tab_root_${tab.id}")
         }
+        mediaZoomController.clear()
+        visitedTabs.clear()
+        visitedTabs.add(MainTab.Discover)
         selectedTabId = MainTab.Discover.id
         clearIsolatedPluginWebViewSession(context)
     }
@@ -427,7 +485,7 @@ fun MoviePilotRootShell(
         }
         val auth = repository.session.value as? SessionState.Authenticated
         if (auth != null) {
-            val deniedReason = checkRoutePermission(route, auth.permissions)
+            val deniedReason = checkRoutePermission(route, auth.permissions, repository.resourceSearchEnabled.value)
             if (deniedReason != null) {
                 scope.launch { snackbarHostState.showSnackbar(deniedReason) }
                 return
@@ -441,6 +499,9 @@ fun MoviePilotRootShell(
             stateKey = "sub_${targetTab.id}_${nextEntrySeq++}",
             route = route,
         )
+        if (!isTelevision && (route is AppRoute.MediaDetail || route is AppRoute.MediaServerDetail)) {
+            mediaZoomController.bindPendingToRoute(entry.stateKey)
+        }
         tabStacks[targetTab] = currentList + entry
     }
 
@@ -527,7 +588,10 @@ fun MoviePilotRootShell(
         deleteTempFileIfUnused(prevReq?.tempFilePath, keepPaths = setOf(activePlayerRequest?.tempFilePath))
     }
 
+    /** 登出、凭据失效或切换实例时，同时撤销内播与外部播放器仍在使用的会话资源。 */
     fun stopSessionBoundPlayback() {
+        if (pendingExternalRequest?.isSessionBound == true) pendingExternalRequest = null
+        ExternalPlaybackService.stop(context, onlySessionBound = true)
         if (bgAudioRequest?.isSessionBound == true) {
             releaseBackgroundAudio(reportStopped = false)
         }
@@ -538,6 +602,7 @@ fun MoviePilotRootShell(
         }
     }
 
+    /** 统一补齐延迟清单、同源鉴权与直连降级路由，供内播和外播共用。 */
     suspend fun resolvePlayableRequest(rawReq: MediaPlaybackRequest): MediaPlaybackRequest? {
         val instanceUrl = currentActiveInstanceUrl()
         if (rawReq.url.isNotBlank()) {
@@ -654,6 +719,7 @@ fun MoviePilotRootShell(
                     subtitles = manifest.subtitles.map {
                         SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                     },
+                    chapters = manifest.chapters,
                     danmakuEnabled = manifest.danmakuEnabled,
                     seriesName = manifest.seriesName,
                     seasonNumber = manifest.seasonNumber,
@@ -773,14 +839,33 @@ fun MoviePilotRootShell(
         }
     }
 
-    fun executeStartPlayback(rawReq: MediaPlaybackRequest, expandOverlay: Boolean = true) {
+    /** 所有播放入口统一应用外播偏好；明确回退内播时跳过外播，避免循环唤起。 */
+    fun executeStartPlayback(
+        rawReq: MediaPlaybackRequest,
+        expandOverlay: Boolean = true,
+        allowExternalPlayer: Boolean = true,
+    ) {
         scope.launch {
+            val startingAuth = repository.session.value as? SessionState.Authenticated
             val req = runCatching { resolvePlayableRequest(rawReq) }.getOrNull()
             if (req == null) {
                 snackbarHostState.showSnackbar("暂无法解析「${rawReq.title}」的可播放流")
                 return@launch
             }
+            // 异步解析期间可能已登出或切换账号，不得再把旧凭据交给新的外播会话。
+            val currentAuth = repository.session.value as? SessionState.Authenticated
+            if (req.isSessionBound && (currentAuth == null ||
+                    currentAuth.serverUrl != startingAuth?.serverUrl || currentAuth.token != startingAuth.token)
+            ) return@launch
+            if (allowExternalPlayer && ExternalPlayerLauncher.shouldLaunchExternally(
+                    req, PlaybackPreferencesStore(context).defaultExternalPlayer,
+                )
+            ) {
+                pendingExternalRequest = req
+                return@launch
+            }
             try {
+            ExternalPlaybackService.stop(context)
             if (req.isAudio) {
                 val prevReq = bgAudioRequest
                 val prevPlayer = bgAudioPlayer
@@ -902,6 +987,7 @@ fun MoviePilotRootShell(
 
     startPlaybackInternalRef = { nextReq, expand -> executeStartPlayback(nextReq, expandOverlay = expand) }
 
+    /** 先统一确认移动网络流量，再进入全局内外部播放分流。 */
     fun startPlayback(req: MediaPlaybackRequest) {
         val isRemoteStream = req.url.startsWith("http://", ignoreCase = true) ||
             req.url.startsWith("https://", ignoreCase = true) ||
@@ -1025,6 +1111,8 @@ fun MoviePilotRootShell(
             (systemNotifPrefs.includePluginNotifications || systemNotifPrefs.includeSystemNotifications)
         AndroidNotificationSyncManager.syncBackgroundWork(context, enabled = shouldSync)
         if (!shouldSync) return@LaunchedEffect
+        // 前台会话保持 30s 增量同步；进程被系统冻结期间由 WorkManager 继续轮询，
+        // 读取到的入库/订阅消息会登记内容失效，页面回到前台后按需补拉。
         while (true) {
             runCatching {
                 AndroidNotificationSyncManager.pollAndPostOnce(context, repository)
@@ -1033,28 +1121,50 @@ fun MoviePilotRootShell(
         }
     }
 
+    var lastUsageLookupEpochMs by remember { mutableStateOf(0L) }
+    suspend fun reportUsageIfAdmin(forceLookup: Boolean = false) {
+        val latestAuth = repository.session.value as? SessionState.Authenticated ?: return
+        if (!latestAuth.permissions.admin) return
+        val nowMs = System.currentTimeMillis()
+        if (!forceLookup && nowMs - lastUsageLookupEpochMs < 60_000L) return
+        val appVersion = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() }.orEmpty()
+        if (appVersion.isEmpty()) return
+        lastUsageLookupEpochMs = nowMs
+        runCatching {
+            val cfg = repository.fetchUsageReportingConfig()
+            if (cfg != null && cfg.first) {
+                AppUsageReporter.forContext(context).report(
+                    enabled = true,
+                    host = cfg.second,
+                    version = appVersion,
+                )
+            }
+        }
+    }
+
     LaunchedEffect(authKey) {
         if (authKey != null) {
             repository.hydrateAuthenticatedSession()
-            val latestAuth = repository.session.value as? SessionState.Authenticated
-            if (latestAuth?.permissions?.admin == true) {
-                val appVersion = runCatching {
-                    context.packageManager.getPackageInfo(context.packageName, 0).versionName
-                }.getOrNull()?.takeIf { it.isNotBlank() }.orEmpty()
-                if (appVersion.isNotEmpty()) {
-                    runCatching {
-                        val cfg = repository.fetchUsageReportingConfig()
-                        if (cfg != null && cfg.first) {
-                            AppUsageReporter.forContext(context).report(
-                                enabled = true,
-                                host = cfg.second,
-                                version = appVersion,
-                            )
-                        }
-                    }
+            reportUsageIfAdmin(forceLookup = true)
+        }
+    }
+
+    // 回到前台时同步全局用户策略并按需补报匿名版本统计（成功态仍由 24h 节流保护）
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, authKey) {
+        if (authKey == null) return@DisposableEffect onDispose {}
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                scope.launch {
+                    runCatching { repository.fetchGlobalAgentPolicy() }
+                    reportUsageIfAdmin(forceLookup = false)
                 }
             }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // 处理未登录也可直放的本地/外部音视频打开请求（仅消费外部媒体，不误清待登录重放的 DeepLink）
@@ -1127,6 +1237,7 @@ fun MoviePilotRootShell(
                                         proxyFallbackUrl = manifest.proxyFallbackUrl,
                                         activeRouteKind = manifest.activeRouteKind,
                                         fallbackRoutes = manifest.fallbackRoutes,
+                                        originUrl = manifest.originUrl,
                                         itemId = manifest.itemId,
                                         server = manifest.server.ifBlank { server.orEmpty() },
                                         serverType = manifest.serverType,
@@ -1138,6 +1249,7 @@ fun MoviePilotRootShell(
                                             SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                                         },
                                         isSessionBound = true,
+                                        chapters = manifest.chapters,
                                         danmakuEnabled = manifest.danmakuEnabled,
                                         seriesName = manifest.seriesName,
                                         seasonNumber = manifest.seasonNumber,
@@ -1161,10 +1273,12 @@ fun MoviePilotRootShell(
                             val fileName = path.substringAfterLast('/').ifBlank { queryTitleHint ?: "存储媒体" }
                             val safeName = fileName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
                             val cacheDir = File(context.cacheDir, "mp_storage_playback").apply { mkdirs() }
-                            val destFile = File(cacheDir, "${path.hashCode()}_$safeName")
+                            val destFile = File(cacheDir, "${java.util.UUID.randomUUID()}_$safeName")
                             val resolved = repository.resolveStoragePlayback(storage, path, destFile)
+                            currentCoroutineContext().ensureActive()
                             if (resolved != null) {
                                 val lrc = resolved.lyricsUrl?.let { repository.downloadSameOriginText(it) }
+                                currentCoroutineContext().ensureActive()
                                 startPlayback(
                                     MediaPlaybackRequest(
                                         url = resolved.url,
@@ -1213,6 +1327,7 @@ fun MoviePilotRootShell(
                             "sources", "system" -> AppRoute.MediaSourcesSettings
                             "downloaders" -> AppRoute.DownloadersSettings
                             "mediaservers" -> AppRoute.MediaServersSettings
+                            "mediaserver-bindings", "account-bindings" -> AppRoute.MediaServerAccountBindings
                             "directories" -> AppRoute.DirectoriesSettings
                             "notifications" -> AppRoute.NotificationsSettings
                             "authorization", "channel-auth" -> AppRoute.ChannelAuthorization
@@ -1266,7 +1381,37 @@ fun MoviePilotRootShell(
                     "workflows" -> pushRoute(AppRoute.Workflows, MainTab.Workspace)
                     "sites" -> pushRoute(AppRoute.Sites, MainTab.Workspace)
                     "plugins" -> pushRoute(AppRoute.Plugins(obj["installed_only"]?.jsonPrimitive?.booleanOrNull ?: true), MainTab.Workspace)
-                    "agent" -> pushRoute(AppRoute.Agent(obj["prompt"]?.jsonPrimitive?.content?.takeIf { it != "null" }.orEmpty()))
+                    "pluginDetail" -> {
+                        val targetId = obj["plugin_id"]?.jsonPrimitive?.content?.takeIf { it != "null" && it.isNotBlank() }.orEmpty()
+                        val surf = obj["surface"]?.jsonPrimitive?.content?.takeIf { it != "null" }?.lowercase().orEmpty()
+                        if (targetId.isNotBlank()) {
+                            val matched = runCatching { repository.fetchPlugins(true) }.getOrDefault(emptyList())
+                                .firstOrNull { it.id.equals(targetId, ignoreCase = true) }
+                            val pluginItem = matched ?: PluginItemDto(
+                                id = targetId,
+                                name = targetId,
+                                desc = "",
+                                version = "",
+                                author = "",
+                                icon = null,
+                                labels = emptyList(),
+                                installed = true,
+                                state = true,
+                                hasPage = true,
+                                hasUpdate = false,
+                            )
+                            pushRoute(
+                                AppRoute.PluginDetail(
+                                    plugin = pluginItem,
+                                    openConfigFirst = surf == "config",
+                                ),
+                                MainTab.Workspace,
+                            )
+                        }
+                    }
+                    "agent" -> if (AndroidAgentPetManager.isAgentEnabled) {
+                        pushRoute(AppRoute.Agent(obj["prompt"]?.jsonPrimitive?.content?.takeIf { it != "null" }.orEmpty()))
+                    }
                     "music" -> pushRoute(AppRoute.Music, MainTab.Discover)
                     "shortcuts" -> pushRoute(AppRoute.Diagnostics("词表"), MainTab.Workspace)
                     "appearance" -> pushRoute(AppRoute.Appearance, MainTab.Workspace)
@@ -1287,6 +1432,38 @@ fun MoviePilotRootShell(
     }
 
     val authSession = session as? SessionState.Authenticated
+    val petScopeKey = authSession?.let { "${it.serverUrl}|${it.identity.id}|${it.identity.name}" }.orEmpty()
+    LaunchedEffect(petScopeKey, isSwitchingServer) {
+        if (authSession != null && !isSwitchingServer) {
+            AndroidAgentPetManager.ensureLoaded(repository, petScopeKey)
+        } else if (authSession == null) {
+            AndroidAgentPetManager.reset()
+        }
+    }
+    LaunchedEffect(currentRoute, petScopeKey, isSwitchingServer) {
+        if (
+            authSession != null &&
+            !isSwitchingServer &&
+            (currentRoute is AppRoute.SettingsHub || currentRoute is AppRoute.Appearance)
+        ) {
+            AndroidAgentPetManager.refresh(repository, clearFailures = false)
+        }
+    }
+    LaunchedEffect(AndroidAgentPetManager.canShowFloatingAssistant) {
+        if (!AndroidAgentPetManager.canShowFloatingAssistant) {
+            showAgentPetPicker = false
+        }
+    }
+    LaunchedEffect(AndroidAgentPetManager.isAgentEnabled, currentRoute) {
+        if (!AndroidAgentPetManager.isAgentEnabled && currentRoute is AppRoute.Agent) {
+            popRoute()
+        }
+    }
+    LaunchedEffect(resourceSearchEnabled, currentRoute) {
+        if (!resourceSearchEnabled && isResourceSearchGatedRoute(currentRoute)) {
+            popRoute()
+        }
+    }
     val isTopLevelTab = currentRoute == AppRoute.TabRoot
     val showWideRail = isWideCanvas && authSession != null && !isSwitchingServer && activeMedalShowcase == null && activePlayerRequest == null && !isInPipMode
     val showBottomNav = authSession != null && !isSwitchingServer && isTopLevelTab && !isWideCanvas && activeMedalShowcase == null && activePlayerRequest == null && !isInPipMode
@@ -1303,7 +1480,7 @@ fun MoviePilotRootShell(
     CompositionLocalProvider(
         LocalSnackbarHostState provides snackbarHostState,
         LocalBottomOverlayInset provides bottomOverlayInset,
-        LocalHazeState provides shellHazeState,
+        LocalMediaZoomController provides mediaZoomController,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Row(modifier = Modifier.fillMaxSize()) {
@@ -1331,9 +1508,7 @@ fun MoviePilotRootShell(
                         ),
                 ) {
                     Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .hazeSource(shellHazeState),
+                        modifier = Modifier.fillMaxSize(),
                     ) {
                         CinematicAmbientGradient()
 
@@ -1409,289 +1584,378 @@ fun MoviePilotRootShell(
                                 }
 
                                 is SessionState.Authenticated -> {
-                                    AnimatedContent(
-                                        targetState = Triple(selectedTab, currentRoute, currentStateKey),
-                                        transitionSpec = {
-                                            val sameTab = targetState.first == initialState.first
-                                            val enteringSub = sameTab && targetState.second != AppRoute.TabRoot && initialState.second == AppRoute.TabRoot
-                                            val returningRoot = sameTab && targetState.second == AppRoute.TabRoot && initialState.second != AppRoute.TabRoot
-                                            when {
-                                                enteringSub -> (slideInHorizontally(tween(220)) { it / 5 } + fadeIn(tween(220)))
-                                                    .togetherWith(fadeOut(tween(150)))
-                                                returningRoot -> fadeIn(tween(200))
-                                                    .togetherWith(slideOutHorizontally(tween(200)) { it / 5 } + fadeOut(tween(180)))
-                                                else -> fadeIn(tween(160)).togetherWith(fadeOut(tween(120)))
-                                            }
-                                        },
-                                        label = "mpMainRouter",
-                                    ) { (tabAtFrame, route, stateKey) ->
-                                        saveableStateHolder.SaveableStateProvider(stateKey) {
-                                            when (route) {
-                                                AppRoute.TabRoot -> when (tabAtFrame) {
-                                                    MainTab.Discover -> DiscoverScreen(
-                                                        repository = repository,
-                                                        onOpenMedia = ::openMediaSmart,
-                                                        onOpenExplore = { src -> pushRoute(AppRoute.Explore(src)) },
-                                                        onOpenMusic = { pushRoute(AppRoute.Music) },
-                                                        onOpenMusicAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
-                                                        onOpenMediaLibrary = { lib -> pushRoute(AppRoute.MediaServerLibrary(lib)) },
-                                                        onPlayMedia = ::startPlayback,
-                                                    )
-                                                    MainTab.Subscribe -> SubscriptionsScreen(
-                                                        repository = repository,
-                                                        initialCategory = null,
-                                                        onBack = null,
-                                                        onOpenCalendar = { pushRoute(AppRoute.Calendar) },
-                                                        onOpenCommunity = { pushRoute(AppRoute.SubscribeCommunity) },
-                                                        onOpenSubscribeHistory = { mtype ->
-                                                            pushRoute(AppRoute.SubscribeHistory(mtype))
+                                    Box(modifier = Modifier.fillMaxSize()) {
+                                        // 常驻保活已访问过的 4 个一级主 Tab：未激活或处于二级页面下层时置为 unplaced（零绘制、零点击命中、零无障碍冲突），切换与返回实现 0ms 秒开
+                                        visitedTabs.forEach { tab ->
+                                            key(tab.id) {
+                                                val isActiveRoot = isTopLevelTab && selectedTab == tab
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .remotePageFocus(
+                                                            active = isActiveRoot && activePlayerRequest == null &&
+                                                                activeMedalShowcase == null && !isInPipMode,
+                                                        )
+                                                        .layout { measurable, constraints ->
+                                                            val placeable = measurable.measure(constraints)
+                                                            if (isActiveRoot) {
+                                                                layout(placeable.width, placeable.height) {
+                                                                    placeable.placeRelative(0, 0)
+                                                                }
+                                                            } else {
+                                                                layout(0, 0) {}
+                                                            }
                                                         },
-                                                        onOpenMedia = ::openMediaSmart,
-                                                        onPlayMedia = ::startPlayback,
-                                                        onOpenServerItem = { itemId, server, title ->
-                                                            pushRoute(AppRoute.MediaServerDetail(itemId, server, title))
-                                                        },
-                                                    )
-                                                    MainTab.Dashboard -> DashboardScreen(
-                                                        repository = repository,
-                                                        onOpenMessages = { pushRoute(AppRoute.Messages) },
-                                                        onOpenDiagnosticTab = { tab -> pushRoute(AppRoute.Diagnostics(tab)) },
-                                                        onOpenMedalShowcase = { profile, key -> activeMedalShowcase = profile to key },
-                                                        permissions = s.permissions,
-                                                    )
-                                                    MainTab.Workspace -> WorkspaceHubScreen(
-                                                        repository = repository,
-                                                        onOpenSettings = { pushRoute(AppRoute.SettingsHub) },
-                                                        onOpenAgent = { pushRoute(AppRoute.Agent()) },
-                                                        onOpenMusic = { pushRoute(AppRoute.Music) },
-                                                        onOpenResources = { pushRoute(AppRoute.Resources()) },
-                                                        onOpenDownloads = { pushRoute(AppRoute.Downloads) },
-                                                        onOpenFiles = { pushRoute(AppRoute.Files()) },
-                                                        onOpenHistory = { pushRoute(AppRoute.History()) },
-                                                        onOpenWorkflows = { pushRoute(AppRoute.Workflows) },
-                                                        onOpenPlugins = { pushRoute(AppRoute.Plugins(installedOnly = true)) },
-                                                        onOpenSites = { pushRoute(AppRoute.Sites) },
-                                                        onOpenCalendar = { pushRoute(AppRoute.Calendar) },
-                                                        onOpenSubscribeCommunity = { pushRoute(AppRoute.SubscribeCommunity) },
-                                                        onOpenMediaLibrary = { lib -> pushRoute(AppRoute.MediaServerLibrary(lib)) },
-                                                        onOpenDiagnosticTab = { tab -> pushRoute(AppRoute.Diagnostics(tab)) },
-                                                        permissions = s.permissions,
-                                                    )
+                                                ) {
+                                                    saveableStateHolder.SaveableStateProvider("tab_root_${tab.id}") {
+                                                        when (tab) {
+                                                            MainTab.Discover -> DiscoverScreen(
+                                                                repository = repository,
+                                                                onOpenMedia = ::openMediaSmart,
+                                                                onOpenExplore = { src -> pushRoute(AppRoute.Explore(src)) },
+                                                                onOpenMusic = { pushRoute(AppRoute.Music) },
+                                                                onOpenMusicAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
+                                                                onOpenMediaLibrary = { lib -> pushRoute(AppRoute.MediaServerLibrary(lib)) },
+                                                                onPlayMedia = ::startPlayback,
+                                                            )
+                                                            MainTab.Subscribe -> SubscriptionsScreen(
+                                                                repository = repository,
+                                                                initialCategory = null,
+                                                                onBack = null,
+                                                                onOpenCalendar = { pushRoute(AppRoute.Calendar) },
+                                                                onOpenCommunity = { pushRoute(AppRoute.SubscribeCommunity) },
+                                                                onOpenSubscribeHistory = { mtype ->
+                                                                    pushRoute(AppRoute.SubscribeHistory(mtype))
+                                                                },
+                                                                onOpenMedia = ::openMediaSmart,
+                                                                onPlayMedia = ::startPlayback,
+                                                                onOpenServerItem = { itemId, server, title ->
+                                                                    pushRoute(AppRoute.MediaServerDetail(itemId, server, title))
+                                                                },
+                                                            )
+                                                            MainTab.Dashboard -> DashboardScreen(
+                                                                repository = repository,
+                                                                onOpenMessages = { pushRoute(AppRoute.Messages) },
+                                                                onOpenDiagnosticTab = { tabName -> pushRoute(AppRoute.Diagnostics(tabName)) },
+                                                                onOpenMedalShowcase = { profile, key -> activeMedalShowcase = profile to key },
+                                                                permissions = s.permissions,
+                                                            )
+                                                            MainTab.Workspace -> WorkspaceHubScreen(
+                                                                repository = repository,
+                                                                onOpenSettings = { pushRoute(AppRoute.SettingsHub) },
+                                                                onOpenAgent = { pushRoute(AppRoute.Agent()) },
+                                                                onOpenMusic = { pushRoute(AppRoute.Music) },
+                                                                onOpenResources = { pushRoute(AppRoute.Resources()) },
+                                                                onOpenDownloads = { pushRoute(AppRoute.Downloads) },
+                                                                onOpenFiles = { pushRoute(AppRoute.Files()) },
+                                                                onOpenHistory = { pushRoute(AppRoute.History()) },
+                                                                onOpenWorkflows = { pushRoute(AppRoute.Workflows) },
+                                                                onOpenPlugins = { pushRoute(AppRoute.Plugins(installedOnly = true)) },
+                                                                onOpenSites = { pushRoute(AppRoute.Sites) },
+                                                                onOpenCalendar = { pushRoute(AppRoute.Calendar) },
+                                                                onOpenSubscribeCommunity = { pushRoute(AppRoute.SubscribeCommunity) },
+                                                                onOpenMediaLibrary = { lib -> pushRoute(AppRoute.MediaServerLibrary(lib)) },
+                                                                onOpenDiagnosticTab = { tabName -> pushRoute(AppRoute.Diagnostics(tabName)) },
+                                                                permissions = s.permissions,
+                                                            )
+                                                        }
+                                                    }
                                                 }
+                                            }
+                                        }
 
-                                                is AppRoute.Explore -> ExploreScreen(
-                                                    repository = repository,
-                                                    initialSource = route.source,
-                                                    onBack = ::popRoute,
-                                                    onOpenMedia = ::openMediaSmart,
-                                                    onOpenMusicAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
-                                                    onPlayAudio = ::startPlayback,
-                                                )
+                                        AnimatedContent(
+                                            targetState = Pair(currentRoute, currentStateKey),
+                                            transitionSpec = {
+                                                val targetZoomed = !isTelevision &&
+                                                    (targetState.first is AppRoute.MediaDetail || targetState.first is AppRoute.MediaServerDetail) &&
+                                                    mediaZoomController.sourceForRoute(targetState.second) != null
+                                                val initialZoomed = !isTelevision &&
+                                                    (initialState.first is AppRoute.MediaDetail || initialState.first is AppRoute.MediaServerDetail) &&
+                                                    mediaZoomController.sourceForRoute(initialState.second) != null
+                                                val enteringSub = targetState.first != AppRoute.TabRoot && initialState.first == AppRoute.TabRoot
+                                                val returningRoot = targetState.first == AppRoute.TabRoot && initialState.first != AppRoute.TabRoot
+                                                when {
+                                                    targetZoomed || initialZoomed -> EnterTransition.None togetherWith ExitTransition.None
+                                                    enteringSub -> (slideInHorizontally(tween(200)) { it / 6 } + fadeIn(tween(180)))
+                                                        .togetherWith(fadeOut(tween(120)))
+                                                    returningRoot -> fadeIn(tween(140))
+                                                        .togetherWith(slideOutHorizontally(tween(180)) { it / 6 } + fadeOut(tween(150)))
+                                                    else -> fadeIn(tween(150)).togetherWith(fadeOut(tween(110)))
+                                                }
+                                            },
+                                            label = "mpMainRouter",
+                                        ) { (route, stateKey) ->
+                                            if (route == AppRoute.TabRoot) {
+                                                Spacer(Modifier.fillMaxSize())
+                                            } else {
+                                                val zoomSource = if (!isTelevision &&
+                                                    (route is AppRoute.MediaDetail || route is AppRoute.MediaServerDetail)
+                                                ) {
+                                                    mediaZoomController.sourceForRoute(stateKey)
+                                                } else {
+                                                    null
+                                                }
+                                                MediaZoomDismissContainer(
+                                                    sourceBounds = zoomSource,
+                                                    enabled = zoomSource != null,
+                                                    onDismiss = ::popRoute,
+                                                ) { requestRouteBack ->
+                                                    CinematicAmbientGradient()
+                                                    saveableStateHolder.SaveableStateProvider(stateKey) {
+                                                        Box(
+                                                            modifier = Modifier.fillMaxSize().remotePageFocus(
+                                                                active = route == currentRoute && stateKey == currentStateKey &&
+                                                                    activePlayerRequest == null && activeMedalShowcase == null && !isInPipMode,
+                                                            ),
+                                                        ) {
+                                                                    when (route) {
+                                                                                AppRoute.TabRoot -> Unit
 
-                                                AppRoute.SettingsHub -> SettingsHubScreen(
-                                                    repository = repository,
-                                                    serverUrl = s.serverUrl,
-                                                    userName = s.identity.name,
-                                                    onBack = ::popRoute,
-                                                    onOpenSites = { pushRoute(AppRoute.Sites) },
-                                                    onOpenUsers = { pushRoute(AppRoute.Users) },
-                                                    onOpenSubscribeSearch = { pushRoute(AppRoute.SubscribeSearchSettings) },
-                                                    onOpenMediaSources = { pushRoute(AppRoute.MediaSourcesSettings) },
-                                                    onOpenDownloaders = { pushRoute(AppRoute.DownloadersSettings) },
-                                                    onOpenMediaServers = { pushRoute(AppRoute.MediaServersSettings) },
-                                                    onOpenDirectories = { pushRoute(AppRoute.DirectoriesSettings) },
-                                                    onOpenPlayback = { pushRoute(AppRoute.PlaybackSettings) },
-                                                    onOpenNotifications = { pushRoute(AppRoute.NotificationsSettings) },
-                                                    onOpenAppearance = { pushRoute(AppRoute.Appearance) },
-                                                    onOpenPlugins = { pushRoute(AppRoute.Plugins(installedOnly = true)) },
-                                                    onOpenChannelAuth = { pushRoute(AppRoute.ChannelAuthorization) },
-                                                    onSendTestNotification = {
-                                                        AndroidNotificationSyncManager.sendTestNotification(context, s.serverUrl)
-                                                    },
-                                                    permissions = s.permissions,
-                                                    onSwitchServer = { isSwitchingServer = true },
-                                                    onLogout = {
-                                                        stopSessionBoundPlayback()
-                                                        clearAllNavigationAndWebSession()
-                                                        repository.logout()
-                                                    },
-                                                )
-                                                is AppRoute.GlobalSearch -> GlobalSearchScreen(
-                                                    repository = repository,
-                                                    initialQuery = route.query,
-                                                    initialKind = route.kind,
-                                                    onBack = ::popRoute,
-                                                    onOpenMedia = ::openMediaSmart,
-                                                    onOpenPerson = { pushRoute(AppRoute.PersonDetail(it)) },
-                                                    onOpenMusicAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
-                                                    onPlayLibraryItem = ::startPlayback,
-                                                )
-                                                is AppRoute.MediaDetail -> MediaDetailScreen(
-                                                    item = route.item,
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onSearchResource = { kw -> pushRoute(AppRoute.Resources(kw)) },
-                                                    onPlayMedia = ::startPlayback,
-                                                    onOpenPerson = { p -> pushRoute(AppRoute.PersonDetail(p)) },
-                                                    onOpenMedia = ::openMediaSmart,
-                                                    onOpenServerDetail = { itemId, server, title ->
-                                                        pushRoute(AppRoute.MediaServerDetail(itemId, server, title))
-                                                    },
-                                                    onOpenSeasonDetail = { seriesItem, season, seriesItemId, srv ->
-                                                        pushRoute(AppRoute.MediaSeasonDetail(seriesItem, season, seriesItemId, srv))
-                                                    },
-                                                )
-                                                is AppRoute.MediaSeasonDetail -> MediaSeasonDetailScreen(
-                                                    seriesItem = route.seriesItem,
-                                                    initialSeason = route.season,
-                                                    initialSeriesItemId = route.seriesItemId,
-                                                    initialServer = route.server,
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onSearchResource = { kw -> pushRoute(AppRoute.Resources(kw)) },
-                                                    onPlayMedia = ::startPlayback,
-                                                )
-                                                is AppRoute.MediaServerDetail -> MediaServerDetailScreen(
-                                                    itemId = route.itemId,
-                                                    server = route.server,
-                                                    fallbackTitle = route.fallbackTitle,
-                                                    fallbackPoster = route.fallbackPoster,
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onPlayMedia = ::startPlayback,
-                                                    onSearchResource = { kw -> pushRoute(AppRoute.Resources(kw)) },
-                                                    onOpenMedia = ::openMediaSmart,
-                                                    onOpenServerDetail = { itemId, server, title, poster ->
-                                                        pushRoute(AppRoute.MediaServerDetail(itemId, server, title, poster))
-                                                    },
-                                                    onOpenPerson = { p -> pushRoute(AppRoute.PersonDetail(p)) },
-                                                )
-                                                is AppRoute.PersonDetail -> PersonDetailScreen(
-                                                    seed = route.person,
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onOpenMedia = ::openMediaSmart,
-                                                )
-                                                is AppRoute.MediaServerLibrary -> MediaServerLibraryScreen(
-                                                    repository = repository,
-                                                    initialLibrary = route.library,
-                                                    onBack = ::popRoute,
-                                                    onOpenMedia = ::openMediaSmart,
-                                                    onPlayMedia = ::startPlayback,
-                                                    onOpenServerDetail = { itemId, server, title, poster ->
-                                                        pushRoute(AppRoute.MediaServerDetail(itemId, server, title, poster))
-                                                    },
-                                                )
-                                                AppRoute.Messages -> MessagesCenterScreen(
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                )
-                                                AppRoute.Music -> MusicDiscoveryScreen(
-                                                    onBack = ::popRoute,
-                                                    onPlayAudio = ::startPlayback,
-                                                    onOpenAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
-                                                    repository = repository,
-                                                )
-                                                is AppRoute.MusicAlbumDetail -> MusicAlbumDetailScreen(
-                                                    seed = route.album,
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onOpenArtist = { artistId, artistName, src ->
-                                                        pushRoute(AppRoute.MusicArtistDetail(artistId, artistName, src))
-                                                    },
-                                                    onPlayAudio = ::startPlayback,
-                                                    canSubscribe = s.permissions.admin || s.permissions.subscribe,
-                                                )
-                                                is AppRoute.MusicArtistDetail -> MusicArtistDetailScreen(
-                                                    artistId = route.artistId,
-                                                    artistName = route.artistName,
-                                                    source = route.source,
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onOpenAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
-                                                )
-                                                is AppRoute.Subscriptions -> SubscriptionsScreen(
-                                                    repository = repository,
-                                                    initialCategory = route.category,
-                                                    onBack = ::popRoute,
-                                                    onOpenCalendar = { pushRoute(AppRoute.Calendar) },
-                                                    onOpenCommunity = { pushRoute(AppRoute.SubscribeCommunity) },
-                                                    onOpenSubscribeHistory = { mtype ->
-                                                        pushRoute(AppRoute.SubscribeHistory(mtype))
-                                                    },
-                                                    onOpenMedia = ::openMediaSmart,
-                                                    onPlayMedia = ::startPlayback,
-                                                    onOpenServerItem = { itemId, server, title ->
-                                                        pushRoute(AppRoute.MediaServerDetail(itemId, server, title))
-                                                    },
-                                                )
-                                                AppRoute.Calendar -> CalendarScreen(
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onOpenMedia = { pushRoute(AppRoute.MediaDetail(it)) },
-                                                )
-                                                AppRoute.SubscribeCommunity -> SubscribeCommunityScreen(
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onOpenMedia = { pushRoute(AppRoute.MediaDetail(it)) },
-                                                )
-                                                is AppRoute.SubscribeHistory -> SubscribeHistoryScreen(
-                                                    repository = repository,
-                                                    initialType = route.initialType,
-                                                    onBack = ::popRoute,
-                                                    onOpenMedia = ::openMediaSmart,
-                                                )
-                                                is AppRoute.Resources -> ResourceSearchScreen(repository, route.keyword, onBack = ::popRoute)
-                                                AppRoute.Downloads -> DownloadsScreen(repository, onBack = ::popRoute)
-                                                is AppRoute.Files -> FileManagerScreen(repository, route.storage, route.path, onBack = ::popRoute, onPlayMedia = ::startPlayback)
-                                                is AppRoute.History -> TransferHistoryScreen(repository, route.search, onBack = ::popRoute, onPlayMedia = ::startPlayback)
-                                                AppRoute.Workflows -> WorkflowsScreen(
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                    onOpenCanvas = { pushRoute(AppRoute.WorkflowCanvas(it)) },
-                                                )
-                                                is AppRoute.WorkflowCanvas -> WorkflowCanvasScreen(
-                                                    workflow = route.workflow,
-                                                    onBack = ::popRoute,
-                                                    repository = repository,
-                                                )
-                                                AppRoute.Sites -> SitesScreen(repository, onBack = ::popRoute)
-                                                AppRoute.Users -> UsersManagementScreen(repository, s.identity.name, onBack = ::popRoute)
-                                                AppRoute.SubscribeSearchSettings -> SubscribeSearchSettingsScreen(repository, onBack = ::popRoute)
-                                                AppRoute.MediaSourcesSettings -> MediaSourcesSettingsScreen(repository, onBack = ::popRoute)
-                                                AppRoute.DownloadersSettings -> DownloadersSettingsScreen(repository, onBack = ::popRoute)
-                                                AppRoute.MediaServersSettings -> MediaServersSettingsScreen(repository, onBack = ::popRoute)
-                                                AppRoute.DirectoriesSettings -> DirectoriesStorageSettingsScreen(repository, onBack = ::popRoute)
-                                                AppRoute.NotificationsSettings -> NotificationsSettingsScreen(repository, onBack = ::popRoute)
-                                                AppRoute.ChannelAuthorization -> ChannelAuthorizationScreen(
-                                                    repository = repository,
-                                                    isAdmin = s.permissions.admin,
-                                                    onBack = ::popRoute,
-                                                )
-                                                AppRoute.PlaybackSettings -> PlaybackPreferencesScreen(
-                                                    repository = repository,
-                                                    onBack = ::popRoute,
-                                                )
-                                                is AppRoute.Plugins -> PluginsCenterScreen(
-                                                    repository = repository,
-                                                    initialInstalledOnly = route.installedOnly,
-                                                    onBack = ::popRoute,
-                                                    onOpenPluginDetail = { p, configFirst -> pushRoute(AppRoute.PluginDetail(p, configFirst)) },
-                                                )
-                                                is AppRoute.PluginDetail -> PluginDetailScreen(
-                                                    plugin = route.plugin,
-                                                    repository = repository,
-                                                    openConfigFirst = route.openConfigFirst,
-                                                    onBack = ::popRoute,
-                                                )
-                                                is AppRoute.Diagnostics -> ShortcutsDiagnosticsScreen(
-                                                    repository = repository,
-                                                    initialTab = route.tab,
-                                                    onBack = ::popRoute,
-                                                    onOpenMedia = { pushRoute(AppRoute.MediaDetail(it)) },
-                                                )
-                                                is AppRoute.Agent -> AgentChatScreen(repository, route.prompt, onBack = ::popRoute)
-                                                AppRoute.Appearance -> AppearanceSettingsScreen(onBack = ::popRoute)
+                                                                    is AppRoute.Explore -> ExploreScreen(
+                                                                        repository = repository,
+                                                                        initialSource = route.source,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenMedia = ::openMediaSmart,
+                                                                        onOpenMusicAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
+                                                                        onPlayAudio = ::startPlayback,
+                                                                    )
+
+                                                                    AppRoute.SettingsHub -> SettingsHubScreen(
+                                                                        repository = repository,
+                                                                        serverUrl = s.serverUrl,
+                                                                        userName = s.identity.name,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenSites = { pushRoute(AppRoute.Sites) },
+                                                                        onOpenUsers = { pushRoute(AppRoute.Users) },
+                                                                        onOpenSubscribeSearch = { pushRoute(AppRoute.SubscribeSearchSettings) },
+                                                                        onOpenMediaSources = { pushRoute(AppRoute.MediaSourcesSettings) },
+                                                                        onOpenDownloaders = { pushRoute(AppRoute.DownloadersSettings) },
+                                                                        onOpenMediaServers = { pushRoute(AppRoute.MediaServersSettings) },
+                                                                        onOpenMediaServerBindings = { pushRoute(AppRoute.MediaServerAccountBindings) },
+                                                                        onOpenDirectories = { pushRoute(AppRoute.DirectoriesSettings) },
+                                                                        onOpenPlayback = { pushRoute(AppRoute.PlaybackSettings) },
+                                                                        onOpenServerUpdate = { pushRoute(AppRoute.ServerUpdate) },
+                                                                        onOpenNotifications = { pushRoute(AppRoute.NotificationsSettings) },
+                                                                        onOpenAppearance = { pushRoute(AppRoute.Appearance) },
+                                                                        onOpenPlugins = { pushRoute(AppRoute.Plugins(installedOnly = true)) },
+                                                                        onOpenChannelAuth = { pushRoute(AppRoute.ChannelAuthorization) },
+                                                                        onSendTestNotification = {
+                                                                    AndroidNotificationSyncManager.sendTestNotification(context, s.serverUrl)
+                                                                        },
+                                                                        onAutomaticAppUpdateChecksChanged = { enabled ->
+                                                                    AndroidAppUpdateSyncManager.syncBackgroundWork(context, enabled)
+                                                                        },
+                                                                        permissions = s.permissions,
+                                                                        onSwitchServer = { isSwitchingServer = true },
+                                                                        onLogout = {
+                                                                    stopSessionBoundPlayback()
+                                                                    clearAllNavigationAndWebSession()
+                                                                    repository.logout()
+                                                                        },
+                                                                    )
+                                                                    is AppRoute.GlobalSearch -> GlobalSearchScreen(
+                                                                        repository = repository,
+                                                                        initialQuery = route.query,
+                                                                        initialKind = route.kind,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenMedia = ::openMediaSmart,
+                                                                        onOpenPerson = { pushRoute(AppRoute.PersonDetail(it)) },
+                                                                        onOpenMusicAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
+                                                                        onPlayLibraryItem = ::startPlayback,
+                                                                    )
+                                                                    is AppRoute.MediaDetail -> MediaDetailScreen(
+                                                                        item = route.item,
+                                                                        repository = repository,
+                                                                        remoteFocusActive = route == currentRoute && stateKey == currentStateKey &&
+                                                                            activePlayerRequest == null && activeMedalShowcase == null && !isInPipMode,
+                                                                        onBack = requestRouteBack,
+                                                                        onSearchResource = { kw -> pushRoute(AppRoute.Resources(kw)) },
+                                                                        onPlayMedia = ::startPlayback,
+                                                                        onOpenPerson = { p -> pushRoute(AppRoute.PersonDetail(p)) },
+                                                                        onOpenMedia = ::openMediaSmart,
+                                                                        onOpenServerDetail = { itemId, server, title ->
+                                                                    pushRoute(AppRoute.MediaServerDetail(itemId, server, title))
+                                                                        },
+                                                                        onOpenSeasonDetail = { seriesItem, season, seriesItemId, srv ->
+                                                                    pushRoute(AppRoute.MediaSeasonDetail(seriesItem, season, seriesItemId, srv))
+                                                                        },
+                                                                    )
+                                                                    is AppRoute.MediaSeasonDetail -> MediaSeasonDetailScreen(
+                                                                        seriesItem = route.seriesItem,
+                                                                        initialSeason = route.season,
+                                                                        initialSeriesItemId = route.seriesItemId,
+                                                                        initialServer = route.server,
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                        onSearchResource = { kw -> pushRoute(AppRoute.Resources(kw)) },
+                                                                        onPlayMedia = ::startPlayback,
+                                                                    )
+                                                                    is AppRoute.MediaServerDetail -> MediaServerDetailScreen(
+                                                                        itemId = route.itemId,
+                                                                        server = route.server,
+                                                                        fallbackTitle = route.fallbackTitle,
+                                                                        fallbackPoster = route.fallbackPoster,
+                                                                        repository = repository,
+                                                                        remoteFocusActive = route == currentRoute && stateKey == currentStateKey &&
+                                                                            activePlayerRequest == null && activeMedalShowcase == null && !isInPipMode,
+                                                                        onBack = requestRouteBack,
+                                                                        onPlayMedia = ::startPlayback,
+                                                                        onSearchResource = { kw -> pushRoute(AppRoute.Resources(kw)) },
+                                                                        onOpenMedia = ::openMediaSmart,
+                                                                        onOpenServerDetail = { itemId, server, title, poster ->
+                                                                    pushRoute(AppRoute.MediaServerDetail(itemId, server, title, poster))
+                                                                        },
+                                                                        onOpenPerson = { p -> pushRoute(AppRoute.PersonDetail(p)) },
+                                                                    )
+                                                                    is AppRoute.PersonDetail -> PersonDetailScreen(
+                                                                        seed = route.person,
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenMedia = ::openMediaSmart,
+                                                                    )
+                                                                    is AppRoute.MediaServerLibrary -> MediaServerLibraryScreen(
+                                                                        repository = repository,
+                                                                        initialLibrary = route.library,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenMedia = ::openMediaSmart,
+                                                                        onPlayMedia = ::startPlayback,
+                                                                        onOpenServerDetail = { itemId, server, title, poster ->
+                                                                    pushRoute(AppRoute.MediaServerDetail(itemId, server, title, poster))
+                                                                        },
+                                                                    )
+                                                                    AppRoute.Messages -> MessagesCenterScreen(
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                    )
+                                                                    AppRoute.Music -> MusicDiscoveryScreen(
+                                                                        onBack = ::popRoute,
+                                                                        onPlayAudio = ::startPlayback,
+                                                                        onOpenAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
+                                                                        repository = repository,
+                                                                    )
+                                                                    is AppRoute.MusicAlbumDetail -> MusicAlbumDetailScreen(
+                                                                        seed = route.album,
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenArtist = { artistId, artistName, src ->
+                                                                    pushRoute(AppRoute.MusicArtistDetail(artistId, artistName, src))
+                                                                        },
+                                                                        onPlayAudio = ::startPlayback,
+                                                                        canSubscribe = s.permissions.admin || s.permissions.subscribe,
+                                                                    )
+                                                                    is AppRoute.MusicArtistDetail -> MusicArtistDetailScreen(
+                                                                        artistId = route.artistId,
+                                                                        artistName = route.artistName,
+                                                                        source = route.source,
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
+                                                                    )
+                                                                    is AppRoute.Subscriptions -> SubscriptionsScreen(
+                                                                        repository = repository,
+                                                                        initialCategory = route.category,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenCalendar = { pushRoute(AppRoute.Calendar) },
+                                                                        onOpenCommunity = { pushRoute(AppRoute.SubscribeCommunity) },
+                                                                        onOpenSubscribeHistory = { mtype ->
+                                                                    pushRoute(AppRoute.SubscribeHistory(mtype))
+                                                                        },
+                                                                        onOpenMedia = ::openMediaSmart,
+                                                                        onPlayMedia = ::startPlayback,
+                                                                        onOpenServerItem = { itemId, server, title ->
+                                                                    pushRoute(AppRoute.MediaServerDetail(itemId, server, title))
+                                                                        },
+                                                                    )
+                                                                    AppRoute.Calendar -> CalendarScreen(
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenMedia = { pushRoute(AppRoute.MediaDetail(it)) },
+                                                                    )
+                                                                    AppRoute.SubscribeCommunity -> SubscribeCommunityScreen(
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenMedia = { pushRoute(AppRoute.MediaDetail(it)) },
+                                                                    )
+                                                                    is AppRoute.SubscribeHistory -> SubscribeHistoryScreen(
+                                                                        repository = repository,
+                                                                        initialType = route.initialType,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenMedia = ::openMediaSmart,
+                                                                    )
+                                                                    is AppRoute.Resources -> ResourceSearchScreen(repository, route.keyword, onBack = ::popRoute)
+                                                                    AppRoute.Downloads -> DownloadsScreen(repository, onBack = ::popRoute)
+                                                                    is AppRoute.Files -> FileManagerScreen(repository, route.storage, route.path, onBack = ::popRoute, onPlayMedia = ::startPlayback)
+                                                                    is AppRoute.History -> TransferHistoryScreen(repository, route.search, onBack = ::popRoute, onPlayMedia = ::startPlayback)
+                                                                    AppRoute.Workflows -> WorkflowsScreen(
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenCanvas = { pushRoute(AppRoute.WorkflowCanvas(it)) },
+                                                                    )
+                                                                    is AppRoute.WorkflowCanvas -> WorkflowCanvasScreen(
+                                                                        workflow = route.workflow,
+                                                                        onBack = ::popRoute,
+                                                                        repository = repository,
+                                                                    )
+                                                                    AppRoute.Sites -> SitesScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.Users -> UsersManagementScreen(repository, s.identity.name, onBack = ::popRoute)
+                                                                    AppRoute.SubscribeSearchSettings -> SubscribeSearchSettingsScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.MediaSourcesSettings -> MediaSourcesSettingsScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.DownloadersSettings -> DownloadersSettingsScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.MediaServersSettings -> MediaServersSettingsScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.MediaServerAccountBindings -> MediaServerAccountBindingsScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.DirectoriesSettings -> DirectoriesStorageSettingsScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.NotificationsSettings -> NotificationsSettingsScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.ChannelAuthorization -> ChannelAuthorizationScreen(
+                                                                        repository = repository,
+                                                                        isAdmin = s.permissions.admin,
+                                                                        onBack = ::popRoute,
+                                                                    )
+                                                                    AppRoute.PlaybackSettings -> PlaybackPreferencesScreen(
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                    )
+                                                                    AppRoute.ServerUpdate -> ServerUpdateScreen(
+                                                                        repository = repository,
+                                                                        onBack = ::popRoute,
+                                                                    )
+                                                                    is AppRoute.Plugins -> PluginsCenterScreen(
+                                                                        repository = repository,
+                                                                        initialInstalledOnly = route.installedOnly,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenPluginDetail = { p, configFirst -> pushRoute(AppRoute.PluginDetail(p, configFirst)) },
+                                                                    )
+                                                                    is AppRoute.PluginDetail -> PluginDetailScreen(
+                                                                        plugin = route.plugin,
+                                                                        repository = repository,
+                                                                        openConfigFirst = route.openConfigFirst,
+                                                                        onBack = ::popRoute,
+                                                                    )
+                                                                    is AppRoute.Diagnostics -> ShortcutsDiagnosticsScreen(
+                                                                        repository = repository,
+                                                                        initialTab = route.tab,
+                                                                        onBack = ::popRoute,
+                                                                        onOpenMedia = { pushRoute(AppRoute.MediaDetail(it)) },
+                                                                    )
+                                                                    is AppRoute.Agent -> AgentChatScreen(
+                                                                        repository = repository,
+                                                                        initialPrompt = route.prompt,
+                                                                        onBack = ::popRoute,
+                                                                        activePetName = AndroidAgentPetManager.effectivePet?.name,
+                                                                        onOpenPetPicker = if (AndroidAgentPetManager.canShowFloatingAssistant) {
+                                                                            { showAgentPetPicker = true }
+                                                                        } else {
+                                                                            null
+                                                                        },
+                                                                    )
+                                                                    AppRoute.Appearance -> AppearanceSettingsScreen(
+                                                                        onBack = ::popRoute,
+                                                                        canShowFloatingAssistant = AndroidAgentPetManager.canShowFloatingAssistant,
+                                                                    )
+                                                                        }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1700,20 +1964,120 @@ fun MoviePilotRootShell(
                         }
                     }
 
-                    // 3. 一级主 Tab 右下角 AI 助手入口
-                    if (authSession != null && !isSwitchingServer && isTopLevelTab && appearanceStore.showAgentMascot && activeMedalShowcase == null && activePlayerRequest == null && !isInPipMode) {
-                        val mascotBottom = when {
-                            isWideCanvas && showMiniMusicBar -> 92.dp
-                            isWideCanvas -> 24.dp
-                            showMiniMusicBar -> 158.dp
-                            else -> 92.dp
+                    // 3. 全界面 AI 助手形象宿主（仅后端启用 Agent 且未隐藏全局入口时挂载；支持原生内置机器人与 Web AgentPets 插件舞台/悬浮形象直跑）
+                    if (authSession != null && !isSwitchingServer && AndroidAgentPetManager.canShowFloatingAssistant && appearanceStore.showAgentMascot && activeMedalShowcase == null && activePlayerRequest == null && !isInPipMode) {
+                        val petSessionPayload = VuePluginSessionPayload(
+                            serverUrl = authSession.serverUrl,
+                            authToken = authSession.token,
+                            userId = authSession.identity.id,
+                            userName = authSession.identity.name,
+                            avatar = authSession.identity.avatar.orEmpty(),
+                            isSuperuser = authSession.identity.isSuperuser,
+                            originCookies = repository.exportOriginCookieEntries(),
+                        )
+                        val petHiddenByFullScreenRoute =
+                            showAgentPetPicker ||
+                                currentRoute is AppRoute.Messages ||
+                                currentRoute is AppRoute.WorkflowCanvas ||
+                                currentRoute is AppRoute.PluginDetail
+                        AndroidAgentPetOverlayHost(
+                            repository = repository,
+                            session = petSessionPayload,
+                            accountScopeKey = petScopeKey,
+                            isVisible = !petHiddenByFullScreenRoute,
+                            panelOpen = currentRoute is AppRoute.Agent,
+                            dockVisible = !isWideCanvas,
+                            isWideCanvas = isWideCanvas,
+                            showMiniMusicBar = showMiniMusicBar,
+                            onOpenAgent = { draft ->
+                                if (AndroidAgentPetManager.isAgentEnabled && currentRoute !is AppRoute.Agent) {
+                                    pushRoute(AppRoute.Agent(prompt = draft.orEmpty()))
+                                }
+                            },
+                            onCloseAgent = {
+                                if (currentRoute is AppRoute.Agent) {
+                                    popRoute()
+                                }
+                            },
+                        )
+                    }
+
+                    if (showAgentPetPicker && authSession != null && AndroidAgentPetManager.canShowFloatingAssistant) {
+                        AndroidAgentPetPickerSheet(
+                            repository = repository,
+                            onDismiss = { showAgentPetPicker = false },
+                        )
+                    }
+
+                    // 3.5 联邦插件最小化悬浮胶囊与快捷操作小窗（跨一级 Tab 与子页面保活）
+                    val minimizedPluginSession = AndroidPluginCapsuleManager.currentSession
+                    val isViewingSameMinimizedPlugin = minimizedPluginSession != null &&
+                        (currentRoute as? AppRoute.PluginDetail)?.plugin?.id?.equals(minimizedPluginSession.pluginId, ignoreCase = true) == true
+                    LaunchedEffect(AndroidPluginCapsuleManager.restoreRequestNonce) {
+                        val targetId = AndroidPluginCapsuleManager.pendingRestorePluginId
+                        val parked = AndroidPluginCapsuleManager.currentSession
+                        if (!targetId.isNullOrBlank() && parked != null && parked.pluginId.equals(targetId, ignoreCase = true)) {
+                            AndroidPluginCapsuleManager.clearPendingRestoreRequest()
+                            pushRoute(
+                                AppRoute.PluginDetail(
+                                    plugin = PluginItemDto(
+                                        id = parked.pluginId,
+                                        name = parked.pluginName,
+                                        desc = parked.snapshot.subtitle,
+                                        version = "",
+                                        author = "",
+                                        icon = parked.snapshot.iconUrl,
+                                        labels = emptyList(),
+                                        installed = true,
+                                        state = true,
+                                        hasPage = parked.pluginHasPage,
+                                        hasUpdate = false,
+                                        renderMode = "vue",
+                                    ),
+                                    openConfigFirst = parked.surface == VuePluginSurface.Config,
+                                ),
+                                MainTab.Workspace,
+                            )
                         }
-                        FloatingAgentMascot(
-                            onClick = { pushRoute(AppRoute.Agent()) },
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .navigationBarsPadding()
-                                .padding(end = 16.dp, bottom = mascotBottom),
+                    }
+                    if (authSession != null && !isSwitchingServer && minimizedPluginSession != null && !isViewingSameMinimizedPlugin && activeMedalShowcase == null && activePlayerRequest == null && !isInPipMode) {
+                        val capsuleBottom = when {
+                            showBottomNav && showMiniMusicBar -> 166.dp
+                            showBottomNav -> 96.dp
+                            showMiniMusicBar -> 92.dp
+                            else -> 24.dp
+                        }
+                        PluginFloatingCapsuleOverlay(
+                            session = minimizedPluginSession,
+                            isExpanded = AndroidPluginCapsuleManager.isMiniCardExpanded,
+                            onToggleExpanded = { AndroidPluginCapsuleManager.isMiniCardExpanded = it },
+                            onOpenPluginWindow = {
+                                AndroidPluginCapsuleManager.isMiniCardExpanded = false
+                                pushRoute(
+                                    AppRoute.PluginDetail(
+                                        plugin = PluginItemDto(
+                                            id = minimizedPluginSession.pluginId,
+                                            name = minimizedPluginSession.pluginName,
+                                            desc = minimizedPluginSession.snapshot.subtitle,
+                                            version = "",
+                                            author = "",
+                                            icon = minimizedPluginSession.snapshot.iconUrl,
+                                            labels = emptyList(),
+                                            installed = true,
+                                            state = true,
+                                            hasPage = minimizedPluginSession.pluginHasPage,
+                                            hasUpdate = false,
+                                            renderMode = "vue",
+                                        ),
+                                        openConfigFirst = minimizedPluginSession.surface == VuePluginSurface.Config,
+                                    ),
+                                    MainTab.Workspace,
+                                )
+                            },
+                            onDispatchAction = { actionId -> AndroidPluginCapsuleManager.dispatchAction(actionId) },
+                            onCloseCapsule = { AndroidPluginCapsuleManager.closeAndRelease(context) },
+                            bottomClearanceDp = capsuleBottom,
+                            modifier = Modifier.fillMaxSize(),
                         )
                     }
 
@@ -1837,6 +2201,25 @@ fun MoviePilotRootShell(
                     onMetadataEnriched = { enriched -> syncEnrichedAudioMetadata(enriched) },
                     repository = repository,
                 )
+            }
+
+            pendingExternalRequest?.let { pendingReq ->
+                key(pendingReq) {
+                    ExternalPlayerPicker(
+                        request = pendingReq,
+                        onDismiss = { pendingExternalRequest = null },
+                        onLaunched = {
+                            pendingExternalRequest = null
+                            bgAudioPlayer?.pause()
+                            activePlayerRequest = null
+                        },
+                        onFallback = { message ->
+                            pendingExternalRequest = null
+                            executeStartPlayback(pendingReq, allowExternalPlayer = false)
+                            scope.launch { snackbarHostState.showSnackbar(message) }
+                        },
+                    )
+                }
             }
 
             // 8. 蜂窝移动数据网络播放确认对话框
