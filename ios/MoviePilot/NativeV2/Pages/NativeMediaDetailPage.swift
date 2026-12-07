@@ -2971,9 +2971,7 @@ struct NativeMediaSeasonDetailPage: View {
           .accessibilityIdentifier("native-season-detail-play")
         }
 
-        // MARK: - OmniHub Hook Begin
-        if canSubscribe || canSearchResources || canOpenOmniHubSearch {
-          // MARK: - OmniHub Hook End
+        if canSubscribe || canSearchResources {
           HStack(spacing: 10) {
             if canSubscribe {
               Button {
