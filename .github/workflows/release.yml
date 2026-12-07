@@ -1,4 +1,4 @@
-name: Multiplatform Release
+name: iOS Release
 
 on:
   push:
@@ -28,8 +28,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
-      android_version: ${{ steps.ver.outputs.android_version }}
-      harmony_version: ${{ steps.ver.outputs.harmony_version }}
       release_tag: ${{ steps.ver.outputs.release_tag }}
       old_tag_object: ${{ steps.ver.outputs.old_tag_object }}
     env:
@@ -55,14 +53,6 @@ jobs:
             echo "Tag version ($VER) does not match VERSION ($FILE_VER)." >&2
             exit 1
           fi
-          ANDROID_VER="$FILE_VER"
-          if [[ -f VERSION_ANDROID ]]; then
-            ANDROID_VER="$(tr -d '[:space:]' < VERSION_ANDROID)"
-          fi
-          HARMONY_VER="$FILE_VER"
-          if [[ -f VERSION_HARMONY ]]; then
-            HARMONY_VER="$(tr -d '[:space:]' < VERSION_HARMONY)"
-          fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             case "$GITHUB_REF" in
               refs/heads/v2|refs/heads/main|refs/heads/feat/multiplatform) ;;
@@ -81,8 +71,6 @@ jobs:
             fi
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "android_version=$ANDROID_VER" >> "$GITHUB_OUTPUT"
-          echo "harmony_version=$HARMONY_VER" >> "$GITHUB_OUTPUT"
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
       - name: Verify SSOT & Python tooling tests
         run: |
@@ -114,69 +102,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  build-android:
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Install Rust Android targets & cargo-ndk
-        run: |
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-          cargo install cargo-ndk --locked
-      - name: Build and verify Android Release APKs (arm64-v8a & universal)
-        env:
-          BUILD_UNIVERSAL: '1'
-          REQUIRE_RELEASE_SIGNING: '1'
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: bash tools/android/build-android.sh artifacts
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android-release-assets
-          path: artifacts/MoviePilot-${{ needs.prepare.outputs.android_version }}-android-*.apk
-          if-no-files-found: error
-          retention-days: 7
-
-  build-harmony:
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Setup HarmonyOS NEXT Command Line Tools
-        uses: ErBWs/setup-ohos@v2
-        with:
-          version: '26.0.0.821'
-          cache: 'true'
-      - name: Build and verify HarmonyOS NEXT HAP
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1
-          rustup target add aarch64-unknown-linux-ohos
-          bash tools/harmony/build-harmony.sh artifacts
-      - uses: actions/upload-artifact@v7
-        with:
-          name: harmony-release-assets
-          path: artifacts/MoviePilot-${{ needs.prepare.outputs.harmony_version }}-harmony-*.hap
-          if-no-files-found: error
-          retention-days: 7
-
   publish-release:
-    needs: [prepare, build-ios, build-android, build-harmony]
+    needs: [prepare, build-ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -185,8 +112,6 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-      ANDROID_VERSION: ${{ needs.prepare.outputs.android_version }}
-      HARMONY_VERSION: ${{ needs.prepare.outputs.harmony_version }}
       OLD_TAG_OBJECT: ${{ needs.prepare.outputs.old_tag_object }}
       REBUILD_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_existing }}
     steps:
@@ -197,15 +122,12 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Verify tri-platform artifacts and generate SHA256SUMS
+      - name: Verify iOS artifact and generate SHA256SUMS
         working-directory: release-assets
         shell: bash
         run: |
           ls -lh
           test -f "MoviePilot-${RELEASE_VERSION}-ios-unsigned.ipa"
-          test -f "MoviePilot-${ANDROID_VERSION}-android-arm64-v8a.apk"
-          test -f "MoviePilot-${ANDROID_VERSION}-android-universal.apk"
-          test -f "MoviePilot-${HARMONY_VERSION}-harmony-unsigned.hap"
           sha256sum MoviePilot-* > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Generate iOS software source manifest (apps.json)
