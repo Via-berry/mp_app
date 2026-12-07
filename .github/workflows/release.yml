@@ -208,6 +208,16 @@ jobs:
           test -f "MoviePilot-${HARMONY_VERSION}-harmony-unsigned.hap"
           sha256sum MoviePilot-* > SHA256SUMS
           sha256sum -c SHA256SUMS
+      - name: Generate iOS software source manifest (apps.json)
+        shell: bash
+        run: |
+          python3 tools/ios/generate-app-source.py \
+            --repo "$GH_REPO" \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --ipa "release-assets/MoviePilot-${RELEASE_VERSION}-ios-unsigned.ipa" \
+            --notes-file .github/RELEASE_NOTES.md \
+            --output release-assets/apps.json
       - name: Create or update GitHub Release
         shell: bash
         run: |
