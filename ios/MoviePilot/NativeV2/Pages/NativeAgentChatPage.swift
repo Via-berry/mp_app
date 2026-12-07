@@ -745,7 +745,6 @@ final class NativeAgentChatStore: ObservableObject {
 @MainActor
 struct NativeAgentChatPage: View {
   let session: NativeSession
-  let actionCoordinator: OmniHubAgentActionCoordinator
 
   @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   @ObservedObject private var appearance = NativeAppearanceStore.shared
@@ -2238,7 +2237,6 @@ private struct NativeAgentMarkdownView: View {
 @MainActor
 private struct NativeAgentAttachmentImageTile: View {
   let session: NativeSession
-  let actionCoordinator: OmniHubAgentActionCoordinator
   let attachment: NativeAgentAttachmentItem
   let onTapImage: (NativeImageAsset) -> Void
 
