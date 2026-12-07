@@ -1,21 +1,20 @@
-MoviePilot 现已全面提供 **iOS / iPadOS**、**Android** 与 **HarmonyOS NEXT** 三端全原生客户端（统一版本 **`2.1.2`**），基于 Rust 共享业务内核直连 MoviePilot V3 后端。
+MoviePilot-App（OmniHub 定制版）**iOS / iPadOS** 原生客户端 **`2.1.2`**（内部构建号 `48`），已同步至上游 `jxxghp/MoviePilot-App` `v2` 最新基线（`v2.1.2-2-g4a53bd3c`），并完整保留 **OmniHub（癫影 115 / PanSou / 115 扫码转存 / AI 助手动作卡片）** 能力。
 
 ### 本版本核心亮点
 
-- **三端播前多版本选择与起播透传**：iOS、Android 与 HarmonyOS 均支持在媒体服务器电影与剧集详情页播前切换版本、音轨与字幕；点击多版本分集未预先确认版本时自动弹出版本选择，并将所选 `media_source_id` 完整透传至起播接口。
-- **修复 iPad 登录后卡死闪退与 3D 勋章渲染崩溃**：修复 iPad 宽屏下发现页嵌套 `LazyVStack` 与未约束高度占位触发的主线程无限布局循环，推迟悬浮助手独立窗口挂载与状态发布并适配分屏窗口边界，同时统一社区 3D 勋章 Metal 纹理为标准 8-bit sRGB RGBA8 格式。
-- **Android 插件自动刷新与登录体验优化**：插件配置保存及自定义动作执行成功后自动刷新原生详情与数据页；规范登录验证码输入并明确多因素认证错误提示。
-- **三端设置与服务器更新页重构**：将「服务器更新」统一归入「服务与账号」分组，服务器更新页收敛为单张聚合卡片与统一检测按钮，主程序与站点资源均有更新时支持同时下载并在一次重启中合并安装。
+- **同步上游 `v2.0.6` ~ `v2.1.2`+ 全量 iOS 特性**：
+  - **播前多版本选择与起播透传**：媒体服务器分集/电影播前支持多版本、音轨与字幕切换，并透传 `media_source_id`；MPV 内核支持环回代理、字幕字体合成与 `time-pos` 精确跳转。
+  - **通知扩展与桌面小组件**：新增 `MoviePilotNotificationService` 推送通知扩展，支持通知显示海报与站点/插件图标。
+  - **文件管理、订阅与服务端管理增强**：文件管理支持新建文件夹、单文件识别/刮削/整理与批量智能重命名；订阅卡片支持上映/缺集播出时间展示与全窗口沉浸式海报文件详情；设置页重构「服务器更新」统一入口与 Passkey 通行密钥支持。
+  - **iPad 稳定性与视觉体验**：修复 iPad 登录后发现页布局循环、悬浮助手重入挂载与 3D 勋章 Metal 纹理崩溃；「更多」页焕新为 Bento 拼图布局并支持 OLED 纯黑模式。
+- **OmniHub 集成与稳定性加固**：
+  - 完整重挂载「更多」Bento 网盘搜索入口、影视详情三渠道搜索选择、OmniHub 设置与 AI 助手动作卡片确认执行。
+  - 保留订阅文件/规则单通道弹窗与编辑器顺序加载防护，避免并发子任务或弹窗切换导致的闪退。
 
 ### 安装包说明
 
 | 平台 | 版本 | 产物文件 | 适用设备与安装说明 |
 | :--- | :--- | :--- | :--- |
-| **iOS / iPadOS** | `2.1.2` | `MoviePilot-2.1.2-ios-unsigned.ipa` | 需要 **iOS 16+**（小组件需 iOS 17+），下载后使用个人或企业证书重签安装（重签小组件请保持一致的 App Groups）。 |
-| **Android（推荐）** | `2.1.2` | `MoviePilot-2.1.2-android-arm64-v8a.apk` | 适用于绝大多数现代 64 位 ARM 手机与平板（**Android 10 / API 29+**），体积更小，可直接安装。 |
-| **Android（通用）** | `2.1.2` | `MoviePilot-2.1.2-android-universal.apk` | 同时包含 `arm64-v8a`、`armeabi-v7a` 与 `x86_64` 架构，兼容 32 位旧设备、电视盒子与桌面模拟器。 |
-| **HarmonyOS NEXT** | `2.1.2` | `MoviePilot-2.1.2-harmony-unsigned.hap` | 适用于 **HarmonyOS NEXT（API 12+）**，供开发者使用 DevEco Studio / 签名工具配置证书后安装至真机或模拟器。 |
+| **iOS / iPadOS** | `2.1.2` | `MoviePilot-2.1.2-ios-unsigned.ipa` | 需要 **iOS 16+**（小组件需 iOS 17+），下载后使用个人或企业证书重签安装（重签小组件与通知扩展请保持一致的 App Groups）。 |
 
-Release 同时提供统一校验文件 `SHA256SUMS`。本次发布的内部构建号为 `48`（Android 版本代码 `2010248`，HarmonyOS 版本代码 `2010248`）。
-
-原生通行密钥还要求最终签名与官方域名关联一致：iOS 公开 IPA 仍需正式重签，个人重签不自动继承官方 Associated Domains；Android 需支持通行密钥的凭据提供方；HarmonyOS 原生认证需 6.0 / API 20+。HarmonyOS 应用市场版审核状态独立于 GitHub 构建和发布。
+Release 同时提供校验文件 `SHA256SUMS` 与 ESign / AltStore 软件源清单 `apps.json`。
